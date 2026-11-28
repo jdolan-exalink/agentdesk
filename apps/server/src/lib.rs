@@ -1,11 +1,13 @@
 pub mod api;
 pub mod auth;
 pub mod config;
+pub mod dist;
 pub mod relay;
 pub mod rmm_ai_api;
 pub mod state;
 pub mod stun;
 pub mod web;
+pub mod web_icons;
 
 use crate::state::AppState;
 use axum::routing::{delete, get, patch, post};
@@ -30,6 +32,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/downloads", get(api::list_downloads))
         .route("/downloads/file/{filename}", get(api::download_artifact_file))
         .route("/api/v1/updates/{product}", get(api::update_manifest))
+        .route("/api/v1/server-dist", get(dist::server_dist_info))
+        .route("/dist/server/{filename}", get(dist::server_dist_file))
+        .route("/dist/install-server.sh", get(dist::install_script))
         // Setup & Auth
         .route("/api/v1/setup/status", get(auth::setup_status))
         .route("/api/v1/setup/bootstrap", post(auth::bootstrap))

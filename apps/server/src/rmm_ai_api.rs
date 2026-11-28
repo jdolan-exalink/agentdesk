@@ -139,6 +139,10 @@ pub async fn create_user(
     if !ALLOWED_ROLES.contains(&req.role.as_str()) {
         return Err(ApiError::bad_request("invalid RBAC role"));
     }
+    // Solo el administrador de la instancia puede crear o ascender a otro administrador de instancia.
+    if req.role == "instance_admin" && auth.user.role != "instance_admin" {
+        return Err(ApiError::forbidden("only the instance administrator can grant instance_admin"));
+    }
     if req.password.len() < 8 {
         return Err(ApiError::bad_request(
             "password must be at least 8 characters",
@@ -201,6 +205,10 @@ pub async fn update_user_role(
     }
     if !ALLOWED_ROLES.contains(&req.role.as_str()) {
         return Err(ApiError::bad_request("invalid RBAC role"));
+    }
+    // Solo el administrador de la instancia puede crear o ascender a otro administrador de instancia.
+    if req.role == "instance_admin" && auth.user.role != "instance_admin" {
+        return Err(ApiError::forbidden("only the instance administrator can grant instance_admin"));
     }
     let res = sqlx::query("UPDATE users SET role = $3 WHERE id = $1 AND organization_id = $2")
         .bind(id)

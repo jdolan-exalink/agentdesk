@@ -1036,7 +1036,13 @@ pub struct CreateUserRequest {
     pub email: String,
     pub display_name: String,
     pub password: String,
+    /// Sin rol explícito, toda cuenta nueva es un usuario normal (técnico), nunca admin.
+    #[serde(default = "default_new_user_role")]
     pub role: String,
+}
+
+pub fn default_new_user_role() -> String {
+    "technician".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

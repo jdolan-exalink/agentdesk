@@ -35,36 +35,31 @@ struct Palette {
     accent: u32,
     success: u32,
     danger: u32,
-    header_bg: u32,
-    header_btn: u32,
 }
 
+// Tokens de la maqueta del cliente (docs/ui-mockup/agentdesk-maqueta.html).
 const LIGHT: Palette = Palette {
-    canvas: 0xFFFFFF,
-    panel: 0xF7F9FC,
-    raised: 0xEEF2F7,
-    border: 0xE2E8F0,
-    text: 0x111827,
-    muted: 0x64748B,
-    accent: 0x1D4ED8,
+    canvas: 0xF6F7FA,
+    panel: 0xFFFFFF,
+    raised: 0xF1F3F7,
+    border: 0xE5E8EE,
+    text: 0x0E1117,
+    muted: 0x667085,
+    accent: 0x2563EB,
     success: 0x16A34A,
     danger: 0xDC2626,
-    header_bg: 0x0E2A8A,
-    header_btn: 0x1E40AF,
 };
 
 const DARK: Palette = Palette {
-    canvas: 0x0E131D,
-    panel: 0x151B28,
-    raised: 0x1D2536,
-    border: 0x283247,
-    text: 0xEDF2F7,
-    muted: 0x94A3B8,
-    accent: 0x3B82F6,
-    success: 0x22B983,
-    danger: 0xEF4444,
-    header_bg: 0x0A1638,
-    header_btn: 0x1D4ED8,
+    canvas: 0x0D0F14,
+    panel: 0x13161D,
+    raised: 0x1A1E27,
+    border: 0x222733,
+    text: 0xE9ECF2,
+    muted: 0x8C95A8,
+    accent: 0x3B7BFF,
+    success: 0x2BC46A,
+    danger: 0xF05252,
 };
 
 fn load_default_server_and_theme() -> (String, bool) {
@@ -702,6 +697,55 @@ impl Render for QuickSupportApp {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let consent = self.render_consent(cx);
+        // Botón de icono de la estética del cliente (34 px, tooltip con el nombre).
+        let ibtn = |id: &'static str, icon: IconName, label: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(32.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .text_color(rgb(p.muted))
+                .hover(|s| s.bg(rgb(p.raised)).text_color(rgb(p.text)))
+                .child(Icon::new(icon).size(px(17.)))
+                .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label).build(window, cx))
+        };
+        let card = || {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .p(px(16.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.panel))
+        };
+        let primary = |id: &'static str, icon: IconName, label: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(7.))
+                .h(px(36.))
+                .px(px(14.))
+                .rounded(px(9.))
+                .cursor_pointer()
+                .bg(rgb(p.accent))
+                .text_color(rgb(0xFFFFFF))
+                .text_sm()
+                .font_semibold()
+                .hover(|s| s.opacity(0.92))
+                .child(Icon::new(icon).size(px(16.)))
+                .child(label)
+        };
+        let online = self.device_id.is_some();
+        let pw_text = if self.show_password { self.password.clone() } else { "••••••••".into() };
+
         div()
             .relative()
             .flex()
@@ -710,68 +754,38 @@ impl Render for QuickSupportApp {
             .bg(rgb(p.canvas))
             .text_color(rgb(p.text))
             .child(
-                // Header navy estilo TeamViewer QuickSupport
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .h(px(50.))
-                    .px_3()
-                    .bg(rgb(p.header_bg))
-                    .text_color(rgb(0xFFFFFF))
+                    .h(px(52.))
+                    .px(px(14.))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                img(self.brand_logo.clone())
-                                    .size(px(30.))
-                                    .rounded_lg(),
-                            )
-                            .child(div().text_sm().font_bold().child("AgentDesk QuickSupport")),
+                            .gap(px(9.))
+                            .child(img(self.brand_logo.clone()).size(px(26.)).rounded(px(7.)))
+                            .child(div().text_sm().font_semibold().child("QuickSupport")),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .id("qs-srv-toggle")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(34.))
-                                    .rounded_lg()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(p.header_btn)))
-                                    .child(Icon::new(IconName::Settings).size(px(19.)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_server_bar = !this.show_server_bar;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("qs-theme-toggle")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(34.))
-                                    .rounded_lg()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(p.header_btn)))
-                                    .child(Icon::new(IconName::SunMoon).size(px(19.)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dark = !this.dark;
-                                        apply_theme(
-                                            cx,
-                                            if this.dark { ThemeMode::Dark } else { ThemeMode::Light },
-                                        );
-                                        cx.notify();
-                                    })),
-                            ),
+                            .gap(px(2.))
+                            .child(ibtn("qs-srv-toggle", IconName::Settings, "Servidor").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.show_server_bar = !this.show_server_bar;
+                                    cx.notify();
+                                },
+                            )))
+                            .child(ibtn("qs-theme-toggle", IconName::SunMoon, "Tema claro / oscuro").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.dark = !this.dark;
+                                    apply_theme(cx, if this.dark { ThemeMode::Dark } else { ThemeMode::Light });
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
             .child(
@@ -782,36 +796,35 @@ impl Render for QuickSupportApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .p_3()
-                    .gap_3()
+                    .px(px(14.))
+                    .pb(px(14.))
+                    .gap(px(12.))
                     .when(self.show_server_bar, |this| {
                         this.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .p_3()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(rgb(p.border))
-                                .bg(rgb(p.panel))
-                                .child(Input::new(&self.server_url_in).flex_1())
+                            card()
                                 .child(
                                     div()
-                                        .id("qs-srv-apply")
-                                        .px_3()
-                                        .py(px(6.))
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(rgb(p.accent))
-                                        .text_color(rgb(0xFFFFFF))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.))
                                         .text_xs()
                                         .font_semibold()
-                                        .child("Conectar")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.restart_host(cx);
-                                            cx.notify();
-                                        })),
+                                        .text_color(rgb(p.muted))
+                                        .child(Icon::new(IconName::Server).size(px(14.)))
+                                        .child("Servidor"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(Input::new(&self.server_url_in).flex_1())
+                                        .child(primary("qs-srv-apply", IconName::RefreshCw, "Conectar").on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.restart_host(cx);
+                                                cx.notify();
+                                            }),
+                                        )),
                                 ),
                         )
                     })
@@ -820,28 +833,42 @@ impl Render for QuickSupportApp {
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .p_3()
-                                .rounded_lg()
+                                .gap(px(10.))
+                                .p(px(12.))
+                                .rounded(px(12.))
                                 .border_1()
                                 .border_color(rgb(p.danger))
                                 .bg(rgb(p.panel))
-                                .child(div().text_xs().font_semibold().text_color(rgb(p.danger)).child(format!(
-                                    "Sesión activa: {} ({})",
-                                    inc.caller,
-                                    if inc.allow_control { "Control" } else { "Solo ver" }
-                                )))
+                                .child(Icon::new(IconName::Eye).size(px(18.)).text_color(rgb(p.danger)))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(div().text_sm().font_semibold().truncate().child(inc.caller.clone()))
+                                        .child(div().text_xs().text_color(rgb(p.muted)).child(if inc.allow_control {
+                                            "Está viendo y controlando este equipo"
+                                        } else {
+                                            "Está viendo este equipo"
+                                        })),
+                                )
                                 .child(
                                     div()
                                         .id("qs-cut-inc")
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_md()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(36.))
+                                        .rounded(px(9.))
                                         .cursor_pointer()
                                         .bg(rgb(p.danger))
                                         .text_color(rgb(0xFFFFFF))
-                                        .text_xs()
-                                        .child("Desconectar")
+                                        .hover(|s| s.opacity(0.9))
+                                        .child(Icon::new(IconName::PhoneOff).size(px(17.)))
+                                        .tooltip(|window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new("Cortar la sesión").build(window, cx)
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let _ = inc.stop_tx.send(true);
                                             this.incoming = None;
@@ -851,163 +878,115 @@ impl Render for QuickSupportApp {
                         )
                     })
                     .child(
-                        // Tarjeta ID y contraseña estilo TeamViewer QuickSupport
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .p_3()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .bg(rgb(p.panel))
-                            .child(div().text_sm().font_semibold().child("Permitir soporte remoto"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(p.muted))
-                                    .child("Compartí este ID y contraseña con tu técnico."),
-                            )
+                        card()
+                            .gap(px(14.))
                             .child(
                                 div()
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_lg()
-                                    .bg(rgb(p.canvas))
-                                    .border_1()
-                                    .border_color(rgb(p.border))
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(div().text_base().font_semibold().child("Recibir ayuda"))
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_col()
-                                            .child(div().text_xs().text_color(rgb(p.muted)).child("Tu ID"))
-                                            .child(div().text_xl().font_bold().child(self.connection_id.clone())),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("qs-copy-id")
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .size(px(30.))
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(p.raised)))
-                                            .child(Icon::new(IconName::Copy).size(px(16.)))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    this.connection_id.clone(),
-                                                ));
-                                                this.feedback_text = "ID copiado".into();
-                                                cx.notify();
-                                            })),
+                                            .text_xs()
+                                            .text_color(rgb(p.muted))
+                                            .child("Pasale este ID y la contraseña a tu técnico."),
                                     ),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_lg()
-                                    .bg(rgb(p.canvas))
-                                    .border_1()
-                                    .border_color(rgb(p.border))
+                                    .gap(px(6.))
                                     .child(
                                         div()
                                             .flex()
                                             .flex_col()
-                                            .child(div().text_xs().text_color(rgb(p.muted)).child("Contraseña"))
-                                            .child(div().text_lg().font_semibold().child(
-                                                if self.show_password {
-                                                    self.password.clone()
-                                                } else {
-                                                    "••••••••".into()
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap_1()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(div().text_xs().text_color(rgb(p.muted)).child("ID"))
                                             .child(
                                                 div()
-                                                    .id("qs-eye")
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .size(px(30.))
-                                                    .rounded_md()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(p.raised)))
-                                                    .child(Icon::new(if self.show_password {
-                                                        IconName::EyeOff
-                                                    } else {
-                                                        IconName::Eye
-                                                    }).size(px(16.)))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.show_password = !this.show_password;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("qs-rot")
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .size(px(30.))
-                                                    .rounded_md()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(p.raised)))
-                                                    .child(Icon::new(IconName::RefreshCw).size(px(16.)))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.rotate_password(cx)
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("qs-copy-pw")
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .size(px(30.))
-                                                    .rounded_md()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(p.raised)))
-                                                    .child(Icon::new(IconName::Copy).size(px(16.)))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                                            this.password.clone(),
-                                                        ));
-                                                        this.feedback_text = "Contraseña copiada".into();
-                                                        cx.notify();
-                                                    })),
+                                                    .text_size(px(28.))
+                                                    .font_family("Consolas")
+                                                    .font_semibold()
+                                                    .child(self.connection_id.clone()),
                                             ),
-                                    ),
+                                    )
+                                    .child(ibtn("qs-copy-id", IconName::Copy, "Copiar ID").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(this.connection_id.clone()));
+                                            this.feedback_text = "ID copiado".into();
+                                            cx.notify();
+                                        },
+                                    ))),
+                            )
+                            .child(div().h(px(1.)).bg(rgb(p.border)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(div().text_xs().text_color(rgb(p.muted)).child("Contraseña"))
+                                            .child(
+                                                div()
+                                                    .text_size(px(22.))
+                                                    .font_family("Consolas")
+                                                    .font_semibold()
+                                                    .child(pw_text),
+                                            ),
+                                    )
+                                    .child(
+                                        ibtn(
+                                            "qs-eye",
+                                            if self.show_password { IconName::EyeOff } else { IconName::Eye },
+                                            if self.show_password { "Ocultar" } else { "Mostrar" },
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_password = !this.show_password;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(ibtn("qs-rot", IconName::RefreshCw, "Nueva contraseña").on_click(
+                                        cx.listener(|this, _, _, cx| this.rotate_password(cx)),
+                                    ))
+                                    .child(ibtn("qs-copy-pw", IconName::Copy, "Copiar contraseña").on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(this.password.clone()));
+                                            this.feedback_text = "Contraseña copiada".into();
+                                            cx.notify();
+                                        }),
+                                    )),
                             )
                             .when(!self.feedback_text.is_empty(), |this| {
                                 this.child(
-                                    div().text_xs().text_color(rgb(p.accent)).child(self.feedback_text.clone()),
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_xs()
+                                        .text_color(rgb(p.success))
+                                        .child(Icon::new(IconName::Check).size(px(14.)))
+                                        .child(self.feedback_text.clone()),
                                 )
                             }),
                     )
                     .child(
-                        // Solicitar soporte en cola (Ticket QuickSupport)
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .p_3()
-                            .rounded_xl()
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .bg(rgb(p.panel))
-                            .child(div().text_sm().font_semibold().child("Solicitar asistencia a un técnico"))
+                        card()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(Icon::new(IconName::MessageSquare).size(px(16.)).text_color(rgb(p.accent)))
+                                    .child(div().text_sm().font_semibold().child("Pedir que te llamen")),
+                            )
                             .child(Input::new(&self.req_name_in))
                             .child(Input::new(&self.req_contact_in))
                             .child(Input::new(&self.req_desc_in))
@@ -1016,32 +995,31 @@ impl Render for QuickSupportApp {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .pt_1()
+                                    .gap(px(8.))
                                     .child(
-                                        div()
-                                            .id("qs-send-ticket")
-                                            .px_4()
-                                            .py_2()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(rgb(p.accent))
-                                            .text_color(rgb(0xFFFFFF))
-                                            .text_xs()
-                                            .font_semibold()
-                                            .child(if self.sending_ticket {
-                                                "Enviando…"
-                                            } else {
-                                                "Enviar solicitud a cola"
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if !this.sending_ticket {
-                                                    this.submit_support_ticket(cx);
-                                                }
-                                            })),
+                                        primary(
+                                            "qs-send-ticket",
+                                            IconName::Send,
+                                            if self.sending_ticket { "Enviando…" } else { "Enviar" },
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.sending_ticket {
+                                                this.submit_support_ticket(cx);
+                                            }
+                                        })),
                                     )
                                     .when_some(self.ticket_code.clone(), |this, code| {
                                         this.child(
-                                            div().text_xs().font_bold().text_color(rgb(p.success)).child(code),
+                                            div()
+                                                .px(px(10.))
+                                                .py(px(4.))
+                                                .rounded(px(999.))
+                                                .bg(rgb(p.raised))
+                                                .text_xs()
+                                                .font_family("Consolas")
+                                                .font_semibold()
+                                                .text_color(rgb(p.success))
+                                                .child(code),
                                         )
                                     }),
                             )
@@ -1054,18 +1032,15 @@ impl Render for QuickSupportApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .h_7()
-                    .px_4()
+                    .gap(px(8.))
+                    .h(px(30.))
+                    .px(px(14.))
                     .border_t_1()
                     .border_color(rgb(p.border))
-                    .bg(rgb(p.panel))
                     .text_xs()
                     .text_color(rgb(p.muted))
-                    .child(div().size_2().rounded_full().bg(rgb(
-                        if self.device_id.is_some() { p.success } else { p.muted },
-                    )))
-                    .child(self.status_text.clone()),
+                    .child(div().size(px(7.)).rounded_full().bg(rgb(if online { p.success } else { p.muted })))
+                    .child(div().flex_1().truncate().child(self.status_text.clone())),
             )
             .children(consent)
     }

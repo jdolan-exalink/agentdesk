@@ -2307,26 +2307,21 @@ pub async fn sse_events(
 pub async fn list_downloads(State(state): State<AppState>) -> Json<Vec<DownloadArtifactDto>> {
     let version = env!("CARGO_PKG_VERSION");
     let desktop_file = format!("agentdesk-desktop-v{version}-x64.exe");
-    let host_file = format!("agentdesk-host-v{version}-x64.exe");
     let quicksupport_file = format!("agentdesk-quicksupport-v{version}-x64.exe");
     let candidates = [
+        // Descargas públicas: solo el cliente y QuickSupport. El servidor se distribuye
+        // aparte (dist.rs) y solo lo ve el administrador de la instancia.
         (
             "desktop",
-            "AgentDesk Desktop Client",
+            "AgentDesk",
             desktop_file.as_str(),
-            "Consola nativa de técnicos + visor remoto wgpu",
-        ),
-        (
-            "host",
-            "AgentDesk Host Agent",
-            host_file.as_str(),
-            "Agente residente Windows para acceso desatendido y captura DXGI",
+            "Cliente para técnicos: conectarse a equipos, explorador de archivos, chat y pizarra. También deja este equipo accesible.",
         ),
         (
             "quicksupport",
-            "AgentDesk QuickSupport (Portable)",
+            "AgentDesk QuickSupport",
             quicksupport_file.as_str(),
-            "Ejecutable portable sin instalación, inicia directamente en modo QuickSupport",
+            "Para quien recibe ayuda: se abre sin instalar y muestra un ID y una contraseña para compartir.",
         ),
     ];
     let mut out = Vec::new();

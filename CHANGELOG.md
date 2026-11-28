@@ -4,6 +4,13 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.12 — 2026-11-28
+- Sitio web nuevo con la misma estética del cliente: página de producto, descargas, asistencia y documentación, con tema claro y oscuro.
+- Descargas públicas: solo el cliente AgentDesk y QuickSupport.
+- QuickSupport con el diseño nuevo: ID y contraseña grandes, acciones con íconos y aviso claro cuando alguien está conectado.
+- El servidor se distribuye aparte: instalador para Windows y una línea de curl para Linux. Solo lo ve el administrador de la instancia en Descargas.
+- Las cuentas nuevas se crean como usuarios normales salvo que el administrador elija otro rol; solo el administrador de la instancia puede crear otro administrador de instancia.
+
 ## 0.1.11 — 2026-11-28
 - Explorador de archivos nuevo (botón de carpeta en la barra de la sesión): este equipo a la izquierda y el remoto a la derecha, con unidades, accesos a Escritorio/Documentos/Descargas, selección múltiple y arrastrar y soltar en los dos sentidos.
 - Copias sin límite de tamaño, de carpetas completas, con barra de progreso, velocidad, tiempo restante y botón para cancelar. Si un archivo ya existe, elegís reemplazar, mantener ambos u omitir.

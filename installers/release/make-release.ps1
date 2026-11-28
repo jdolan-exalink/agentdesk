@@ -28,12 +28,25 @@ New-Item -ItemType Directory -Force $Out | Out-Null
 Write-Host "== AgentDesk $V -> $Out"
 
 if (-not $SkipBuild) {
-    cargo build --release -p agentdesk-desktop-gpui -p agentdesk-host -p agentdesk-quicksupport -p agentdesk-identity --bin agentdesk-desktop-gpui --bin agentdesk-host --bin agentdesk-quicksupport --bin agentdesk-release-sign
+    cargo build --release -p agentdesk-desktop-gpui -p agentdesk-host -p agentdesk-quicksupport -p agentdesk-identity -p agentdesk-server --bin agentdesk-desktop-gpui --bin agentdesk-host --bin agentdesk-quicksupport --bin agentdesk-release-sign --bin agentdesk-server
     if ($LASTEXITCODE -ne 0) { throw 'cargo build falló' }
 }
 Copy-Item target\release\agentdesk-desktop-gpui.exe "$Out\agentdesk-desktop-v$V-x64.exe" -Force
 Copy-Item target\release\agentdesk-host.exe "$Out\agentdesk-host-v$V-x64.exe" -Force
 Copy-Item target\release\agentdesk-quicksupport.exe "$Out\agentdesk-quicksupport-v$V-x64.exe" -Force
+
+# Instalador del servidor para Windows: zip con el servidor, el instalador y los exes que
+# ofrece su centro de descargas (cliente y QuickSupport).
+$WinPkg = Join-Path $Out "server-windows"
+Remove-Item -Recurse -Force $WinPkg -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $WinPkg | Out-Null
+Copy-Item target\release\agentdesk-server.exe "$WinPkg\agentdesk-server.exe" -Force
+Copy-Item installers\windows\server-setup\* $WinPkg -Force
+Copy-Item "$Out\agentdesk-desktop-v$V-x64.exe", "$Out\agentdesk-quicksupport-v$V-x64.exe" $WinPkg -Force
+$WinZip = Join-Path $Out "agentdesk-server-v$V-windows-x64.zip"
+Remove-Item -Force $WinZip -ErrorAction SilentlyContinue
+Compress-Archive -Path "$WinPkg\*" -DestinationPath $WinZip
+Remove-Item -Recurse -Force $WinPkg
 
 if (-not $SkipLinux) {
     $env:MSYS_NO_PATHCONV = '1'
@@ -51,7 +64,7 @@ $deploy = @"
 `$R = '$Server'
 `$D = '$Out'
 ssh `$R 'mkdir -p /root/agentdesk-$V-staging'
-scp "`$D\agentdesk-server" "`$D\agentdesk-desktop-v$V-x64.exe" "`$D\agentdesk-host-v$V-x64.exe" "`$D\agentdesk-quicksupport-v$V-x64.exe" "`$D\agentdesk-desktop-update.json" "`$D\deploy-remote.sh" "`${R}:/root/agentdesk-$V-staging/"
+scp "`$D\agentdesk-server" "`$D\agentdesk-server-v$V-windows-x64.zip" "`$D\agentdesk-desktop-v$V-x64.exe" "`$D\agentdesk-host-v$V-x64.exe" "`$D\agentdesk-quicksupport-v$V-x64.exe" "`$D\agentdesk-desktop-update.json" "`$D\deploy-remote.sh" "`${R}:/root/agentdesk-$V-staging/"
 ssh `$R "sed -i 's/\r`$//' /root/agentdesk-$V-staging/deploy-remote.sh && bash /root/agentdesk-$V-staging/deploy-remote.sh"
 "@
 Set-Content -Path "$Out\deploy.ps1" -Value $deploy -Encoding UTF8
@@ -79,6 +92,9 @@ for c in desktop host quicksupport; do
   install -m 0644 "$STG/agentdesk-$c-v$V-x64.exe" "$ART/agentdesk-$c-v$V-x64.exe"
   install -m 0644 "$STG/agentdesk-$c-v$V-x64.exe" "$ART/agentdesk-$c.exe"
 done
+# Distribución del servidor (solo la ve el administrador de la instancia).
+install -m 0644 "$STG/agentdesk-server-v$V-windows-x64.zip" "$ART/agentdesk-server-v$V-windows-x64.zip"
+install -m 0644 "$STG/agentdesk-server" "$ART/agentdesk-server-v$V-linux-x64"
 install -m 0755 "$STG/agentdesk-server" /usr/local/bin/agentdesk-server.new
 mv -f /usr/local/bin/agentdesk-server.new /usr/local/bin/agentdesk-server
 systemctl restart agentdesk-server
@@ -96,6 +112,7 @@ echo "manifiesto $(sha256sum "$ART/agentdesk-desktop-update.json" | cut -c1-16)"
 
 echo "== Borrando versiones viejas"
 find "$ART" -maxdepth 1 -name 'agentdesk-*-v*-x64.exe' ! -name "*-v$V-x64.exe" -print -delete
+find "$ART" -maxdepth 1 -name 'agentdesk-server-v*' ! -name "agentdesk-server-v$V-*" -print -delete
 find /root -maxdepth 1 -type d -name 'agentdesk-*-staging' ! -name "agentdesk-$V-staging" -print -exec rm -rf {} +
 ls -1dt /root/agentdesk-backups/*/ 2>/dev/null | tail -n +4 | while read -r d; do echo "$d"; rm -rf "$d"; done
 
