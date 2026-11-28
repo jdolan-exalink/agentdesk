@@ -38,6 +38,14 @@ pub(crate) fn base_url(headers: &HeaderMap, state: &AppState) -> String {
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c)));
+    // Si llegaron por el dominio público, usar su URL (con https) aunque el
+    // proxy inverso no mande X-Forwarded-Proto o mande "http".
+    let public = state.public_url.trim_end_matches('/');
+    if let Some(h) = host {
+        if public.split("://").nth(1).is_some_and(|p| p.eq_ignore_ascii_case(h)) {
+            return public.to_string();
+        }
+    }
     match host {
         Some(h) => {
             let proto = headers
