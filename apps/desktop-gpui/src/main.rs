@@ -450,6 +450,8 @@ pub struct Client {
     pub new_agenda_device_idx: usize,
     pub new_agenda_group_idx: usize,
     pub group_name_in: Entity<InputState>,
+    /// Buscador de la vista árbol de la libreta.
+    pub tree_filter_in: Entity<InputState>,
     pub group_desc_in: Entity<InputState>,
     pub share_email_in: Entity<InputState>,
     pub share_perm: String,
@@ -657,6 +659,7 @@ impl Client {
             new_agenda_device_idx: 0,
             new_agenda_group_idx: 0,
             group_name_in: mk(window, cx, "Nombre del grupo", "", false),
+            tree_filter_in: mk(window, cx, "Buscar grupo, equipo o ID", "", false),
             group_desc_in: mk(window, cx, "Descripción", "", false),
             share_email_in: mk(window, cx, "usuario@empresa.com", "", false),
             share_perm: "read_write".into(),
@@ -760,6 +763,11 @@ impl Client {
         })
         .detach();
 
+        cx.subscribe(&client.tree_filter_in, |_, _, _: &InputEvent, cx| cx.notify()).detach();
+        // Vista previa de la libreta en árbol sin servidor: AGENTDESK_TREE_DEMO=1.
+        if std::env::var("AGENTDESK_TREE_DEMO").is_ok_and(|v| v == "1") {
+            client.apply_tree_demo();
+        }
         client.check_server(cx);
         client.schedule_update_checks(cx);
         client.restart_host(cx);
@@ -5416,6 +5424,30 @@ impl Client {
                                     }
                                 )),
                         )
+                        .child({
+                            // Color de la carpeta (preferencia local de este equipo).
+                            let cur = self.group_color(gid, p);
+                            let mut sw = div().flex().flex_wrap().gap(px(6.)).px_3().py(px(6.));
+                            for (i, c) in crate::shell::FOLDER_COLORS.iter().copied().enumerate() {
+                                sw = sw.child(
+                                    div()
+                                        .id(SharedString::from(format!("gctx-color-{i}")))
+                                        .size(px(18.))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(rgb(c))
+                                        .border_2()
+                                        .border_color(rgb(if c == cur { p.text } else { p.panel }))
+                                        .hover(|s| s.border_color(rgb(p.muted)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_group_color(gid, c);
+                                            this.grp_ctx_menu = None;
+                                            cx.notify();
+                                        })),
+                                );
+                            }
+                            sw
+                        })
                         .when(can_write, |this| {
                             this.child(item("gctx-add-comp", IconName::Monitor, "Agregar ordenador", false).on_click(
                                 cx.listener(move |this, _, window, cx| {
@@ -6409,4 +6441,50 @@ fn run_panel_demo(light: bool) {
         );
         drop(ptx);
     });
+}
+
+impl Client {
+    /// Datos de ejemplo para ver la libreta en árbol sin servidor (AGENTDESK_TREE_DEMO=1).
+    fn apply_tree_demo(&mut self) {
+        let me = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let org = Uuid::new_v4();
+        let now = chrono::Utc::now();
+        self.auth = serde_json::from_value(serde_json::json!({
+            "token": "demo", "expires_at": now,
+            "user": {"id": me, "organization_id": org, "organization_name": "Demo", "email": "juan@demo", "display_name": "Juan", "role": "technician"}
+        }))
+        .ok();
+        let mut groups = vec![];
+        for (i, (name, owner, shared)) in [("AXION", me, true), ("ALBA", me, false), ("SODECAR", other, false), ("My computers", me, false)].into_iter().enumerate() {
+            let gid = Uuid::from_u128(i as u128 + 1);
+            groups.push(serde_json::json!({
+                "id": gid, "organization_id": org, "name": name, "description": "", "owner_user_id": owner,
+                "owner_email": if owner == me { "juan@demo" } else { "otro@demo" },
+                "my_permission": if owner == me { "full_control" } else { "read_write" }, "device_count": 3,
+                "shares": if shared { serde_json::json!([{"id": Uuid::new_v4(), "group_id": gid, "user_id": other, "user_email": "otro@demo", "user_display_name": "Otro", "permission": "read_write", "created_at": now}]) } else { serde_json::json!([]) },
+                "created_at": now
+            }));
+        }
+        self.groups = serde_json::from_value(serde_json::Value::Array(groups)).unwrap_or_default();
+        let names = ["ADM1", "ADM2", "ISLA 1", "ISLA2", "NOCHERO", "SERVER01", "SHOP", "Milagros Oficina", "PC-SUELTA"];
+        let devs: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                serde_json::json!({
+                    "id": Uuid::new_v4(), "organization_id": org, "public_code": format!("{}", 510_000_000 + i * 7_919_331),
+                    "ed25519_pubkey": "", "hostname": n, "os_name": "Windows", "os_arch": "x64", "agent_version": "0.1.14",
+                    "kind": "desktop", "screen_width": 1920, "screen_height": 1080, "private_mem_mb": 0.0,
+                    "status": if i % 3 == 0 { "offline" } else { "online" }, "last_heartbeat_at": now,
+                    "group_id": if i < 8 { Some(Uuid::from_u128((i % 4) as u128 + 1)) } else { None },
+                    "icon_kind": if n.starts_with("SERVER") { "server" } else { "desktop" }
+                })
+            })
+            .collect();
+        self.devices = serde_json::from_value(serde_json::Value::Array(devs)).unwrap_or_default();
+        self.cfg.devices_tree = true;
+        self.cfg.group_colors.insert(Uuid::from_u128(2).to_string(), "#F97316".into());
+        self.page = Page::Devices;
+    }
 }

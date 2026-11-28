@@ -4,6 +4,13 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.15 — 2026-11-28
+- Libreta en vista árbol (botón de carpetas en Dispositivos): cada grupo es una carpeta con sus equipos adentro, se expande y contrae, con buscador y "Sin grupo" al final.
+- Clic derecho en una carpeta: compartir el grupo, agregar equipos, renombrar y elegir el color de la carpeta.
+- Una nubecita al lado de los grupos compartidos (los que compartiste vos y los que te compartieron).
+- Doble clic en un equipo en línea conecta; clic derecho abre su menú de siempre.
+- Los grupos propios y los compartidos con vos se separan bien en la columna de grupos.
+
 ## 0.1.14 — 2026-11-28
 - Panel nuevo en el equipo controlado: quién está conectado, tiempo de sesión y botones de chat, micrófono, pizarra, borrar pizarra, pausar el control y cortar. Se puede minimizar al costado.
 - Voz en la sesión: el técnico abre el micrófono desde la barra de la sesión y el usuario desde su panel. Mientras hay voz no se manda el audio del equipo, para evitar eco (mejor con auriculares).

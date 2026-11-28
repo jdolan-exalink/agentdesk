@@ -63,6 +63,15 @@ pub struct DesktopConfig {
     pub saved_auth_token: Option<String>,
     #[serde(default)]
     pub saved_auth_server_url: Option<String>,
+    /// Libreta en vista árbol (carpetas con sus equipos).
+    #[serde(default)]
+    pub devices_tree: bool,
+    /// Color de cada carpeta (id del grupo → "#RRGGBB"). Es preferencia de este equipo.
+    #[serde(default)]
+    pub group_colors: std::collections::HashMap<String, String>,
+    /// Carpetas contraídas en la vista árbol ("none" = Sin grupo).
+    #[serde(default)]
+    pub tree_collapsed: Vec<String>,
 }
 
 impl Default for DesktopConfig {
@@ -80,6 +89,9 @@ impl Default for DesktopConfig {
             window_bounds: None,
             saved_auth_token: None,
             saved_auth_server_url: None,
+            devices_tree: false,
+            group_colors: Default::default(),
+            tree_collapsed: Vec::new(),
         }
     }
 }

@@ -1597,14 +1597,18 @@ impl Client {
             .groups
             .clone()
             .into_iter()
-            .partition(|g| g.my_permission == "owner" || g.my_permission.is_empty());
+            .partition(|g| self.group_is_mine(g));
         let group_row = |this: &mut Self, g: crate::DeviceGroupDto, icon: IconName, cx: &mut Context<Self>| {
             let gid = g.id;
             let gname = g.name.clone();
             let perm = g.my_permission.clone();
             let on = !on_agenda && filter == DevFilter::Group(gid);
-            let _ = this;
+            let color = this.group_color(gid, p);
+            let shared = !g.shares.is_empty() || !this.group_is_mine(&g);
             row(SharedString::from(format!("grp-{gid}")), icon, g.name.clone(), g.device_count.to_string(), on)
+                .relative()
+                .child(div().absolute().left(px(10.)).top(px(9.)).size(px(16.)).text_color(rgb(color)).child(Icon::new(icon).size(px(16.))))
+                .when(shared, |d| d.child(div().absolute().right(px(28.)).top(px(10.)).text_color(rgb(p.accent)).child(Icon::new(IconName::Cloud).size(px(13.)))))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.devices_filter = DevFilter::Group(gid);
                     this.go(Page::Devices, cx);
@@ -1719,9 +1723,12 @@ impl Client {
 
     pub fn render_devices_v2(&mut self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
-        let groups_col = self.render_groups_column(cx);
+        let tree_mode = self.cfg.devices_tree && self.page == Page::Devices && self.auth.is_some();
+        let groups_col = (!tree_mode).then(|| self.render_groups_column(cx));
 
-        let content: AnyElement = if self.page == Page::Agenda {
+        let content: AnyElement = if tree_mode {
+            self.render_device_tree(cx).into_any_element()
+        } else if self.page == Page::Agenda {
             div()
                 .id("agenda-scroll")
                 .flex_1()
@@ -1754,7 +1761,7 @@ impl Client {
             .flex()
             .size_full()
             .min_h_0()
-            .child(groups_col)
+            .children(groups_col)
             .child(content)
             .when_some(drawer, |d, dr| d.child(dr))
     }
@@ -1805,6 +1812,14 @@ impl Client {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.load_devices(cx);
                                 this.load_agenda_groups(cx);
+                            })),
+                    )
+                    .child(
+                        icon_btn_sm("dev-tree", IconName::FolderTree, "Vista árbol (carpetas y equipos)", false, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cfg.devices_tree = true;
+                                let _ = this.cfg.save(&this.config_path);
+                                cx.notify();
                             })),
                     )
                 }),
@@ -2630,5 +2645,343 @@ impl Client {
                         }),
                 ),
         )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vista árbol de la libreta: carpetas (grupos) con sus equipos adentro.
+// ---------------------------------------------------------------------------
+
+/// Colores para las carpetas (se eligen con clic derecho → color).
+pub const FOLDER_COLORS: [u32; 9] = [
+    0x8C95A8, 0x3B7BFF, 0x2BC46A, 0xF5A524, 0xF05252, 0xA855F7, 0x14B8A6, 0xEC4899, 0xF97316,
+];
+
+impl Client {
+    /// El grupo es mío (lo creé yo). Los compartidos conmigo llevan la nube.
+    pub fn group_is_mine(&self, g: &crate::DeviceGroupDto) -> bool {
+        match (&self.auth, g.owner_user_id) {
+            (Some(a), Some(owner)) => a.user.id == owner,
+            _ => true,
+        }
+    }
+
+    pub fn group_color(&self, gid: Uuid, p: Palette) -> u32 {
+        self.cfg
+            .group_colors
+            .get(&gid.to_string())
+            .and_then(|h| u32::from_str_radix(h.trim_start_matches('#'), 16).ok())
+            .unwrap_or(p.accent)
+    }
+
+    pub fn set_group_color(&mut self, gid: Uuid, color: u32) {
+        self.cfg.group_colors.insert(gid.to_string(), format!("#{color:06X}"));
+        let _ = self.cfg.save(&self.config_path);
+    }
+
+    fn render_device_tree(&mut self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let q = self.tree_filter_in.read(cx).value().trim().to_lowercase();
+
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(20.))
+            .pt_1()
+            .pb(px(10.))
+            .child(Icon::new(IconName::FolderTree).size(px(16.)).text_color(rgb(p.muted)))
+            .child(div().text_sm().font_semibold().child("Libreta"))
+            .child(div().text_xs().text_color(rgb(p.faint)).child(format!(
+                "{} grupos · {} equipos",
+                self.groups.len(),
+                self.devices.len()
+            )))
+            .child(div().flex_1())
+            .child(
+                icon_btn_sm("tree-expand-all", IconName::ChevronDown, "Expandir todo", false, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.cfg.tree_collapsed.clear();
+                        let _ = this.cfg.save(&this.config_path);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                icon_btn_sm("tree-collapse-all", IconName::ChevronRight, "Contraer todo", false, p).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.cfg.tree_collapsed = this.groups.iter().map(|g| g.id.to_string()).collect();
+                        this.cfg.tree_collapsed.push("none".into());
+                        let _ = this.cfg.save(&this.config_path);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                icon_btn_sm("tree-new-group", IconName::FolderPlus, "Nuevo grupo", false, p).on_click(cx.listener(
+                    |this, _, window, cx| this.open_create_group_modal(window, cx),
+                )),
+            )
+            .child(
+                icon_btn_sm("tree-refresh", IconName::RefreshCw, "Actualizar", false, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.load_devices(cx);
+                        this.load_agenda_groups(cx);
+                    },
+                )),
+            )
+            .child(
+                icon_btn_sm("tree-off", IconName::LayoutList, "Vista de lista", false, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.cfg.devices_tree = false;
+                        let _ = this.cfg.save(&this.config_path);
+                        cx.notify();
+                    },
+                )),
+            );
+
+        let mut tree = div()
+            .id("dev-tree")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .px(px(12.))
+            .pb_4()
+            .overflow_y_scrollbar();
+
+        // Grupos propios primero, después los compartidos conmigo; al final "Sin grupo".
+        let mut groups = self.groups.clone();
+        groups.sort_by_key(|g| (!self.group_is_mine(g), g.name.to_lowercase()));
+        let mut sections: Vec<(Option<crate::DeviceGroupDto>, Vec<agentdesk_protocol::DeviceDto>)> = groups
+            .into_iter()
+            .map(|g| {
+                let devs = self.devices.iter().filter(|d| d.group_id == Some(g.id)).cloned().collect();
+                (Some(g), devs)
+            })
+            .collect();
+        let known: std::collections::HashSet<Uuid> = self.groups.iter().map(|g| g.id).collect();
+        let loose: Vec<_> = self
+            .devices
+            .iter()
+            .filter(|d| d.group_id.is_none_or(|g| !known.contains(&g)))
+            .cloned()
+            .collect();
+        if !loose.is_empty() {
+            sections.push((None, loose));
+        }
+
+        for (g, mut devs) in sections {
+            let key = g.as_ref().map(|g| g.id.to_string()).unwrap_or_else(|| "none".into());
+            devs.sort_by_key(|d| (!d.status.to_lowercase().contains("online"), d.hostname.to_lowercase()));
+            let label_of = |d: &agentdesk_protocol::DeviceDto| {
+                self.agenda
+                    .iter()
+                    .find(|a| a.device_id == Some(d.id))
+                    .map(|a| a.alias.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| d.hostname.clone())
+            };
+            if !q.is_empty() {
+                let gmatch = g.as_ref().is_some_and(|g| g.name.to_lowercase().contains(&q));
+                if !gmatch {
+                    devs.retain(|d| {
+                        label_of(d).to_lowercase().contains(&q) || d.public_code.replace(' ', "").contains(&q.replace(' ', ""))
+                    });
+                    if devs.is_empty() {
+                        continue;
+                    }
+                }
+            }
+            let collapsed = q.is_empty() && self.cfg.tree_collapsed.contains(&key);
+            let online_n = devs.iter().filter(|d| d.status.to_lowercase().contains("online")).count();
+            let (name, color, shared, owned_share) = match &g {
+                Some(g) => {
+                    let mine = self.group_is_mine(g);
+                    (g.name.clone(), self.group_color(g.id, p), !mine || !g.shares.is_empty(), mine && !g.shares.is_empty())
+                }
+                None => ("Sin grupo".to_string(), p.faint, false, false),
+            };
+            let share_tip: SharedString = match &g {
+                Some(g) if owned_share => format!("Compartido con {} persona(s)", g.shares.len()).into(),
+                Some(g) if shared => format!("Compartido por {}", g.owner_email).into(),
+                _ => "".into(),
+            };
+            let key2 = key.clone();
+            let mut row = div()
+                .id(SharedString::from(format!("tree-g-{key}")))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(36.))
+                .px(px(8.))
+                .mt(px(2.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(p.raised)))
+                .child(
+                    Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
+                        .size(px(14.))
+                        .text_color(rgb(p.faint)),
+                )
+                .child(
+                    Icon::new(if collapsed { IconName::Folder } else { IconName::FolderOpen })
+                        .size(px(18.))
+                        .text_color(rgb(color)),
+                )
+                .child(div().text_sm().font_semibold().truncate().child(name.clone()))
+                .when(shared, |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("tree-cloud-{key}")))
+                            .text_color(rgb(p.accent))
+                            .child(Icon::new(IconName::Cloud).size(px(14.)))
+                            .tooltip(tip(share_tip.clone())),
+                    )
+                })
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.faint))
+                        .child(format!("{online_n}/{}", devs.len())),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(i) = this.cfg.tree_collapsed.iter().position(|k| *k == key2) {
+                        this.cfg.tree_collapsed.remove(i);
+                    } else {
+                        this.cfg.tree_collapsed.push(key2.clone());
+                    }
+                    let _ = this.cfg.save(&this.config_path);
+                    cx.notify();
+                }));
+            if let Some(g) = &g {
+                let (gid, gname, perm) = (g.id, g.name.clone(), g.my_permission.clone());
+                row = row.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.dev_ctx_menu = None;
+                        this.grp_ctx_menu = Some(crate::GroupContextMenu {
+                            pos: ev.position,
+                            group_id: gid,
+                            group_name: gname.clone(),
+                            my_permission: perm.clone(),
+                        });
+                        cx.notify();
+                    }),
+                );
+            }
+            tree = tree.child(row);
+            if collapsed {
+                continue;
+            }
+            if devs.is_empty() {
+                tree = tree.child(
+                    div().pl(px(52.)).py(px(6.)).text_xs().text_color(rgb(p.faint)).child("Sin equipos"),
+                );
+            }
+            for d in devs {
+                let did = d.id;
+                let online = d.status.to_lowercase().contains("online");
+                let is_sel = self.selected_device_id == Some(did);
+                let label = label_of(&d);
+                let aid = self.agenda.iter().find(|a| a.device_id == Some(did)).map(|a| a.id);
+                let (l1, l2, l3, l4) = (label.clone(), label.clone(), label.clone(), label.clone());
+                let code = d.public_code.clone();
+                let rowg = SharedString::from(format!("trow-{did}"));
+                tree = tree.child(
+                    div()
+                        .id(SharedString::from(format!("tree-d-{did}")))
+                        .group(rowg.clone())
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(36.))
+                        .pl(px(44.))
+                        .pr(px(8.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .when(is_sel, |s| s.bg(rgb(p.active)))
+                        .when(!is_sel, |s| s.hover(|s| s.bg(rgb(p.raised))))
+                        .child(dot(if online { p.success } else { p.faint }))
+                        .child(Icon::new(device_icon(&d.icon_kind)).size(px(16.)).text_color(rgb(p.muted)))
+                        .child(div().text_sm().truncate().text_color(rgb(if online { p.text } else { p.muted })).child(label))
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_xs()
+                                .text_color(rgb(p.faint))
+                                .child(group_id(&d.public_code)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(2.))
+                                .w(px(60.))
+                                .justify_end()
+                                .when(!is_sel, |x| x.opacity(0.).group_hover(rowg, |s| s.opacity(1.)))
+                                .when(online, |x| {
+                                    x.child(
+                                        icon_btn_sm(SharedString::from(format!("tree-ctrl-{did}")), IconName::MousePointer2, "Controlar", false, p)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.start_managed_session(did, None, true, l1.clone(), cx);
+                                            })),
+                                    )
+                                })
+                                .when(!online, |x| {
+                                    x.child(
+                                        icon_btn_sm(SharedString::from(format!("tree-wol-{did}")), IconName::Power, "Encender (Wake-on-LAN)", false, p)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.trigger_wol(did, l2.clone(), cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                            this.selected_device_id = Some(did);
+                            // Doble clic conecta, como en la lista.
+                            if ev.click_count() >= 2 && online {
+                                this.start_managed_session(did, None, true, l3.clone(), cx);
+                            }
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                this.selected_device_id = Some(did);
+                                this.grp_ctx_menu = None;
+                                this.dev_ctx_menu = Some(crate::DeviceContextMenu {
+                                    pos: ev.position,
+                                    device_id: Some(did),
+                                    agenda_id: aid,
+                                    history_idx: None,
+                                    hostname: l4.clone(),
+                                    connection_id: code.clone(),
+                                    submenu: None,
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+        }
+        if self.devices.is_empty() && self.groups.is_empty() {
+            tree = tree.child(
+                div().px_3().py_4().text_sm().text_color(rgb(p.muted)).child("Todavía no hay grupos ni equipos."),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(toolbar)
+            .child(div().px(px(20.)).pb_2().child(Input::new(&self.tree_filter_in)))
+            .child(tree)
     }
 }
