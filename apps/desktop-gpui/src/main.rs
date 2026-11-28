@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod ai_config;
 mod config;
 mod file_browser;
 mod host;
@@ -7,6 +8,7 @@ mod pages;
 mod session_panel;
 mod shell;
 mod theme;
+mod os_icons;
 mod ui;
 mod updater;
 mod viewer;
@@ -521,6 +523,11 @@ pub struct Client {
     pub ai_chat_model: String,
     pub ai_chat_effort: String,
     pub ai_chat_model_picker_open: bool,
+    /// Popup de configuración IA abierto y desplegable activo dentro de él.
+    pub ai_cfg_open: bool,
+    pub ai_cfg_drop: Option<&'static str>,
+    /// Desplegable abierto en el panel de chat IA ("model" | "device").
+    pub ai_chat_drop: Option<&'static str>,
     pub ai_chat_session_id: Option<Uuid>,
     pub ai_chat_sessions: Vec<AiChatSessionSummaryDto>,
     pub ai_chat_messages: Vec<AiChatMessageDto>,
@@ -719,6 +726,9 @@ impl Client {
             ai_chat_model: "gpt-6-luna".into(),
             ai_chat_effort: "high".into(),
             ai_chat_model_picker_open: false,
+            ai_cfg_open: false,
+            ai_cfg_drop: None,
+            ai_chat_drop: None,
             ai_chat_session_id: None,
             ai_chat_sessions: Vec::new(),
             ai_chat_messages: Vec::new(),
@@ -4101,33 +4111,6 @@ impl Client {
     fn render_ai_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let connected = self.is_ai_connected();
-        let dev_idx = self.ai_device_idx;
-        let dev_label = if dev_idx == 0 {
-            "Equipo: General".to_string()
-        } else {
-            self.devices
-                .get(dev_idx - 1)
-                .map(|d| format!("Equipo: {}", d.hostname))
-                .unwrap_or_else(|| "Equipo: General".into())
-        };
-        let active_model = if self.ai_chat_model.trim().is_empty() {
-            self.ai_selected_model.clone()
-        } else {
-            self.ai_chat_model.clone()
-        };
-        let active_effort = if self.ai_chat_effort.trim().is_empty() {
-            self.ai_reasoning_effort.clone()
-        } else {
-            self.ai_chat_effort.clone()
-        };
-        let current_efforts = self
-            .ai_models_info
-            .iter()
-            .find(|(id, _, _)| id == &active_model)
-            .map(|(_, _, e)| e.clone())
-            .filter(|e| !e.is_empty())
-            .unwrap_or_else(|| vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]);
-
         div()
             .flex()
             .flex_col()
@@ -4204,8 +4187,7 @@ impl Client {
                                     if this.auth.is_none() {
                                         this.login_open = true;
                                     } else {
-                                        this.page = Page::Ai;
-                                        this.ai_subtab = "oauth";
+                                        this.open_ai_config(cx);
                                     }
                                     cx.notify();
                                 })),
@@ -4216,37 +4198,9 @@ impl Client {
                 let sessions = self.ai_chat_sessions.clone();
                 let msgs = self.ai_chat_messages.clone();
                 let active_sid = self.ai_chat_session_id;
-                let models_info = self.ai_models_info.clone();
-                let picker_open = self.ai_chat_model_picker_open;
+                let controls = self.render_ai_chat_controls(p, cx);
 
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            subtle_button(dev_label, "chat-pick-dev", p)
-                                .id("chat-pick-dev")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let n = this.devices.len() + 1;
-                                    this.ai_device_idx = (this.ai_device_idx + 1) % n;
-                                    this.start_new_ai_session(cx);
-                                    this.load_ai_chat_sessions(cx);
-                                })),
-                        )
-                        .child(
-                            subtle_button(
-                                if self.ai_include_diag { "Con RMM" } else { "Sin RMM" },
-                                "chat-tog-rmm",
-                                p,
-                            )
-                            .id("chat-tog-rmm")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ai_include_diag = !this.ai_include_diag;
-                                cx.notify();
-                            })),
-                        ),
-                )
+                d.child(controls)
                 .when(!sessions.is_empty(), |d2| {
                     d2.child(
                         div()
@@ -4321,74 +4275,6 @@ impl Client {
                             d2.child(div().text_xs().text_color(rgb(p.accent)).child("Consultando con IA…"))
                         }),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            subtle_button(active_model.to_string(), "chat-model-tog", p)
-                                .id("chat-model-tog")
-                                .when(picker_open, |b| b.bg(rgb(p.active)).border_color(rgb(p.accent)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ai_chat_model_picker_open = !this.ai_chat_model_picker_open;
-                                    if this.ai_chat_model_picker_open && this.ai_models_info.is_empty() {
-                                        this.load_ai_models(cx);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .children(current_efforts.into_iter().map(|eff| {
-                            let e_click = eff.clone();
-                            let is_eff = eff == active_effort;
-                            subtle_button(eff.clone(), format!("ceff-{eff}"), p)
-                                .id(SharedString::from(format!("ceff-{eff}")))
-                                .when(is_eff, |b| b.bg(rgb(p.active)).border_color(rgb(p.accent)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.ai_chat_effort = e_click.clone();
-                                    cx.notify();
-                                }))
-                        })),
-                )
-                .when(picker_open, |d2| {
-                    d2.child(
-                        div()
-                            .id("chat-model-list")
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .max_h(px(140.))
-                            .overflow_y_scrollbar()
-                            .p_2()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .bg(rgb(p.canvas))
-                            .when(models_info.is_empty(), |m| {
-                                m.child(div().text_xs().text_color(rgb(p.muted)).child("Cargando modelos…"))
-                            })
-                            .children(models_info.into_iter().map(|(id, label, _)| {
-                                let id_c = id.clone();
-                                let is_cur = id == active_model;
-                                div()
-                                    .id(SharedString::from(format!("cm-pick-{id}")))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(rgb(if is_cur { p.active } else { p.canvas }))
-                                    .hover(|s| s.bg(rgb(p.raised)))
-                                    .text_xs()
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.ai_chat_model = id_c.clone();
-                                        this.ai_chat_model_picker_open = false;
-                                        cx.notify();
-                                    }))
-                            })),
-                    )
-                })
                 .child(div().text_xs().text_color(rgb(p.muted)).child(self.ai_status.clone()))
                 .child(Input::new(&self.ai_prompt))
                 .child(
@@ -4825,6 +4711,7 @@ impl Render for Client {
         let palette_pop = self.render_command_palette(p, cx);
         let incoming_pop = self.render_incoming_banner(p, cx);
         let update_pop = self.render_update_popup(cx);
+        let ai_cfg_pop = self.render_ai_config_popup(p, cx);
         let rail = self.render_rail(cx);
         let topbar = self.render_topbar(cx);
         let page = self.render_page(cx);
@@ -4896,6 +4783,7 @@ impl Render for Client {
             .when_some(connect_auth_pop, |this, pop| this.child(pop))
             .when_some(reconn_pop, |this, pop| this.child(pop))
             .when_some(palette_pop, |this, pop| this.child(pop))
+            .when_some(ai_cfg_pop, |this, pop| this.child(pop))
             // Versión instalada, discreta abajo a la derecha.
             .child(
                 div()
@@ -6283,7 +6171,13 @@ fn main() {
     let _instance_guard = match acquire_single_instance() {
         Ok(Some(handle)) => handle,
         // La vista previa del popup de actualización convive con el cliente abierto.
-        Ok(None) if std::env::var("AGENTDESK_UPDATE_DEMO").is_ok_and(|v| v == "1") => Default::default(),
+        Ok(None)
+            if ["AGENTDESK_UPDATE_DEMO", "AGENTDESK_TREE_DEMO"]
+                .iter()
+                .any(|k| std::env::var(k).is_ok_and(|v| v == "1")) =>
+        {
+            Default::default()
+        }
         Ok(None) => {
             startup_log("another AgentDesk instance owns mutex");
             return;
@@ -6303,7 +6197,7 @@ fn main() {
     );
 
     application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(crate::os_icons::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.text_system()
@@ -6387,7 +6281,7 @@ fn main() {
 fn run_panel_demo(light: bool) {
     use agentdesk_capture::{spawn_voice_capture_worker, WhiteboardOverlay};
     use session_panel::PanelCommand;
-    application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+    application().with_assets(crate::os_icons::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
         let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(
             include_bytes!("../../desktop/assets/fonts/Inter.ttf").as_slice(),
@@ -6474,8 +6368,10 @@ impl Client {
             .map(|(i, n)| {
                 serde_json::json!({
                     "id": Uuid::new_v4(), "organization_id": org, "public_code": format!("{}", 510_000_000 + i * 7_919_331),
-                    "ed25519_pubkey": "", "hostname": n, "os_name": "Windows", "os_arch": "x64", "agent_version": "0.1.14",
-                    "kind": "desktop", "screen_width": 1920, "screen_height": 1080, "private_mem_mb": 0.0,
+                    "ed25519_pubkey": "", "hostname": n,
+                    "os_name": match *n { "SERVER01" => "Ubuntu 24.04 LTS", "NOCHERO" => "macOS 15.1", "SHOP" => "Debian GNU/Linux 12", _ => "Windows 11 Pro" },
+                    "os_arch": "x64", "agent_version": "0.1.14",
+                    "kind": if n.starts_with("SERVER") { "server" } else { "desktop" }, "screen_width": 1920, "screen_height": 1080, "private_mem_mb": 0.0,
                     "status": if i % 3 == 0 { "offline" } else { "online" }, "last_heartbeat_at": now,
                     "group_id": if i < 8 { Some(Uuid::from_u128((i % 4) as u128 + 1)) } else { None },
                     "icon_kind": if n.starts_with("SERVER") { "server" } else { "desktop" }
@@ -6486,5 +6382,49 @@ impl Client {
         self.cfg.devices_tree = true;
         self.cfg.group_colors.insert(Uuid::from_u128(2).to_string(), "#F97316".into());
         self.page = Page::Devices;
+        // AGENTDESK_DEMO_PAGE=home muestra el inicio con recientes de ejemplo;
+        // AGENTDESK_AI_DEMO=1 abre el popup de configuración IA con modelos falsos.
+        if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "home") {
+            self.page = Page::Home;
+            let now = crate::config::now_unix();
+            self.cfg.connection_history = self
+                .devices
+                .iter()
+                .take(4)
+                .enumerate()
+                .map(|(i, d)| crate::config::ConnectionHistoryEntry {
+                    connection_id: d.public_code.clone(),
+                    hostname: d.hostname.clone(),
+                    last_connected_unix: now - 3600 * (i as i64 + 1),
+                    reconnect_token: None,
+                    reconnect_expires_unix: None,
+                })
+                .collect();
+        }
+        let ai_demo = std::env::var("AGENTDESK_AI_DEMO").unwrap_or_default();
+        if ai_demo == "1" || ai_demo == "chat" {
+            self.ai_provider = "chat_gpt_o_auth".into();
+            self.ai_selected_model = "gpt-6-luna".into();
+            self.ai_reasoning_effort = "high".into();
+            self.ai_models_info = ["gpt-6-luna", "gpt-6-sol", "gpt-6-mini", "gpt-5.5-codex", "o5-pro"]
+                .iter()
+                .map(|m| (m.to_string(), m.to_string(), vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]))
+                .collect();
+            if ai_demo == "chat" {
+                // Panel de chat conectado (AGENTDESK_AI_DEMO=chat).
+                self.ai_settings = serde_json::from_value(serde_json::json!({
+                    "provider": "chat_gpt_o_auth", "model": "gpt-6-luna", "base_url": "", "has_api_key": false,
+                    "oauth_client_id": "", "oauth_auth_url": "", "oauth_token_url": "", "oauth_connected": true,
+                    "autonomy_level": "suggest", "redact_pii": true, "reasoning_effort": "high"
+                }))
+                .ok();
+                self.show_ai = true;
+                self.ai_device_idx = 6;
+                self.ai_chat_drop = Some("model");
+            } else {
+                self.ai_cfg_open = true;
+                self.ai_cfg_drop = Some("model");
+            }
+        }
     }
 }

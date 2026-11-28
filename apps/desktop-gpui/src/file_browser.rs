@@ -1925,7 +1925,7 @@ pub fn run_demo(theme: impl Fn(&mut App) + 'static) {
     use agentdesk_protocol::{ControlMessage, DataPacket};
     use agentdesk_transport::fs::{FsEngine, FsRole};
     let kbps: u64 = std::env::var("FS_DEMO_KBPS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+    application().with_assets(crate::os_icons::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
         let _ = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(
             include_bytes!("../../desktop/assets/fonts/Inter.ttf").as_slice(),

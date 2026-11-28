@@ -65,7 +65,7 @@ fn device_icon(kind: &str) -> IconName {
     }
 }
 
-fn os_tile(icon: IconName, size: f32, accent: bool, p: Palette) -> Div {
+fn os_tile(icon: impl Into<Icon>, size: f32, accent: bool, p: Palette) -> Div {
     div()
         .flex()
         .flex_none()
@@ -135,7 +135,8 @@ impl Client {
     }
 
     pub fn on_close_overlays(&mut self, _: &CloseOverlays, _: &mut Window, cx: &mut Context<Self>) {
-        if self.palette_open || self.plus_menu_open || self.account_menu_open {
+        if self.palette_open || self.plus_menu_open || self.account_menu_open || self.ai_cfg_open {
+            self.ai_cfg_open = false;
             self.palette_open = false;
             self.plus_menu_open = false;
             self.account_menu_open = false;
@@ -849,8 +850,10 @@ impl Client {
         let easy = self.show_easy_access || self.cfg.personal_password_set;
         let owner_set = !self.cfg.owner_email.trim().is_empty();
         let mode = self.connect_mode;
+        // Con el panel IA o de avisos abierto queda menos ancho.
+        let narrow = self.show_ai || self.show_notifications;
 
-        let mut root = div().flex().flex_col().gap_4();
+        let mut root = div().flex().flex_col().gap_3();
 
         if let Some((target, _, attempts)) = &self.auto_reconnect {
             root = root.child(
@@ -884,20 +887,26 @@ impl Client {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .px(px(24.))
-            .py(px(22.))
+            .gap(px(12.))
+            .px(px(22.))
+            .py(px(18.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(label_row(IconName::MonitorSmartphone, format!("Este equipo · {host}"), p))
-                    .child(if registered {
-                        status_pill("Listo para recibir", p.success, p.badge_ok_bg)
-                    } else {
-                        status_pill("Registrando…", p.warning, p.warn_soft)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(label_row(IconName::MonitorSmartphone, format!("Este equipo · {host}"), p)),
+                    )
+                    .child(match (registered, narrow) {
+                        (true, false) => status_pill("Listo para recibir", p.success, p.badge_ok_bg),
+                        (false, false) => status_pill("Registrando…", p.warning, p.warn_soft),
+                        (r, true) => div().flex_none().child(dot(if r { p.success } else { p.warning })),
                     }),
             )
             .child(
@@ -908,7 +917,7 @@ impl Client {
                     .child(
                         div()
                             .font_family(MONO)
-                            .text_size(px(42.))
+                            .text_size(px(36.))
                             .font_medium()
                             .text_color(rgb(p.text))
                             .child(group_id(&self.local_connection_id)),
@@ -1137,9 +1146,9 @@ impl Client {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .px(px(24.))
-            .py(px(22.))
+            .gap(px(12.))
+            .px(px(22.))
+            .py(px(18.))
             .bg(linear_gradient(
                 180.,
                 linear_color_stop(rgb(p.active), 0.),
@@ -1163,7 +1172,7 @@ impl Client {
                             .appearance(false)
                             .flex_1()
                             .font_family(MONO)
-                            .text_size(px(24.))
+                            .text_size(px(if narrow { 19. } else { 24. }))
                             .aria_label("ID del asociado"),
                     )
                     .child(
@@ -1261,27 +1270,34 @@ impl Client {
 
         root = root.child(div().mt_1().flex().gap_4().child(me_card).child(connect_card));
 
-        // --- Recientes ---
+        // --- Recientes y Sesiones activas, lado a lado para que entren en la
+        // ventana por defecto sin barra de desplazamiento ---
         let now = now_unix();
         let history: Vec<_> = self.cfg.connection_history.iter().take(4).cloned().collect();
-        root = root.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .mt_2()
-                .child(section_head(IconName::Clock, "Recientes", p))
-                .child(
-                    icon_btn_sm("recent-all", IconName::List, "Ver todo el historial", false, p).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.devices_filter = DevFilter::Recent;
-                            this.go(Page::Devices, cx);
-                        }),
+        let mut recent_col = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(28.))
+                    .child(section_head(IconName::Clock, "Recientes", p))
+                    .child(
+                        icon_btn_sm("recent-all", IconName::List, "Ver todo el historial", false, p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.devices_filter = DevFilter::Recent;
+                                this.go(Page::Devices, cx);
+                            }),
+                        ),
                     ),
-                ),
-        );
+            );
         if history.is_empty() {
-            root = root.child(
+            recent_col = recent_col.child(
                 card(p)
                     .px_4()
                     .py_4()
@@ -1290,42 +1306,43 @@ impl Client {
                     .child("Todavía no te conectaste a otros equipos. Escribí un ID arriba para empezar."),
             );
         } else {
-            let mut tiles = div().flex().gap_3();
+            let mut list = card(p).flex().flex_col().p(px(4.));
             for (idx, h) in history.into_iter().enumerate() {
                 let norm = normalize_conn_code(&h.connection_id);
                 let dev = self.devices.iter().find(|d| normalize_conn_code(&d.public_code) == norm).cloned();
                 let online = dev.as_ref().is_some_and(|d| d.status.to_lowercase().contains("online"));
-                let icon = dev.as_ref().map(|d| device_icon(&d.icon_kind)).unwrap_or(IconName::Monitor);
+                let icon = dev
+                    .as_ref()
+                    .map(|d| crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind))
+                    .unwrap_or_else(|| crate::os_icons::device_os_icon("", "windows", "desktop"));
                 let trust = h.is_trust_valid(now);
                 let gname = SharedString::from(format!("tile-{idx}"));
                 let cid_v = h.connection_id.clone();
                 let cid_f = h.connection_id.clone();
-                tiles = tiles.child(
+                list = list.child(
                     div()
                         .id(SharedString::from(format!("recent-tile-{idx}")))
                         .group(gname.clone())
                         .relative()
-                        .flex_1()
-                        .min_w_0()
                         .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .p(px(14.))
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .bg(rgb(p.panel))
+                        .items_center()
+                        .gap(px(12.))
+                        .h(px(48.))
+                        .px(px(10.))
+                        .rounded(px(10.))
                         .cursor_pointer()
-                        .hover(|s| s.border_color(rgb(p.line2)).shadow_sm())
+                        .hover(|s| s.bg(rgb(p.raised)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.reconnect_from_history(idx, Some(window), cx);
                         }))
-                        .child(os_tile(icon, 36., false, p))
+                        .child(os_tile(icon, 32., false, p))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.))
+                                .gap(px(1.))
                                 .child(div().text_sm().font_semibold().truncate().child(h.hostname.clone()))
                                 .child(
                                     div()
@@ -1336,7 +1353,7 @@ impl Client {
                                         .text_color(rgb(p.muted))
                                         .child(dot(if online { p.success } else { p.faint }))
                                         .child(div().font_family(MONO).child(group_id(&h.connection_id)))
-                                        .child(div().text_color(rgb(p.faint)).child(if trust {
+                                        .child(div().truncate().text_color(rgb(p.faint)).child(if trust {
                                             "· reconexión rápida".to_string()
                                         } else {
                                             format!("· {}", fmt_elapsed(now - h.last_connected_unix))
@@ -1344,12 +1361,15 @@ impl Client {
                                 ),
                         )
                         .child(
+                            // Acciones flotantes: no ocupan lugar cuando están ocultas.
                             div()
                                 .absolute()
+                                .right(px(8.))
                                 .top(px(10.))
-                                .right(px(10.))
                                 .flex()
                                 .gap(px(2.))
+                                .rounded(px(8.))
+                                .bg(rgb(p.raised))
                                 .opacity(0.)
                                 .group_hover(gname, |s| s.opacity(1.))
                                 .child(
@@ -1377,13 +1397,10 @@ impl Client {
                         ),
                 );
             }
-            for _ in self.cfg.connection_history.len().min(4)..4 {
-                tiles = tiles.child(div().flex_1());
-            }
-            root = root.child(tiles);
+            recent_col = recent_col.child(list);
         }
 
-        // --- Sesiones activas ---
+        // --- Sesiones activas (siempre visible, con estado vacío) ---
         let live_server: Vec<_> = self
             .sessions
             .iter()
@@ -1391,66 +1408,92 @@ impl Client {
             .take(4)
             .cloned()
             .collect();
-        if self.active_viewer_count > 0 || !live_server.is_empty() {
-            root = root.child(div().mt_2().child(section_head(IconName::Radio, "Sesiones activas", p)));
-            if self.active_viewer_count > 0 {
-                root = root.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(14.))
-                        .px(px(14.))
-                        .py(px(10.))
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .child(dot(p.success))
-                        .child(div().text_sm().font_semibold().child(format!(
-                            "{} {} abiert{} en este equipo",
-                            self.active_viewer_count,
-                            if self.active_viewer_count == 1 { "sesión" } else { "sesiones" },
-                            if self.active_viewer_count == 1 { "a" } else { "as" }
-                        )))
-                        .child(div().flex_1())
-                        .child(tag("Visor", p)),
-                );
-            }
-            for s in live_server {
-                let sid = s.id;
-                let dev_name = self
-                    .devices
-                    .iter()
-                    .find(|d| d.id == s.device_id)
-                    .map(|d| d.hostname.clone())
-                    .unwrap_or_else(|| format!("Sesión {}", &sid.to_string()[..8]));
-                root = root.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(14.))
-                        .px(px(14.))
-                        .py(px(10.))
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .child(dot(p.success))
-                        .child(div().text_sm().font_semibold().child(dev_name))
-                        .child(
-                            div()
-                                .font_family(MONO)
-                                .text_xs()
-                                .text_color(rgb(p.muted))
-                                .child(s.created_at.format("%H:%M").to_string()),
-                        )
-                        .child(tag(if s.allow_control { "Control" } else { "Solo ver" }, p))
-                        .child(div().flex_1())
-                        .child(
-                            icon_btn_sm(SharedString::from(format!("hs-term-{sid}")), IconName::Square, "Terminar sesión", false, p)
-                                .on_click(cx.listener(move |this, _, _, cx| this.terminate_server_session(sid, cx))),
-                        ),
-                );
-            }
+        let live_count = live_server.len() + usize::from(self.active_viewer_count > 0);
+        let mut sess_col = div()
+            .w(px(if narrow { 230. } else { 360. }))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.))
+                    .child(section_head(IconName::Radio, "Sesiones activas", p))
+                    .when(live_count > 0, |d| d.child(tag(live_count.to_string(), p))),
+            );
+        let mut sess_list = card(p).flex().flex_col().p(px(4.));
+        if live_count == 0 {
+            sess_list = sess_list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px(px(10.))
+                    .py(px(14.))
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .child(Icon::new(IconName::CircleDashed).size(px(18.)).text_color(rgb(p.faint)))
+                    .child("Sin sesiones en curso"),
+            );
         }
+        if self.active_viewer_count > 0 {
+            sess_list = sess_list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(44.))
+                    .px(px(10.))
+                    .child(dot(p.success))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().font_semibold().child(format!(
+                        "{} {} en este equipo",
+                        self.active_viewer_count,
+                        if self.active_viewer_count == 1 { "visor abierto" } else { "visores abiertos" },
+                    )))
+                    .child(tag("Visor", p)),
+            );
+        }
+        for s in live_server {
+            let sid = s.id;
+            let dev_name = self
+                .devices
+                .iter()
+                .find(|d| d.id == s.device_id)
+                .map(|d| d.hostname.clone())
+                .unwrap_or_else(|| format!("Sesión {}", &sid.to_string()[..8]));
+            sess_list = sess_list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(44.))
+                    .px(px(10.))
+                    .child(dot(p.success))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().font_semibold().child(dev_name))
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(s.created_at.format("%H:%M").to_string()),
+                    )
+                    .child(
+                        Icon::new(if s.allow_control { IconName::MousePointer2 } else { IconName::Eye })
+                            .size(px(14.))
+                            .text_color(rgb(p.muted)),
+                    )
+                    .child(
+                        icon_btn_sm(SharedString::from(format!("hs-term-{sid}")), IconName::Square, "Terminar sesión", false, p)
+                            .on_click(cx.listener(move |this, _, _, cx| this.terminate_server_session(sid, cx))),
+                    ),
+            );
+        }
+        sess_col = sess_col.child(sess_list);
+
+        root = root.child(div().mt_1().flex().items_start().gap_4().child(recent_col).child(sess_col));
         root
     }
 
@@ -2168,7 +2211,7 @@ impl Client {
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(os_tile(device_icon(&d.icon_kind), 30., false, p))
+                            .child(os_tile(crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind), 30., false, p))
                             .child(
                                 div()
                                     .flex()
@@ -2540,7 +2583,7 @@ impl Client {
                         .px(px(18.))
                         .pt(px(16.))
                         .pb(px(12.))
-                        .child(os_tile(device_icon(&d.icon_kind), 42., true, p))
+                        .child(os_tile(crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind), 42., true, p))
                         .child(
                             div()
                                 .flex_1()
@@ -2904,7 +2947,7 @@ impl Client {
                         .when(is_sel, |s| s.bg(rgb(p.active)))
                         .when(!is_sel, |s| s.hover(|s| s.bg(rgb(p.raised))))
                         .child(dot(if online { p.success } else { p.faint }))
-                        .child(Icon::new(device_icon(&d.icon_kind)).size(px(16.)).text_color(rgb(p.muted)))
+                        .child(crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind).size(px(16.)).text_color(rgb(p.muted)))
                         .child(div().text_sm().truncate().text_color(rgb(if online { p.text } else { p.muted })).child(label))
                         .child(div().flex_1())
                         .child(
