@@ -267,7 +267,7 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    #[test]
+    #[::core::prelude::v1::test]
     fn digits_filter_matches_spaced_ids() {
         let code = "123 456 789";
         let q = crate::config::normalize_conn_code("4567");
