@@ -162,6 +162,7 @@ impl Client {
         }
         self.cfg.ssh_users.insert(device_id.to_string(), user.clone());
         let _ = self.cfg.save(&self.config_path);
+        let device_password = Some(self.ssh_pw_in.read(cx).value().trim().to_string()).filter(|p| !p.is_empty());
         let base = self.base_url(cx);
         let tok = auth.token.clone();
         self.ssh_status = "Abriendo el túnel…".into();
@@ -176,6 +177,7 @@ impl Client {
                         .map_err(|e| e.to_string())?
                         .post(format!("{base}/api/v1/devices/{device_id}/ssh"))
                         .bearer_auth(&tok)
+                        .json(&serde_json::json!({ "device_password": device_password }))
                         .send()
                         .map_err(|e| e.to_string())?;
                     if !r.status().is_success() {
@@ -184,6 +186,9 @@ impl Client {
                             .ok()
                             .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
                             .unwrap_or(t);
+                        if msg.contains("device_password_required") {
+                            return Err("este servidor tiene contraseña de acceso: escribila abajo".into());
+                        }
                         return Err(msg);
                     }
                     let t: SshTunnelResponse = r.json().map_err(|e| e.to_string())?;
@@ -261,6 +266,14 @@ impl Client {
                                 .child("Se abre una terminal conectada por el relay de AgentDesk; no hace falta abrir puertos."),
                         )
                         .child(div().flex().flex_col().gap(px(5.)).child(field_label("Usuario", p)).child(Input::new(&self.ssh_user_in).w_full()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(field_label("Contraseña del servidor (la que se fijó al instalar el agente)", p))
+                                .child(Input::new(&self.ssh_pw_in).w_full().mask_toggle()),
+                        )
                         .when(!self.ssh_status.is_empty(), |d| {
                             d.child(div().text_xs().text_color(rgb(p.muted)).child(self.ssh_status.clone()))
                         })
@@ -288,7 +301,37 @@ impl Client {
         self.agent_install = None;
         self.agent_install_status.clear();
         self.agent_install_group = group_id;
+        self.agent_install_known = self.devices.iter().filter(|d| d.kind == "server").map(|d| d.id).collect();
         self.request_agent_install(cx);
+        self.poll_new_servers(cx);
+    }
+
+    /// Mientras el popup está abierto, refresca equipos cada 4 s para mostrar
+    /// el servidor apenas termina la instalación.
+    fn poll_new_servers(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let open = this
+                .update(cx, |this, cx| {
+                    if this.agent_install_open {
+                        this.load_devices(cx);
+                    }
+                    this.agent_install_open
+                })
+                .unwrap_or(false);
+            if !open {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn new_servers(&self) -> Vec<agentdesk_protocol::DeviceDto> {
+        self.devices
+            .iter()
+            .filter(|d| d.kind == "server" && !self.agent_install_known.contains(&d.id))
+            .cloned()
+            .collect()
     }
 
     fn request_agent_install(&mut self, cx: &mut Context<Self>) {
@@ -343,6 +386,8 @@ impl Client {
             .and_then(|g| self.groups.iter().find(|x| x.id == g))
             .map(|g| g.name.clone())
             .unwrap_or_else(|| "Sin grupo".into());
+        let new_servers = self.new_servers();
+        let waiting = new_servers.is_empty() && self.agent_install.as_ref().is_some_and(|r| r.available);
         let drop_open = self.agent_install_group_drop;
         let mut groups_list = None;
         if drop_open {
@@ -449,7 +494,58 @@ impl Client {
                                     ))
                                 }),
                         )
-                        .child(div().text_xs().text_color(rgb(p.faint)).child(self.agent_install_status.clone())),
+                        .children(new_servers.into_iter().map(|d| {
+                            let did = d.id;
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .p(px(10.))
+                                .rounded(px(10.))
+                                .bg(rgb(p.badge_ok_bg))
+                                .child(Icon::new(IconName::CircleCheck).size(px(16.)).text_color(rgb(p.success)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .child(format!("{} se conectó · ID {} · {}", d.hostname, d.public_code, d.os_name)),
+                                )
+                                .child(ghost_btn(SharedString::from(format!("agi-see-{did}")), Some(IconName::ArrowRight), "Ver", p).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.agent_install_open = false;
+                                        this.selected_device_id = Some(did);
+                                        this.devices_filter = crate::shell::DevFilter::All;
+                                        this.go(crate::Page::Devices, cx);
+                                    }),
+                                ))
+                        }))
+                        .when(waiting, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_xs()
+                                    .text_color(rgb(p.muted))
+                                    .child(Icon::new(IconName::LoaderCircle).size(px(14.)))
+                                    .child("Esperando que el servidor se conecte… aparece acá solo cuando termine el comando."),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().text_xs().text_color(rgb(p.faint)).child(self.agent_install_status.clone()))
+                                .child(primary_btn("agi-done", Some(IconName::Check), "Listo", p).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.agent_install_open = false;
+                                        this.load_devices(cx);
+                                        cx.notify();
+                                    },
+                                ))),
+                        ),
                 ),
         )
     }

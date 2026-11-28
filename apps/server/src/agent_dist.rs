@@ -139,11 +139,19 @@ pub async fn agent_binary(State(state): State<AppState>, Path(filename): Path<St
 }
 
 /// Abre un túnel SSH hacia un servidor Linux con agente.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct SshTunnelRequest {
+    #[serde(default)]
+    pub device_password: Option<String>,
+}
+
 pub async fn device_ssh_tunnel(
     State(state): State<AppState>,
     auth: AuthContext,
     Path(device_id): Path<Uuid>,
+    body: Option<Json<SshTunnelRequest>>,
 ) -> Result<Json<SshTunnelResponse>, ApiError> {
+    let req = body.map(|b| b.0).unwrap_or_default();
     if matches!(auth.user.role.as_str(), "client" | "auditor") {
         return Err(ApiError::forbidden("tu rol no puede abrir SSH"));
     }
@@ -156,7 +164,7 @@ pub async fn device_ssh_tunnel(
         true,
     )
     .await?;
-    let row = sqlx::query("SELECT kind, public_code, hostname FROM devices WHERE id = $1 AND organization_id = $2")
+    let row = sqlx::query("SELECT kind, public_code, hostname, personal_password_hash FROM devices WHERE id = $1 AND organization_id = $2")
         .bind(device_id)
         .bind(auth.user.organization_id)
         .fetch_optional(&state.pool)
@@ -165,6 +173,28 @@ pub async fn device_ssh_tunnel(
     let kind: String = row.get("kind");
     if kind != "server" {
         return Err(ApiError::bad_request("SSH está disponible solo en servidores con el agente Linux"));
+    }
+    // Si el servidor tiene contraseña de acceso (se fija al instalar el agente), se exige.
+    if let Some(hash) = row.get::<Option<String>, _>("personal_password_hash") {
+        let pw = req.device_password.as_deref().map(str::trim).unwrap_or("");
+        if pw.is_empty() {
+            return Err(ApiError::unauthorized("device_password_required"));
+        }
+        if !agentdesk_identity::verify_password(pw, &hash).unwrap_or(false) {
+            record_audit(
+                &state.pool,
+                Some(auth.user.organization_id),
+                Some(auth.user.id),
+                "user",
+                "ssh.password_rejected",
+                "device",
+                &device_id.to_string(),
+                "denied",
+                json!({}),
+            )
+            .await;
+            return Err(ApiError::unauthorized("contraseña del servidor incorrecta"));
+        }
     }
     let agent_tx = state
         .active_agents

@@ -593,6 +593,7 @@ pub struct Client {
     /// SSH a servidores Linux: equipo elegido (id, nombre) y usuario.
     pub ssh_prompt: Option<(Uuid, String)>,
     pub ssh_user_in: Entity<InputState>,
+    pub ssh_pw_in: Entity<InputState>,
     pub ssh_status: String,
     /// Comando curl de instalación del agente Linux (popup).
     pub agent_install_open: bool,
@@ -847,6 +848,7 @@ impl Client {
             script_time_in: script_inputs.3,
             ssh_prompt: None,
             ssh_user_in: mk(window, cx, "usuario (ej. root)", "root", false),
+            ssh_pw_in: mk(window, cx, "contraseña del servidor en AgentDesk (si tiene)", "", true),
             ssh_status: String::new(),
             agent_install_open: false,
             agent_install: None,

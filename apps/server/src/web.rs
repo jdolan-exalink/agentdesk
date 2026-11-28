@@ -987,6 +987,25 @@ pub async fn docs_page() -> Html<String> {
         r#"<main class="container">
   <h1>Documentación y Ayuda — AgentDesk</h1>
   <p class="muted">Guías rápidas de instalación, acceso desatendido, seguridad E2EE y Copiloto IA.</p>
+  <article class="card" id="agente-linux" style="margin-top:16px;">
+    <h2 style="margin-top:0;">Agente para servidores Linux</h2>
+    <p>Sirve para ver estado, métricas y logs (con análisis de IA), ejecutar scripts y abrir <b>SSH</b> desde AgentDesk sin abrir puertos. Funciona en cualquier distro x86_64 con systemd (Debian, Ubuntu, RHEL, Rocky, Fedora…).</p>
+    <ol>
+      <li>En el cliente AgentDesk: <b>+</b> › <b>Agregar servidor Linux</b>, elegí el grupo y copiá el comando (vale 24 h y sirve para hasta 20 servidores).</li>
+      <li>Pegalo en el servidor. Se ve así:<pre class="mono" style="white-space:pre-wrap;">curl -fsSL '<span class="dist-base"></span>/dist/install-agent.sh' | sudo sh -s -- '&lt;token&gt;'</pre>
+          Durante la instalación te pide una <b>contraseña de acceso</b> (opcional). Para fijarla sin preguntar, agregá <span class="mono">--password 'tu-clave'</span> al final.</li>
+      <li>El servidor aparece en Dispositivos con un ícono de terminal. Doble clic abre SSH en tu terminal (te pide el usuario Linux y, si fijaste una, la contraseña de acceso).</li>
+    </ol>
+    <h3>Comandos en el servidor</h3>
+    <table class="mono" style="font-size:13px;">
+      <tr><td style="padding-right:18px;">agentdesk-agent id</td><td>muestra el ID del equipo, el servidor y la versión</td></tr>
+      <tr><td>sudo agentdesk-agent password</td><td>cambia la contraseña de acceso (<span class="mono">--clear</span> la quita)</td></tr>
+      <tr><td>sudo agentdesk-agent update</td><td>actualiza ya (además se actualiza solo cuando publicamos una versión nueva)</td></tr>
+      <tr><td>sudo agentdesk-agent uninstall</td><td>desinstala el agente (después borrá el equipo en AgentDesk)</td></tr>
+      <tr><td>journalctl -u agentdesk-agent -n 50</td><td>últimos mensajes del agente</td></tr>
+    </table>
+  </article>
+  <script>document.querySelectorAll('.dist-base').forEach(e=>e.textContent=location.origin);</script>
   <div id="docs-list" class="grid" style="margin-top:16px;">Cargando documentación...</div>
   <script>
   fetch('/api/v1/docs').then(r=>r.json()).then(pages=>{

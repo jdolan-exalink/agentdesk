@@ -5,6 +5,7 @@
 # El agente queda como servicio systemd (agentdesk-agent): reporta estado, inventario,
 # métricas y logs, ejecuta los comandos que apruebes desde AgentDesk y abre SSH por el
 # relay (sin abrir puertos). Volver a correrlo sin token actualiza el binario.
+# Contraseña al instalar: se pregunta, o  … | sudo sh -s -- '<token>' --password 'clave'
 # Desinstalar:  curl -fsSL '<servidor>/dist/install-agent.sh' | sudo sh -s -- --uninstall
 set -eu
 
@@ -32,7 +33,16 @@ if [ "${1:-}" = "--uninstall" ]; then
   exit 0
 fi
 
-TOKEN="${1:-${AGENTDESK_ENROLL_TOKEN:-}}"
+TOKEN="${AGENTDESK_ENROLL_TOKEN:-}"
+PASSWORD="${AGENTDESK_PASSWORD:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --password) PASSWORD="${2:-}"; shift 2 ;;
+    --password=*) PASSWORD="${1#--password=}"; shift ;;
+    --no-password) PASSWORD="-"; shift ;;
+    *) TOKEN="$1"; shift ;;
+  esac
+done
 [ "$(uname -m)" = "x86_64" ] || die "por ahora solo hay agente para x86_64"
 command -v systemctl >/dev/null 2>&1 || die "se necesita systemd"
 
@@ -60,6 +70,18 @@ if [ -n "$TOKEN" ]; then
   printf '%s' "$TOKEN" > "$DIR/enroll.token"
   "$BIN" enroll --server "$BASE" --token-file "$DIR/enroll.token" || { rm -f "$DIR/enroll.token"; die "el alta falló (¿venció el comando? generalo de nuevo en AgentDesk)"; }
   rm -f "$DIR/enroll.token"
+  # Contraseña de acceso: por argumento, o se pregunta si hay una terminal.
+  if [ -z "$PASSWORD" ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    printf 'Contraseña de acceso para este servidor (Enter para no poner): ' > /dev/tty
+    stty -echo < /dev/tty 2>/dev/null || true
+    IFS= read -r PASSWORD < /dev/tty || PASSWORD=""
+    stty echo < /dev/tty 2>/dev/null || true
+    printf '\n' > /dev/tty
+  fi
+  if [ -n "$PASSWORD" ] && [ "$PASSWORD" != "-" ]; then
+    printf '%s\n' "$PASSWORD" | "$BIN" password --stdin || warn "no se pudo fijar la contraseña; probá luego con: sudo agentdesk-agent password"
+  fi
+  PASSWORD=""
 elif [ ! -f "$DIR/agent.json" ]; then
   die "falta el token de alta: copiá el comando completo desde AgentDesk"
 else
@@ -92,3 +114,8 @@ fi
 
 say "Listo. Este servidor aparece en AgentDesk con un ícono de terminal:"
 "$BIN" status || true
+echo
+echo "  Ver el ID:        agentdesk-agent id"
+echo "  Actualizar:       sudo agentdesk-agent update   (también se actualiza solo)"
+echo "  Contraseña:       sudo agentdesk-agent password"
+echo "  Desinstalar:      sudo agentdesk-agent uninstall"

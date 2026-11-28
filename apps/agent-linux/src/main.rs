@@ -44,8 +44,26 @@ enum Cmd {
     },
     /// Corre el agente (lo usa el servicio systemd).
     Run,
-    /// Muestra el servidor y el ID de este equipo.
+    /// Muestra el servidor y el ID de este equipo (alias: `id`).
+    #[command(alias = "id")]
     Status,
+    /// Fija (o quita) la contraseña de acceso de este servidor. Sin opciones la pide.
+    Password {
+        /// Leer la contraseña de la entrada estándar (para scripts).
+        #[arg(long)]
+        stdin: bool,
+        /// Quitar la contraseña.
+        #[arg(long, conflicts_with = "stdin")]
+        clear: bool,
+    },
+    /// Actualiza el agente a la versión que publica el servidor.
+    Update,
+    /// Desinstala el agente de este servidor (servicio, binario y configuración).
+    Uninstall {
+        /// No pedir confirmación.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
 }
 
 fn default_true() -> bool {
@@ -66,6 +84,9 @@ struct AgentConfig {
     allow_ssh: bool,
     #[serde(default = "default_ssh_port")]
     ssh_port: u16,
+    /// Se actualiza solo cuando el servidor publica una versión nueva.
+    #[serde(default = "default_true")]
+    auto_update: bool,
 }
 
 impl AgentConfig {
@@ -74,7 +95,13 @@ impl AgentConfig {
     }
 
     fn load(dir: &Path) -> anyhow::Result<Self> {
-        let raw = std::fs::read_to_string(Self::path(dir)).context("no hay configuración: corré `agentdesk-agent enroll`")?;
+        let raw = match std::fs::read_to_string(Self::path(dir)) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                bail!("sin permiso para leer {}: ejecutalo con sudo", Self::path(dir).display())
+            }
+            Err(_) => bail!("este servidor no tiene el agente dado de alta (no hay {})", Self::path(dir).display()),
+        };
         Ok(serde_json::from_str(&raw)?)
     }
 
@@ -218,7 +245,7 @@ async fn enroll(dir: &Path, server: &str, token: String) -> anyhow::Result<()> {
         bail!("el servidor rechazó el alta ({code}): {body}");
     }
     let r: EnrollDeviceResponse = resp.json().await?;
-    let mut cfg = AgentConfig::load(dir).unwrap_or_else(|_| AgentConfig { allow_ssh: true, ssh_port: 22, ..Default::default() });
+    let mut cfg = AgentConfig::load(dir).unwrap_or_else(|_| AgentConfig { allow_ssh: true, ssh_port: 22, auto_update: true, ..Default::default() });
     cfg.server_url = server;
     cfg.device_id = Some(r.device_id);
     cfg.device_token = Some(r.device_token);
@@ -363,6 +390,133 @@ async fn handle(msg: ServerToAgentMessage, cfg: &AgentConfig, tx: &mpsc::Unbound
     }
 }
 
+/// Versión que publica el servidor (línea VERSION="x" del instalador).
+async fn server_agent_version(server: &str) -> Option<String> {
+    let txt = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .ok()?
+        .get(format!("{server}/dist/install-agent.sh"))
+        .send()
+        .await
+        .ok()?
+        .text()
+        .await
+        .ok()?;
+    parse_script_version(&txt)
+}
+
+fn parse_script_version(script: &str) -> Option<String> {
+    script
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("VERSION=\""))
+        .map(|v| v.trim_end_matches('"').to_string())
+        .filter(|v| !v.is_empty() && !v.contains("__"))
+}
+
+/// Corre el instalador del servidor sin token (solo actualiza el binario).
+/// `detached`: fuera del servicio (systemd-run), porque el instalador
+/// reinicia agentdesk-agent y mataría al proceso que lo lanzó.
+fn run_installer(server: &str, detached: bool) -> anyhow::Result<std::process::ExitStatus> {
+    let fetch = format!(
+        "if command -v curl >/dev/null 2>&1; then curl -fsSL '{server}/dist/install-agent.sh'; else wget -qO- '{server}/dist/install-agent.sh'; fi | sh"
+    );
+    let mut cmd = if detached && Path::new("/usr/bin/systemd-run").exists() || detached && Path::new("/bin/systemd-run").exists() {
+        let mut c = std::process::Command::new("systemd-run");
+        c.args(["--unit", "agentdesk-agent-update", "--collect", "--quiet", "sh", "-c", &fetch]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", &fetch]);
+        c
+    };
+    Ok(cmd.status()?)
+}
+
+/// Auto-actualización: al minuto de arrancar y cada 6 h compara con el servidor.
+fn spawn_auto_update(server: String) {
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        loop {
+            if let Some(v) = server_agent_version(&server).await {
+                if v != env!("CARGO_PKG_VERSION") {
+                    tracing::info!(nueva = %v, actual = env!("CARGO_PKG_VERSION"), "actualizando el agente");
+                    let srv = server.clone();
+                    let _ = tokio::task::spawn_blocking(move || run_installer(&srv, true)).await;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+        }
+    });
+}
+
+fn uninstall(dir: &Path) -> anyhow::Result<()> {
+    let sh = |c: &str| {
+        let _ = std::process::Command::new("sh").args(["-c", c]).status();
+    };
+    sh("systemctl disable --now agentdesk-agent >/dev/null 2>&1");
+    sh("rm -f /etc/systemd/system/agentdesk-agent.service && systemctl daemon-reload");
+    for f in ["agent.json", "agent-identity.key", "enroll.token"] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+    let _ = std::fs::remove_dir(dir);
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::fs::remove_file(exe);
+    }
+    let _ = std::fs::remove_file("/usr/local/bin/agentdesk-agent");
+    Ok(())
+}
+
+async fn set_password(dir: &Path, pw: Option<String>) -> anyhow::Result<()> {
+    let cfg = AgentConfig::load(dir)?;
+    let (Some(device_id), Some(token)) = (cfg.device_id, cfg.device_token.clone()) else {
+        bail!("este servidor no está dado de alta");
+    };
+    if let Some(p) = &pw {
+        if p.chars().count() < 4 {
+            bail!("la contraseña necesita al menos 4 caracteres");
+        }
+    }
+    let r = reqwest::Client::new()
+        .post(format!("{}/api/v1/clients/personal-password", cfg.server_url))
+        .header("x-device-token", token)
+        .json(&agentdesk_protocol::SetPersonalPasswordRequest { device_id, personal_password: pw.clone() })
+        .send()
+        .await
+        .context("no pude conectar con el servidor")?;
+    if !r.status().is_success() {
+        bail!("el servidor rechazó el cambio: {}", r.text().await.unwrap_or_default());
+    }
+    println!("{}", if pw.is_some() { "Contraseña de acceso fijada." } else { "Contraseña de acceso quitada." });
+    Ok(())
+}
+
+fn read_secret_line(prompt: &str) -> anyhow::Result<String> {
+    use std::io::Write;
+    // Sin eco cuando hay terminal (stty); si no, lectura normal.
+    let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty");
+    let mut out: Box<dyn Write> = match &tty {
+        Ok(t) => Box::new(t.try_clone()?),
+        Err(_) => Box::new(std::io::stderr()),
+    };
+    write!(out, "{prompt}")?;
+    out.flush()?;
+    let _ = std::process::Command::new("stty").arg("-echo").stdin(std::process::Stdio::inherit()).status();
+    let mut line = String::new();
+    match tty {
+        Ok(t) => {
+            use std::io::BufRead;
+            std::io::BufReader::new(t).read_line(&mut line)?;
+        }
+        Err(_) => {
+            std::io::stdin().read_line(&mut line)?;
+        }
+    }
+    let _ = std::process::Command::new("stty").arg("echo").stdin(std::process::Stdio::inherit()).status();
+    writeln!(out)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
 async fn run(dir: &Path) -> anyhow::Result<()> {
     let cfg = AgentConfig::load(dir)?;
     let (Some(device_id), Some(token)) = (cfg.device_id, cfg.device_token.clone()) else {
@@ -370,6 +524,9 @@ async fn run(dir: &Path) -> anyhow::Result<()> {
     };
     let url = format!("{}/ws/agent?device_id={device_id}&token={token}", ws_base(&cfg.server_url));
     tracing::info!(server = %cfg.server_url, code = cfg.public_code.as_deref().unwrap_or("?"), "agente AgentDesk iniciado");
+    if cfg.auto_update {
+        spawn_auto_update(cfg.server_url.clone());
+    }
     let mut backoff = 2u64;
     loop {
         match tokio_tungstenite::connect_async(url.as_str()).await {
@@ -450,12 +607,73 @@ async fn main() -> anyhow::Result<()> {
             }
             enroll(&cli.dir, &server, token).await
         }
+        Cmd::Password { stdin, clear } => {
+            if clear {
+                return set_password(&cli.dir, None).await;
+            }
+            let pw = if stdin {
+                let mut l = String::new();
+                std::io::stdin().read_line(&mut l)?;
+                l.trim_end_matches(['\r', '\n']).to_string()
+            } else {
+                let a = read_secret_line("Contraseña de acceso para este servidor: ")?;
+                let b = read_secret_line("Repetila: ")?;
+                if a != b {
+                    bail!("las contraseñas no coinciden");
+                }
+                a
+            };
+            if pw.is_empty() {
+                bail!("contraseña vacía (usá --clear para quitarla)");
+            }
+            set_password(&cli.dir, Some(pw)).await
+        }
+        Cmd::Update => {
+            let cfg = AgentConfig::load(&cli.dir)?;
+            match server_agent_version(&cfg.server_url).await {
+                Some(v) if v == env!("CARGO_PKG_VERSION") => {
+                    println!("Ya tenés la última versión ({v}).");
+                    Ok(())
+                }
+                Some(v) => {
+                    println!("Actualizando de {} a {v}…", env!("CARGO_PKG_VERSION"));
+                    let st = run_installer(&cfg.server_url, false)?;
+                    if !st.success() {
+                        bail!("la actualización falló");
+                    }
+                    Ok(())
+                }
+                None => bail!("no pude consultar la versión en {}", cfg.server_url),
+            }
+        }
+        Cmd::Uninstall { yes } => {
+            if !yes {
+                use std::io::Write;
+                print!("¿Desinstalar el agente AgentDesk de este servidor? [s/N] ");
+                let _ = std::io::stdout().flush();
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                if !matches!(line.trim().to_ascii_lowercase().as_str(), "s" | "si" | "sí" | "y" | "yes") {
+                    println!("Cancelado.");
+                    return Ok(());
+                }
+            }
+            let code = AgentConfig::load(&cli.dir).ok().and_then(|c| c.public_code);
+            uninstall(&cli.dir)?;
+            println!("Agente desinstalado.");
+            if let Some(c) = code {
+                println!("Si no lo vas a usar más, borrá el equipo {c} desde AgentDesk.");
+            }
+            Ok(())
+        }
         Cmd::Status => {
             let cfg = AgentConfig::load(&cli.dir)?;
             println!("Servidor:  {}", cfg.server_url);
             println!("ID:        {}", cfg.public_code.as_deref().unwrap_or("(sin alta)"));
             println!("Sistema:   {}", os_pretty_name());
             println!("SSH:       {}", if cfg.allow_ssh { format!("permitido (puerto {})", cfg.ssh_port) } else { "deshabilitado".into() });
+            println!("Versión:   {}{}", env!("CARGO_PKG_VERSION"), if cfg.auto_update { " (se actualiza sola)" } else { "" });
+            println!("Servicio:  {}", std::process::Command::new("systemctl").args(["is-active", "agentdesk-agent"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default());
             Ok(())
         }
         Cmd::Run => run(&cli.dir).await,
@@ -478,6 +696,9 @@ mod tests {
         let c: AgentConfig = serde_json::from_str(r#"{"server_url":"https://x","device_id":null,"device_token":null,"public_code":null}"#).unwrap();
         assert!(c.allow_ssh);
         assert_eq!(c.ssh_port, 22);
+        assert!(c.auto_update);
+        assert_eq!(parse_script_version("set -eu\nVERSION=\"0.1.20\"\n").as_deref(), Some("0.1.20"));
+        assert_eq!(parse_script_version("VERSION=\"__AGENTDESK_VERSION__\""), None);
     }
 
     #[tokio::test]
