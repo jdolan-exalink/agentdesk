@@ -4,6 +4,13 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.16 — 2026-11-28
+- Configuración de AgentDesk AI en una ventana propia: proveedor con íconos y desplegables para el modelo y el razonamiento. Nada se sale de su caja.
+- Panel de chat IA más limpio: un solo desplegable "modelo · razonamiento" y el equipo de contexto en otro desplegable.
+- Nuevo: "Analizar logs con IA" en el panel de cada equipo y en el chat. La IA lee errores recientes, servicios caídos, cierres inesperados y discos, y te dice qué problemas hay y cómo resolverlos.
+- Inicio entra completo en la ventana sin barra de desplazamiento: Recientes y Sesiones activas quedan lado a lado (Sesiones activas siempre a la vista).
+- Íconos según el sistema: logo de Windows, macOS y Linux en los equipos, y una terminal para los servidores Linux.
+
 ## 0.1.15 — 2026-11-28
 - Libreta en vista árbol (botón de carpetas en Dispositivos): cada grupo es una carpeta con sus equipos adentro, se expande y contrae, con buscador y "Sin grupo" al final.
 - Clic derecho en una carpeta: compartir el grupo, agregar equipos, renombrar y elegir el color de la carpeta.
