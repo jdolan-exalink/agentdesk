@@ -4,6 +4,12 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.19 — 2026-11-28
+- Información de sesión (Ajustes › AgentDesk AI): sesiones, minutos de soporte, equipos más atendidos y principales tipos de problemas de los últimos 7, 30 o 90 días, con el uso de ChatGPT a la vista.
+- "Resumir" con IA: te dice qué problemas dominan, qué equipos piden más atención y qué conviene hacer.
+- Revisión de salud con IA: elegís un grupo y la IA lee los logs de todos sus equipos en línea, marca cuáles tienen problemas y cómo resolverlos.
+- El comando para instalar el agente en servidores Linux usa https.
+
 ## 0.1.18 — 2026-11-28
 - Scripts y automatizaciones (en Monitoreo › Automatización): biblioteca de scripts PowerShell, cmd o bash; "Generar con IA" los escribe a partir de lo que querés lograr (ej. "actualizar Chrome en silencio").
 - Ejecutá un script en un equipo, en un servidor Linux o en un grupo entero: corre en paralelo y muestra el resultado y la salida de cada equipo. Los equipos de otro sistema se omiten solos.
