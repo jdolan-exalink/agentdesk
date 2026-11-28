@@ -116,7 +116,10 @@ impl Client {
             Page::Support if self.auth.is_some() => self.load_tickets(cx),
             Page::Sessions if self.auth.is_some() => self.load_sessions(cx),
             Page::Monitoring if self.auth.is_some() => self.load_device_alerts(cx),
-            Page::Automation if self.auth.is_some() => self.load_calendar_docs(cx),
+            Page::Automation if self.auth.is_some() => {
+                self.load_calendar_docs(cx);
+                self.load_scripts(cx);
+            }
             Page::Reports if self.auth.is_some() => self.load_audit(cx),
             Page::UsersMfa if self.auth.is_some() => self.load_users(cx),
             Page::Agenda if self.auth.is_some() => self.load_agenda_groups(cx),
@@ -2635,6 +2638,10 @@ impl Client {
                                         .child(dot(if online { p.success } else { p.faint }))
                                         .child(div().font_family(MONO).child(group_id(&d.public_code))),
                                 ),
+                        )
+                        .child(
+                            icon_btn_sm("drawer-script", IconName::FileCode, "Ejecutar un script", false, p)
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_scripts_for_device(did, cx))),
                         )
                         .when(d.kind == "server", |row| {
                             row.child(

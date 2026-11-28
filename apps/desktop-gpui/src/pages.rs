@@ -3230,6 +3230,7 @@ impl Client {
         if self.auth.is_none() {
             return root.child(self.auth_required_panel("Calendario", p, cx));
         }
+        let root = root.child(self.render_scripts_section(cx));
         let mut cal_panel = workspace_panel("Calendario de mantenimientos", p)
             .child(
                 div()

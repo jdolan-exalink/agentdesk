@@ -4,6 +4,16 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.18 — 2026-11-28
+- Scripts y automatizaciones (en Monitoreo › Automatización): biblioteca de scripts PowerShell, cmd o bash; "Generar con IA" los escribe a partir de lo que querés lograr (ej. "actualizar Chrome en silencio").
+- Ejecutá un script en un equipo, en un servidor Linux o en un grupo entero: corre en paralelo y muestra el resultado y la salida de cada equipo. Los equipos de otro sistema se omiten solos.
+- Programá scripts para una vez, todos los días o cada semana a la hora que elijas. Desde el panel de cada equipo hay un botón para ejecutarle un script.
+- Uso de ChatGPT a la vista: barras con el consumo de la ventana de 5 horas y de la semana, en el chat de IA y en su configuración.
+- Dictado en el chat de IA: el botón de micrófono abre el dictado de Windows y escribe tu pregunta.
+- Panel del equipo controlado: sigue el tema claro u oscuro, deja una pestaña visible al minimizarlo, bordes redondeados limpios y tamaño correcto al abrir el chat.
+- El usuario del equipo controlado puede ver el puntero del técnico en su pantalla.
+- Al hacer clic en el cuadro del ID aparecen tus últimas conexiones; al escribir se filtran por nombre o ID.
+
 ## 0.1.17 — 2026-11-28
 - Servidores Linux: en "+" › "Agregar servidor Linux" se genera un comando para pegar en el servidor (curl … | sudo sh). Instala un agente liviano como servicio y el servidor aparece en el grupo elegido con un ícono de terminal.
 - SSH sin abrir puertos: en un servidor Linux, "Conectar" (o el botón de terminal en su panel) abre una terminal con SSH a través del relay de AgentDesk. Recuerda el usuario por servidor.

@@ -89,6 +89,14 @@ pub fn device_os_icon(icon_kind: &str, os_name: &str, kind: &str) -> Icon {
     }
 }
 
+pub fn os_label_short(os_name: &str) -> &'static str {
+    match os_family(os_name) {
+        OsFamily::Windows => "Windows",
+        OsFamily::MacOs => "macOS",
+        OsFamily::Linux => "Linux",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,6 +6,7 @@ mod file_browser;
 mod host;
 mod pages;
 mod session_panel;
+mod scripts_ui;
 mod shell;
 mod ssh;
 mod theme;
@@ -535,6 +536,23 @@ pub struct Client {
     /// Desplegable abierto en el panel de chat IA ("model" | "device").
     pub ai_chat_drop: Option<&'static str>,
     pub ai_usage: Option<crate::ai_config::AiUsageInfo>,
+    // Scripts y automatizaciones
+    pub scripts: Vec<agentdesk_protocol::ScriptDto>,
+    pub script_runs: Vec<agentdesk_protocol::ScriptRunDto>,
+    pub script_schedules: Vec<agentdesk_protocol::ScriptScheduleDto>,
+    pub script_run_open: Option<agentdesk_protocol::ScriptRunDto>,
+    pub script_sel: Option<Uuid>,
+    pub script_shell: &'static str,
+    pub script_target: crate::scripts_ui::ScriptTarget,
+    pub script_when: &'static str,
+    pub script_drop: Option<&'static str>,
+    pub script_status: String,
+    pub script_busy: bool,
+    pub script_generated: Option<agentdesk_protocol::UpsertScriptRequest>,
+    pub script_name_in: Entity<InputState>,
+    pub script_body_in: Entity<gpui_kit::component::input::TextareaState>,
+    pub script_goal_in: Entity<InputState>,
+    pub script_time_in: Entity<InputState>,
     /// SSH a servidores Linux: equipo elegido (id, nombre) y usuario.
     pub ssh_prompt: Option<(Uuid, String)>,
     pub ssh_user_in: Entity<InputState>,
@@ -596,6 +614,7 @@ impl Client {
         let last_email = cfg.last_email.clone();
         let owner_val = cfg.owner_email.clone();
 
+        let script_inputs = crate::scripts_ui::new_inputs(window, cx);
         let mk = |window: &mut Window, cx: &mut Context<Self>, ph: &'static str, val: &str, mask: bool| {
             let v = val.to_string();
             cx.new(|cx| {
@@ -751,6 +770,22 @@ impl Client {
             ai_cfg_drop: None,
             ai_chat_drop: None,
             ai_usage: None,
+            scripts: Vec::new(),
+            script_runs: Vec::new(),
+            script_schedules: Vec::new(),
+            script_run_open: None,
+            script_sel: None,
+            script_shell: "powershell",
+            script_target: crate::scripts_ui::ScriptTarget::None,
+            script_when: "now",
+            script_drop: None,
+            script_status: String::new(),
+            script_busy: false,
+            script_generated: None,
+            script_name_in: script_inputs.0,
+            script_body_in: script_inputs.1,
+            script_goal_in: script_inputs.2,
+            script_time_in: script_inputs.3,
             ssh_prompt: None,
             ssh_user_in: mk(window, cx, "usuario (ej. root)", "root", false),
             ssh_status: String::new(),
@@ -6515,6 +6550,36 @@ impl Client {
                     reconnect_expires_unix: None,
                 })
                 .collect();
+        }
+        // AGENTDESK_DEMO_PAGE=scripts: Automatización con scripts y ejecuciones de ejemplo.
+        if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "scripts") {
+            self.page = Page::Automation;
+            let now = chrono::Utc::now();
+            self.scripts = serde_json::from_value(serde_json::json!([
+                {"id": Uuid::from_u128(11), "name": "Actualizar Chrome", "description": "", "shell": "powershell", "body": "winget upgrade --id Google.Chrome --silent --accept-source-agreements", "timeout_secs": 900, "updated_at": now},
+                {"id": Uuid::from_u128(12), "name": "Limpiar temporales", "description": "", "shell": "powershell", "body": "Remove-Item $env:TEMP\\* -Recurse -Force -ErrorAction SilentlyContinue", "timeout_secs": 600, "updated_at": now},
+                {"id": Uuid::from_u128(13), "name": "Actualizar paquetes (apt)", "description": "", "shell": "bash", "body": "apt-get update && apt-get -y upgrade", "timeout_secs": 1800, "updated_at": now}
+            ])).unwrap_or_default();
+            let d0 = self.devices.first().map(|d| d.id).unwrap_or_default();
+            self.script_runs = serde_json::from_value(serde_json::json!([
+                {"id": Uuid::from_u128(21), "script_id": Uuid::from_u128(11), "script_name": "Actualizar Chrome", "shell": "powershell", "target_label": "grupo AXION", "created_at": now, "finished_at": null, "total": 3, "ok": 1, "failed": 0, "pending": 2},
+                {"id": Uuid::from_u128(22), "script_id": Uuid::from_u128(13), "script_name": "Actualizar paquetes (apt)", "shell": "bash", "target_label": "SERVER01", "created_at": now, "finished_at": now, "total": 1, "ok": 1, "failed": 0, "pending": 0}
+            ])).unwrap_or_default();
+            self.script_run_open = serde_json::from_value(serde_json::json!(
+                {"id": Uuid::from_u128(21), "script_id": Uuid::from_u128(11), "script_name": "Actualizar Chrome", "shell": "powershell", "target_label": "grupo AXION", "created_at": now, "finished_at": null, "total": 3, "ok": 1, "failed": 1, "pending": 1,
+                 "results": [
+                    {"device_id": d0, "hostname": "ADM1", "status": "failed", "exit_code": 1, "stdout": "", "stderr": "No se encontró un paquete que coincida.", "duration_ms": 900},
+                    {"device_id": d0, "hostname": "ADM2", "status": "ok", "exit_code": 0, "stdout": "Instalado correctamente: Google Chrome 131.0", "stderr": "", "duration_ms": 41000},
+                    {"device_id": d0, "hostname": "ISLA 1", "status": "running", "exit_code": null, "stdout": "", "stderr": "", "duration_ms": null}
+                 ]}
+            )).ok();
+            self.script_schedules = serde_json::from_value(serde_json::json!([
+                {"id": Uuid::from_u128(31), "script_id": Uuid::from_u128(12), "script_name": "Limpiar temporales", "target_label": "grupo ALBA", "next_run_at": now, "every_minutes": 1440, "enabled": true}
+            ])).unwrap_or_default();
+            self.script_sel = Some(Uuid::from_u128(11));
+            if let Some(g) = self.groups.first() {
+                self.script_target = crate::scripts_ui::ScriptTarget::Group(g.id);
+            }
         }
         let ai_demo = std::env::var("AGENTDESK_AI_DEMO").unwrap_or_default();
         if ai_demo == "1" || ai_demo == "chat" {
