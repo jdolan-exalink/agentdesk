@@ -2433,37 +2433,112 @@ impl Client {
             "hardware" | "metrics" | "inventory" | "services" => {
                 let kind = match tab {
                     "hardware" => "resources",
+                    "inventory" => "software",
+                    "services" => "services_full",
                     other => other,
                 };
+                let has_data = rmm_is_this
+                    && self.rmm_diag_device == Some(did)
+                    && self.rmm_diag_kind == kind
+                    && self.rmm_diag_value.is_some();
+                let loading = rmm_is_this
+                    && self.rmm_diag_device == Some(did)
+                    && self.rmm_diag_kind == kind
+                    && self.rmm_diag_value.is_none();
                 body = body.child(
-                    ghost_btn(
-                        SharedString::from(format!("drawer-run-{tab}")),
-                        Some(IconName::RefreshCw),
-                        if online { "Consultar ahora" } else { "Equipo desconectado" },
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(idx) = this.devices.iter().position(|x| x.id == did) {
-                            this.rmm_device_idx = idx;
-                        }
-                        this.run_rmm_diagnostic(did, kind, cx);
-                    })),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child(if loading {
+                                    "Consultando el equipo…"
+                                } else if !online {
+                                    "Equipo desconectado"
+                                } else if has_data {
+                                    "Datos en vivo del equipo"
+                                } else {
+                                    "Consultá el equipo para ver los datos"
+                                }),
+                        )
+                        .child(
+                            icon_btn_sm(
+                                SharedString::from(format!("drawer-run-{tab}")),
+                                IconName::RefreshCw,
+                                "Consultar ahora",
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(idx) = this.devices.iter().position(|x| x.id == did) {
+                                    this.rmm_device_idx = idx;
+                                }
+                                this.run_rmm_diagnostic(did, kind, cx);
+                            })),
+                        ),
                 );
-                if rmm_is_this {
-                    if tab == "hardware" {
+                if tab == "hardware" {
+                    if rmm_is_this {
                         if let Some(hw) = self.rmm_hw_snapshot.clone() {
                             body = body.child(render_hardware_resources(&hw, p));
                         }
-                    } else if !self.rmm_diag_output.is_empty() {
-                        body = body.child(
-                            div()
-                                .p_2()
-                                .rounded(px(8.))
-                                .bg(rgb(p.raised))
-                                .font_family(MONO)
-                                .text_xs()
-                                .child(self.rmm_diag_output.clone()),
-                        );
+                    }
+                } else if has_data {
+                    let v = self.rmm_diag_value.clone().unwrap_or_default();
+                    let filter = self.rmm_list_filter.read(cx).value().to_string();
+                    if tab != "metrics" {
+                        body = body.child(Input::new(&self.rmm_list_filter).prefix(Icon::new(IconName::Search).size(px(14.))));
+                    }
+                    match tab {
+                        "metrics" => body = body.child(crate::rmm_views::render_metrics(&v, p)),
+                        "inventory" => body = body.child(crate::rmm_views::render_software(&v, &filter, p)),
+                        _ => {
+                            use crate::rmm_views::SvcFilter;
+                            let sf = self.rmm_svc_filter;
+                            let (list, counts) = crate::rmm_views::render_services(&v, &filter, sf, p);
+                            if !counts.is_empty() {
+                                let mut chips = div().flex().flex_wrap().gap(px(6.));
+                                for (f, n) in counts {
+                                    let (icon, name) = match f {
+                                        SvcFilter::All => (IconName::List, "Todos"),
+                                        SvcFilter::Running => (IconName::CirclePlay, "En ejecución"),
+                                        SvcFilter::Stopped => (IconName::CircleStop, "Detenidos"),
+                                        SvcFilter::Issues => (IconName::TriangleAlert, "Con problemas"),
+                                    };
+                                    let on = f == sf;
+                                    chips = chips.child(
+                                        div()
+                                            .id(SharedString::from(format!("svc-f-{name}")))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .px(px(8.))
+                                            .py(px(4.))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .border_1()
+                                            .border_color(rgb(if on { p.accent } else { p.border }))
+                                            .bg(rgb(if on { p.active } else { p.raised }))
+                                            .text_color(rgb(if on { p.text } else { p.muted }))
+                                            .tooltip(tip(name))
+                                            .child(Icon::new(icon).size(px(13.)))
+                                            .child(n.to_string())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.rmm_svc_filter = f;
+                                                cx.notify();
+                                            })),
+                                    );
+                                }
+                                body = body.child(chips);
+                            }
+                            body = body.child(list);
+                        }
                     }
                 }
             }
@@ -2491,7 +2566,11 @@ impl Client {
                                             })),
                                     ),
                             )
-                            .child(div().text_xs().text_color(rgb(p.muted)).child("Comandos auditados")),
+                            .child(div().flex_1().text_xs().text_color(rgb(p.muted)).child("Comandos auditados"))
+                            .child(
+                                icon_btn_sm("drawer-term-pop", IconName::Maximize2, "Abrir terminal en ventana", false, p)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.open_terminal_popup(did, cx))),
+                            ),
                     )
                     .child(
                         div()

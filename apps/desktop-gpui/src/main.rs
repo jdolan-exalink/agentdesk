@@ -13,6 +13,7 @@ mod ssh;
 mod theme;
 mod os_icons;
 mod quick_menu;
+mod rmm_views;
 mod ui;
 mod updater;
 mod viewer;
@@ -491,6 +492,18 @@ pub struct Client {
     pub rmm_hw_snapshot: Option<serde_json::Value>,
     pub rmm_diag_output: String,
     pub rmm_cmd_output: String,
+    /// Última respuesta de diagnóstico (para dibujarla en vez de mostrar el JSON).
+    pub rmm_diag_value: Option<serde_json::Value>,
+    pub rmm_diag_kind: String,
+    pub rmm_diag_device: Option<Uuid>,
+    pub rmm_list_filter: Entity<InputState>,
+    pub rmm_svc_filter: rmm_views::SvcFilter,
+    /// Terminal remota en ventana emergente.
+    pub term_open: bool,
+    pub term_device: Option<Uuid>,
+    pub term_log: Vec<rmm_views::TermEntry>,
+    pub term_focus_pending: bool,
+    pub term_scroll: ScrollHandle,
     pub device_alerts: Vec<DeviceAlertDto>,
     pub cal_title_in: Entity<InputState>,
     pub cal_client_in: Entity<InputState>,
@@ -587,6 +600,8 @@ pub struct Client {
     pub agent_install_status: String,
     pub agent_install_group: Option<Uuid>,
     pub agent_install_group_drop: bool,
+    /// Servidores que ya existían al abrir el popup (para detectar el nuevo).
+    pub agent_install_known: Vec<Uuid>,
     pub ai_chat_session_id: Option<Uuid>,
     pub ai_chat_sessions: Vec<AiChatSessionSummaryDto>,
     pub ai_chat_messages: Vec<AiChatMessageDto>,
@@ -745,6 +760,16 @@ impl Client {
             rmm_hw_snapshot: None,
             rmm_diag_output: String::new(),
             rmm_cmd_output: String::new(),
+            rmm_diag_value: None,
+            rmm_diag_kind: String::new(),
+            rmm_diag_device: None,
+            rmm_list_filter: mk(window, cx, "Buscar…", "", false),
+            rmm_svc_filter: Default::default(),
+            term_open: false,
+            term_device: None,
+            term_log: Vec::new(),
+            term_focus_pending: false,
+            term_scroll: ScrollHandle::new(),
             device_alerts: Vec::new(),
             cal_title_in: mk(window, cx, "Título mantenimiento", "", false),
             cal_client_in: mk(window, cx, "Cliente", "", false),
@@ -828,6 +853,7 @@ impl Client {
             agent_install_status: String::new(),
             agent_install_group: None,
             agent_install_group_drop: false,
+            agent_install_known: Vec::new(),
             ai_chat_session_id: None,
             ai_chat_sessions: Vec::new(),
             ai_chat_messages: Vec::new(),
@@ -913,6 +939,18 @@ impl Client {
         })
         .detach();
         client.bind_ai_prompt_enter(&client.ai_prompt, window, cx);
+        cx.subscribe_in(&client.rmm_command_in, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.submit_terminal(window, cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&client.rmm_list_filter, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
 
         // Poll host events, viewer disconnect notices, and auto-reconnect every 250ms
         let weak = cx.entity().downgrade();
@@ -3127,6 +3165,9 @@ impl Client {
         let tok = auth.token.clone();
         let k = kind.to_string();
         self.rmm_diag_output = format!("Consultando {kind}…");
+        self.rmm_diag_kind = kind.to_string();
+        self.rmm_diag_device = Some(did);
+        self.rmm_diag_value = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -3152,8 +3193,12 @@ impl Client {
                             this.rmm_hw_snapshot = Some(hw);
                         }
                         this.rmm_diag_output = serde_json::to_string_pretty(&v).unwrap_or_default();
+                        this.rmm_diag_value = Some(v);
                     }
-                    Err(e) => this.rmm_diag_output = format!("Error: {e}"),
+                    Err(e) => {
+                        this.rmm_diag_output = format!("Error: {e}");
+                        this.rmm_diag_value = Some(serde_json::json!({ "ok": false, "error": e }));
+                    }
                 }
                 cx.notify();
             })
@@ -3221,6 +3266,15 @@ impl Client {
         let base = self.base_url(cx);
         let tok = auth.token.clone();
         self.rmm_cmd_output = format!("Ejecutando {cmd}…");
+        self.term_log.push(rmm_views::TermEntry {
+            shell: shell.clone(),
+            cmd: cmd.clone(),
+            out: String::new(),
+            exit: None,
+            ms: 0,
+        });
+        let log_idx = self.term_log.len() - 1;
+        self.term_scroll.scroll_to_bottom();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -3246,6 +3300,19 @@ impl Client {
             this.update(cx, |this, cx| {
                 match res {
                     Ok(c) => {
+                        if let Some(e) = this.term_log.get_mut(log_idx) {
+                            let mut out = c.stdout.trim_end().to_string();
+                            if !c.stderr.trim().is_empty() {
+                                if !out.is_empty() {
+                                    out.push('\n');
+                                }
+                                out.push_str(c.stderr.trim_end());
+                            }
+                            e.out = out;
+                            e.exit = Some(c.exit_code);
+                            e.ms = c.duration_ms;
+                        }
+                        this.term_scroll.scroll_to_bottom();
                         this.rmm_cmd_output = format!(
                             "$ {} ({} ms, exit={})\n{}{}",
                             c.command,
@@ -3259,7 +3326,13 @@ impl Client {
                             }
                         );
                     }
-                    Err(e) => this.rmm_cmd_output = format!("Error: {e}"),
+                    Err(e) => {
+                        if let Some(t) = this.term_log.get_mut(log_idx) {
+                            t.out = format!("Error: {e}");
+                            t.exit = Some(-1);
+                        }
+                        this.rmm_cmd_output = format!("Error: {e}");
+                    }
                 }
                 cx.notify();
             })
@@ -4969,6 +5042,7 @@ impl Render for Client {
         let add_comp_pop = self.render_add_computer_modal(p, cx);
         let add_contact_pop = self.render_add_contact_modal(p, cx);
         let connect_auth_pop = self.render_connect_auth_popup(p, cx);
+        let term_pop = self.render_terminal_popup(window, cx);
         let plus_pop = self.render_plus_menu(p, cx);
         let palette_pop = self.render_command_palette(p, cx);
         let incoming_pop = self.render_incoming_banner(p, cx);
@@ -5044,6 +5118,7 @@ impl Render for Client {
             .when_some(add_contact_pop, |this, pop| this.child(pop))
             .when(self.login_open, |this| this.child(self.render_login_dialog(p, cx)))
             .when(self.change_pw_open, |this| this.child(self.render_change_pw_dialog(p, cx)))
+            .when_some(term_pop, |this, pop| this.child(pop))
             .when_some(connect_auth_pop, |this, pop| this.child(pop))
             .when_some(reconn_pop, |this, pop| this.child(pop))
             .when_some(palette_pop, |this, pop| this.child(pop))
@@ -6701,6 +6776,44 @@ impl Client {
             })).ok();
             self.ai_insights_summary = "Las impresoras explican 1 de cada 4 pedidos: conviene programar un script semanal que reinicie la cola de impresión en el grupo AXION.".into();
             self.health_group = self.groups.first().map(|g| g.id);
+        }
+        // AGENTDESK_DEMO_PAGE=rmm-metrics|rmm-inventory|rmm-services|term|auth: panel del
+        // equipo con datos reales de esta PC, la terminal emergente o el pedido de contraseña.
+        if let Ok(pg) = std::env::var("AGENTDESK_DEMO_PAGE") {
+            if let Some(d) = self.devices.get(1).cloned() {
+                self.selected_device_id = Some(d.id);
+                self.rmm_device_idx = 1;
+                if let Some(tab) = pg.strip_prefix("rmm-") {
+                    let (tab, kind, data) = match tab {
+                        "metrics" => ("metrics", "metrics", agentdesk_rmm::collect_metrics()),
+                        "inventory" => ("inventory", "software", agentdesk_rmm::collect_software()),
+                        _ => ("services", "services_full", agentdesk_rmm::collect_services_full()),
+                    };
+                    self.drawer_tab = tab;
+                    self.rmm_diag_kind = kind.into();
+                    self.rmm_diag_device = Some(d.id);
+                    self.rmm_diag_value = Some(serde_json::json!({ "ok": true, "data": data }));
+                } else if pg == "term" {
+                    self.drawer_tab = "terminal";
+                    self.term_open = true;
+                    self.term_device = Some(d.id);
+                    self.term_log = vec![
+                        rmm_views::TermEntry { shell: "powershell".into(), cmd: "Get-Service Spooler".into(), out: "Status   Name               DisplayName
+------   ----               -----------
+Running  Spooler            Cola de impresión".into(), exit: Some(0), ms: 412 },
+                        rmm_views::TermEntry { shell: "powershell".into(), cmd: "ipconfig /flushdns".into(), out: String::new(), exit: None, ms: 0 },
+                    ];
+                } else if pg == "auth" {
+                    self.connect_auth_popup = Some(ConnectAuthPopup {
+                        connection_id: d.public_code.clone(),
+                        hostname: d.hostname.clone(),
+                        allow_control: true,
+                        error: None,
+                        busy: false,
+                        managed: Some(ManagedConnect { device_id: d.id, ticket_id: None, label: d.hostname.clone(), panel: None }),
+                    });
+                }
+            }
         }
         // AGENTDESK_DEMO_PAGE=scripts: Automatización con scripts y ejecuciones de ejemplo.
         if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "scripts") {

@@ -840,6 +840,8 @@ fn run_diagnostic_sync(
         "metrics" => (true, agentdesk_rmm::collect_metrics(), None, None),
         "resources" => (true, agentdesk_rmm::collect_hardware_resources(), None, None),
         "services" => (true, agentdesk_rmm::collect_services(), None, None),
+        "services_full" => (true, agentdesk_rmm::collect_services_full(), None, None),
+        "software" => (true, agentdesk_rmm::collect_software(), None, None),
         "events" => (true, agentdesk_rmm::collect_recent_events(), None, None),
         "logs" => (true, agentdesk_rmm::collect_logs(), None, None),
         "screenshot" => {

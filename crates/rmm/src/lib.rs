@@ -21,7 +21,12 @@ pub struct CommandExecResult {
 
 fn truncate_output(mut s: String) -> String {
     if s.len() > MAX_OUTPUT_BYTES {
-        s.truncate(MAX_OUTPUT_BYTES);
+        // Cortar en un límite de carácter: `truncate` entra en pánico en medio de un UTF-8.
+        let mut cut = MAX_OUTPUT_BYTES;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
         s.push_str("\n...[output truncated to 32KB]");
     }
     s
@@ -396,6 +401,123 @@ $stoppedAuto = Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State
     }
 }
 
+/// Como `run_ps_json` pero para listados largos (software, servicios): salida en UTF-8,
+/// sin el recorte de 32 KB (dejaba JSON inválido) y leyendo la salida mientras corre.
+#[cfg(windows)]
+fn run_ps_json_large(script: &str, timeout_secs: u64) -> serde_json::Value {
+    let full = format!("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n{script}");
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &full]);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(cmd.output());
+    });
+    match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
+        Ok(Ok(out)) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            serde_json::from_str::<serde_json::Value>(text.trim())
+                .unwrap_or_else(|_| json!({ "error": "salida inválida" }))
+        }
+        Ok(Ok(out)) => json!({ "error": String::from_utf8_lossy(&out.stderr).trim().to_string() }),
+        Ok(Err(e)) => json!({ "error": e.to_string() }),
+        Err(_) => json!({ "error": "tiempo de espera agotado" }),
+    }
+}
+
+/// Software instalado (pestaña "Software" del cliente). Aparte de `collect_inventory` para
+/// no inflar el contexto que se manda a la IA.
+pub fn collect_software() -> serde_json::Value {
+    #[cfg(windows)]
+    {
+        let ps = r#"
+$paths = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+$apps = Get-ItemProperty $paths -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and -not $_.SystemComponent -and -not $_.ParentKeyName } |
+  Sort-Object DisplayName -Unique | Select-Object -First 400 | ForEach-Object {
+  [ordered]@{ name = "$($_.DisplayName)".Trim(); version = "$($_.DisplayVersion)"; publisher = "$($_.Publisher)".Trim(); installed = "$($_.InstallDate)"; size_mb = if ($_.EstimatedSize) { [math]::Round($_.EstimatedSize / 1024, 1) } else { 0 } }
+}
+[ordered]@{ software = @($apps) } | ConvertTo-Json -Depth 4 -Compress
+"#;
+        run_ps_json_large(ps, 30)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let sh = |c: &str| execute_shell_command("sh", c, 15).stdout;
+        let out = sh("if command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='${Package}\\t${Version}\\t${Maintainer}\\n' 2>/dev/null; elif command -v rpm >/dev/null 2>&1; then rpm -qa --qf '%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{VENDOR}\\n' 2>/dev/null; fi | sort | head -400");
+        let list: Vec<serde_json::Value> = out
+            .lines()
+            .filter_map(|l| {
+                let mut it = l.split('\t');
+                let name = it.next()?.trim();
+                (!name.is_empty()).then(|| {
+                    json!({
+                        "name": name,
+                        "version": it.next().unwrap_or("").trim(),
+                        "publisher": it.next().unwrap_or("").trim(),
+                    })
+                })
+            })
+            .collect();
+        json!({ "software": list })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        json!({ "software": [] })
+    }
+}
+
+/// Todos los servicios con estado y tipo de inicio (pestaña "Servicios").
+pub fn collect_services_full() -> serde_json::Value {
+    #[cfg(windows)]
+    {
+        let ps = r#"
+$svc = Get-CimInstance Win32_Service | Sort-Object DisplayName | ForEach-Object {
+  [ordered]@{ name = $_.Name; display = $_.DisplayName; status = "$($_.State)"; start = "$($_.StartMode)" }
+}
+[ordered]@{ services = @($svc) } | ConvertTo-Json -Depth 4 -Compress
+"#;
+        run_ps_json_large(ps, 30)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let sh = |c: &str| execute_shell_command("sh", c, 15).stdout;
+        let enabled: std::collections::HashMap<String, String> = sh("systemctl list-unit-files --type=service --no-legend --plain --no-pager 2>/dev/null")
+            .lines()
+            .filter_map(|l| {
+                let mut it = l.split_whitespace();
+                Some((it.next()?.trim_end_matches(".service").to_string(), it.next().unwrap_or("").to_string()))
+            })
+            .collect();
+        let list: Vec<serde_json::Value> = sh("systemctl list-units --type=service --all --no-legend --plain --no-pager 2>/dev/null")
+            .lines()
+            .filter_map(|l| {
+                let c: Vec<&str> = l.split_whitespace().collect();
+                if c.len() < 4 {
+                    return None;
+                }
+                let name = c[0].trim_end_matches(".service");
+                let state = match c[3] {
+                    "running" => "Running",
+                    "failed" => "Failed",
+                    _ => "Stopped",
+                };
+                let desc = if c.len() > 4 { c[4..].join(" ") } else { name.to_string() };
+                let start = match enabled.get(name).map(String::as_str) {
+                    Some("enabled") => "Auto",
+                    Some("disabled") => "Disabled",
+                    _ => "Manual",
+                };
+                Some(json!({ "name": name, "display": desc, "status": state, "start": start }))
+            })
+            .collect();
+        json!({ "services": list })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        json!({ "services": [] })
+    }
+}
+
 pub fn collect_recent_events() -> serde_json::Value {
     #[cfg(windows)]
     {
@@ -747,6 +869,18 @@ mod logs_tests {
         assert_eq!(r["a"][0], "login ok");
         assert_eq!(redact_sensitive_text("agentdesk-server.exe"), "agentdesk-server.exe");
         assert!(redact_sensitive_text("key sk-abcdef123456").contains("[REDACTED_TOKEN]"));
+    }
+
+    #[test]
+    #[ignore]
+    fn collect_software_and_services_run() {
+        let sw = collect_software();
+        let sv = collect_services_full();
+        let n_sw = sw["software"].as_array().map_or(0, |a| a.len());
+        let n_sv = sv["services"].as_array().map_or(0, |a| a.len());
+        println!("software={n_sw} services={n_sv} sample={}", sv["services"][3]);
+        assert!(n_sw > 0, "{sw}");
+        assert!(n_sv > 0, "{sv}");
     }
 
     #[test]
