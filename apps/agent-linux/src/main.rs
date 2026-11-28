@@ -8,6 +8,8 @@
 //! Archivos (todos solo root): /etc/agentdesk/agent.json (credenciales del
 //! equipo) y /etc/agentdesk/agent-identity.key (clave ed25519).
 
+mod menu;
+
 use agentdesk_identity::DeviceIdentity;
 use agentdesk_protocol::{AgentToServerMessage, EnrollDeviceRequest, EnrollDeviceResponse, ServerToAgentMessage};
 use anyhow::{bail, Context};
@@ -87,6 +89,9 @@ struct AgentConfig {
     /// Se actualiza solo cuando el servidor publica una versión nueva.
     #[serde(default = "default_true")]
     auto_update: bool,
+    /// Se fijó una contraseña de acceso desde este agente.
+    #[serde(default)]
+    has_password: bool,
 }
 
 impl AgentConfig {
@@ -488,7 +493,42 @@ async fn set_password(dir: &Path, pw: Option<String>) -> anyhow::Result<()> {
         bail!("el servidor rechazó el cambio: {}", r.text().await.unwrap_or_default());
     }
     println!("{}", if pw.is_some() { "Contraseña de acceso fijada." } else { "Contraseña de acceso quitada." });
+    let mut cfg = cfg;
+    cfg.has_password = pw.is_some();
+    let _ = cfg.save(dir);
     Ok(())
+}
+
+async fn prompt_and_set_password(dir: &Path) -> anyhow::Result<()> {
+    let a = read_secret_line("Contraseña de acceso para este servidor (mín. 4): ")?;
+    if a.is_empty() {
+        bail!("contraseña vacía: no se cambió nada");
+    }
+    let b = read_secret_line("Repetila: ")?;
+    if a != b {
+        bail!("las contraseñas no coinciden");
+    }
+    set_password(dir, Some(a)).await
+}
+
+async fn update_now(dir: &Path) -> anyhow::Result<()> {
+    let cfg = AgentConfig::load(dir)?;
+    match server_agent_version(&cfg.server_url).await {
+        Some(v) if v == env!("CARGO_PKG_VERSION") => {
+            println!("Ya tenés la última versión ({v}).");
+            Ok(())
+        }
+        Some(v) => {
+            println!("Actualizando de {} a {v}…", env!("CARGO_PKG_VERSION"));
+            let server = cfg.server_url.clone();
+            let st = tokio::task::spawn_blocking(move || run_installer(&server, false)).await??;
+            if !st.success() {
+                bail!("la actualización falló");
+            }
+            Ok(())
+        }
+        None => bail!("no pude consultar la versión en {}", cfg.server_url),
+    }
 }
 
 fn read_secret_line(prompt: &str) -> anyhow::Result<String> {
@@ -594,7 +634,17 @@ async fn main() -> anyhow::Result<()> {
         .with_ansi(false)
         .init();
     let cli = Cli::parse();
-    match cli.cmd.unwrap_or(Cmd::Run) {
+    let interactive = std::fs::File::open("/dev/tty").is_ok() && std::env::var_os("INVOCATION_ID").is_none();
+    let cmd = match cli.cmd {
+        Some(c) => c,
+        None if interactive => {
+            let dir = cli.dir.clone();
+            let handle = tokio::runtime::Handle::current();
+            return tokio::task::spawn_blocking(move || menu::run_menu(&dir, &handle)).await?;
+        }
+        None => Cmd::Run,
+    };
+    match cmd {
         Cmd::Enroll { server, token, token_file } => {
             let token = match (token, token_file) {
                 (Some(t), _) => t,
@@ -611,41 +661,18 @@ async fn main() -> anyhow::Result<()> {
             if clear {
                 return set_password(&cli.dir, None).await;
             }
-            let pw = if stdin {
+            if stdin {
                 let mut l = String::new();
                 std::io::stdin().read_line(&mut l)?;
-                l.trim_end_matches(['\r', '\n']).to_string()
-            } else {
-                let a = read_secret_line("Contraseña de acceso para este servidor: ")?;
-                let b = read_secret_line("Repetila: ")?;
-                if a != b {
-                    bail!("las contraseñas no coinciden");
+                let pw = l.trim_end_matches(['\r', '\n']).to_string();
+                if pw.is_empty() {
+                    bail!("contraseña vacía (usá --clear para quitarla)");
                 }
-                a
-            };
-            if pw.is_empty() {
-                bail!("contraseña vacía (usá --clear para quitarla)");
+                return set_password(&cli.dir, Some(pw)).await;
             }
-            set_password(&cli.dir, Some(pw)).await
+            prompt_and_set_password(&cli.dir).await
         }
-        Cmd::Update => {
-            let cfg = AgentConfig::load(&cli.dir)?;
-            match server_agent_version(&cfg.server_url).await {
-                Some(v) if v == env!("CARGO_PKG_VERSION") => {
-                    println!("Ya tenés la última versión ({v}).");
-                    Ok(())
-                }
-                Some(v) => {
-                    println!("Actualizando de {} a {v}…", env!("CARGO_PKG_VERSION"));
-                    let st = run_installer(&cfg.server_url, false)?;
-                    if !st.success() {
-                        bail!("la actualización falló");
-                    }
-                    Ok(())
-                }
-                None => bail!("no pude consultar la versión en {}", cfg.server_url),
-            }
-        }
+        Cmd::Update => update_now(&cli.dir).await,
         Cmd::Uninstall { yes } => {
             if !yes {
                 use std::io::Write;

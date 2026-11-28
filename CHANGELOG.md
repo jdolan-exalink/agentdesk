@@ -4,6 +4,13 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.21 — 2026-11-28
+- Agente Linux con menú: en el servidor, "sudo agentdesk-agent" abre un menú con el teclado (flechas y Enter) que muestra el ID y el estado, y permite cambiar o quitar la contraseña, actualizar, ver los mensajes del agente y desinstalar.
+- El instalador del agente pide la contraseña de acceso; si lo reinstalás, Enter mantiene la que ya tenía.
+- Agregar servidor Linux: además del comando, podés escribir el ID de un servidor ya instalado y agregarlo a la carpeta elegida.
+- Cada carpeta de la libreta tiene un botón + para agregar equipos.
+- Visor: la barra queda pegada arriba, se minimiza a una pestaña y se puede fijar con el pin.
+
 ## 0.1.20 — 2026-11-28
 - Agregar servidor Linux: la ventana avisa en cuanto el servidor se conecta (con su ID) y tiene botón "Listo".
 - Agente Linux: contraseña de acceso al instalarlo (la pregunta, o con --password); si está puesta, SSH la pide.

@@ -65,6 +65,8 @@ umask 077
 mkdir -p "$DIR"
 chmod 0700 "$DIR"
 
+HAD_CONFIG=0
+[ -f "$DIR/agent.json" ] && HAD_CONFIG=1
 if [ -n "$TOKEN" ]; then
   say "Dando de alta este servidor en AgentDesk"
   printf '%s' "$TOKEN" > "$DIR/enroll.token"
@@ -72,7 +74,11 @@ if [ -n "$TOKEN" ]; then
   rm -f "$DIR/enroll.token"
   # Contraseña de acceso: por argumento, o se pregunta si hay una terminal.
   if [ -z "$PASSWORD" ] && [ -r /dev/tty ] && [ -w /dev/tty ]; then
-    printf 'Contraseña de acceso para este servidor (Enter para no poner): ' > /dev/tty
+    if [ "$HAD_CONFIG" = 1 ]; then
+      printf 'Contraseña de acceso (Enter mantiene la actual): ' > /dev/tty
+    else
+      printf 'Contraseña de acceso para este servidor (mín. 4, Enter para no poner): ' > /dev/tty
+    fi
     stty -echo < /dev/tty 2>/dev/null || true
     IFS= read -r PASSWORD < /dev/tty || PASSWORD=""
     stty echo < /dev/tty 2>/dev/null || true
@@ -115,6 +121,7 @@ fi
 say "Listo. Este servidor aparece en AgentDesk con un ícono de terminal:"
 "$BIN" status || true
 echo
+echo "  Menú (ID, contraseña, actualizar, desinstalar):  sudo agentdesk-agent"
 echo "  Ver el ID:        agentdesk-agent id"
 echo "  Actualizar:       sudo agentdesk-agent update   (también se actualiza solo)"
 echo "  Contraseña:       sudo agentdesk-agent password"

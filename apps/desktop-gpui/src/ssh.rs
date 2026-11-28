@@ -326,6 +326,59 @@ impl Client {
         .detach();
     }
 
+    /// Agrega a la carpeta elegida un servidor que ya tiene el agente (por su ID).
+    fn assign_linux_by_id(&mut self, cx: &mut Context<Self>) {
+        let Some(auth) = &self.auth else { return };
+        let cid = self.agent_assign_id_in.read(cx).value().trim().to_string();
+        if cid.is_empty() {
+            self.agent_install_status = "Escribí el ID que muestra el servidor (agentdesk-agent id).".into();
+            cx.notify();
+            return;
+        }
+        let gid = self.agent_install_group;
+        let base = self.base_url(cx);
+        let tok = auth.token.clone();
+        self.agent_install_status = "Agregando…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = reqwest::blocking::Client::new()
+                        .post(format!("{base}/api/v1/devices/assign"))
+                        .bearer_auth(tok)
+                        .json(&serde_json::json!({ "connection_id": cid, "group_id": gid }))
+                        .send()
+                        .map_err(|e| e.to_string())?;
+                    if r.status().is_success() {
+                        Ok(())
+                    } else {
+                        let body = r.text().unwrap_or_default();
+                        Err(serde_json::from_str::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
+                            .unwrap_or(body))
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.agent_install_status = "Servidor agregado a la carpeta.".into();
+                        if let Some(g) = gid {
+                            this.expanded_groups.insert(g);
+                        }
+                        this.load_devices(cx);
+                    }
+                    Err(e) => this.agent_install_status = format!("No se pudo agregar: {e}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn new_servers(&self) -> Vec<agentdesk_protocol::DeviceDto> {
         self.devices
             .iter()
@@ -493,6 +546,23 @@ impl Client {
                                         }),
                                     ))
                                 }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(field_label("¿Ya está instalado? Agregalo por su ID a la carpeta elegida", p))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(Input::new(&self.agent_assign_id_in).flex_1().min_w_0())
+                                        .child(ghost_btn("agi-assign", Some(IconName::FolderInput), "Agregar", p).on_click(
+                                            cx.listener(|this, _, _, cx| this.assign_linux_by_id(cx)),
+                                        )),
+                                ),
                         )
                         .children(new_servers.into_iter().map(|d| {
                             let did = d.id;

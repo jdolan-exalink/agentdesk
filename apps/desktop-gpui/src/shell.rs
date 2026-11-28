@@ -3010,6 +3010,21 @@ impl Client {
                     )
                 })
                 .child(div().flex_1())
+                .when_some(g.as_ref().map(|g| g.id), |d, gid| {
+                    d.child(
+                        icon_btn_sm(
+                            SharedString::from(format!("tree-add-{key}")),
+                            IconName::Plus,
+                            "Agregar equipos a este grupo",
+                            false,
+                            p,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_add_computer_modal(Some(gid), window, cx);
+                        })),
+                    )
+                })
                 .child(
                     div()
                         .text_xs()

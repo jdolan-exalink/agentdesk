@@ -603,6 +603,7 @@ pub struct Client {
     pub agent_install_group_drop: bool,
     /// Servidores que ya existían al abrir el popup (para detectar el nuevo).
     pub agent_install_known: Vec<Uuid>,
+    pub agent_assign_id_in: Entity<InputState>,
     pub ai_chat_session_id: Option<Uuid>,
     pub ai_chat_sessions: Vec<AiChatSessionSummaryDto>,
     pub ai_chat_messages: Vec<AiChatMessageDto>,
@@ -856,6 +857,7 @@ impl Client {
             agent_install_group: None,
             agent_install_group_drop: false,
             agent_install_known: Vec::new(),
+            agent_assign_id_in: mk(window, cx, "ID de un servidor ya instalado (ej. AD-106562)", "", false),
             ai_chat_session_id: None,
             ai_chat_sessions: Vec::new(),
             ai_chat_messages: Vec::new(),
