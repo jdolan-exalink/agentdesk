@@ -534,6 +534,7 @@ pub struct Client {
     pub ai_cfg_drop: Option<&'static str>,
     /// Desplegable abierto en el panel de chat IA ("model" | "device").
     pub ai_chat_drop: Option<&'static str>,
+    pub ai_usage: Option<crate::ai_config::AiUsageInfo>,
     /// SSH a servidores Linux: equipo elegido (id, nombre) y usuario.
     pub ssh_prompt: Option<(Uuid, String)>,
     pub ssh_user_in: Entity<InputState>,
@@ -749,6 +750,7 @@ impl Client {
             ai_cfg_open: false,
             ai_cfg_drop: None,
             ai_chat_drop: None,
+            ai_usage: None,
             ssh_prompt: None,
             ssh_user_in: mk(window, cx, "usuario (ej. root)", "root", false),
             ssh_status: String::new(),
@@ -3996,6 +3998,7 @@ impl Client {
                         });
                         this.ai_status = format!("{} · {} ({})", a.provider_used, a.model_used, a.reasoning_effort);
                         this.load_ai_chat_sessions(cx);
+                        this.load_ai_usage(cx);
                     }
                     Err(e) => this.ai_status = format!("Error IA: {e}"),
                 }
@@ -4358,7 +4361,17 @@ impl Client {
                         }),
                 )
                 .child(div().text_xs().text_color(rgb(p.muted)).child(self.ai_status.clone()))
-                .child(Input::new(&self.ai_prompt))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(Input::new(&self.ai_prompt).flex_1().min_w_0())
+                        .child(
+                            crate::ui::icon_btn_sm("ai-dictate", IconName::Mic, "Dictar la pregunta (dictado de Windows)", false, p)
+                                .on_click(cx.listener(|this, _, window, cx| this.start_ai_dictation(window, cx))),
+                        ),
+                )
                 .child(
                     action_button(
                         if self.ai_busy { "Consultando con IA…" } else { "Consultar con IA" },
@@ -6522,10 +6535,18 @@ impl Client {
                 .ok();
                 self.show_ai = true;
                 self.ai_device_idx = 6;
-                self.ai_chat_drop = Some("model");
+                self.ai_chat_drop = match std::env::var("AGENTDESK_AI_DROP").as_deref() {
+                    Ok("device") => Some("device"),
+                    Ok("none") => None,
+                    _ => Some("model"),
+                };
             } else {
                 self.ai_cfg_open = true;
-                self.ai_cfg_drop = Some("model");
+                self.ai_cfg_drop = match std::env::var("AGENTDESK_AI_DROP").as_deref() {
+                    Ok("effort") => Some("effort"),
+                    Ok("none") => None,
+                    _ => Some("model"),
+                };
             }
         }
     }

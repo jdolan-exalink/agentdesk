@@ -120,6 +120,7 @@ async fn run_server(
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(300)
         .clamp(60, 86_400);
+    agentdesk_server::scripts::spawn_scheduler(state.clone());
     agentdesk_server::rmm_ai_api::spawn_metrics_collector(
         state.clone(),
         Duration::from_secs(metrics_interval_secs),

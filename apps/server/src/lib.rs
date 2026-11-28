@@ -5,6 +5,7 @@ pub mod config;
 pub mod dist;
 pub mod relay;
 pub mod rmm_ai_api;
+pub mod scripts;
 pub mod state;
 pub mod stun;
 pub mod web;
@@ -105,6 +106,15 @@ pub fn build_router(state: AppState) -> Router {
         // AI Copilot (ChatGPT OAuth PKCE / OpenAI / Ollama) & MCP
         .route("/api/v1/ai/settings", get(rmm_ai_api::get_ai_settings).put(rmm_ai_api::update_ai_settings))
         .route("/api/v1/ai/models", get(rmm_ai_api::list_ai_models))
+        .route("/api/v1/ai/usage", get(rmm_ai_api::get_ai_usage))
+        .route("/api/v1/scripts", get(scripts::list_scripts).post(scripts::create_script))
+        .route("/api/v1/scripts/generate", post(scripts::generate_script))
+        .route("/api/v1/scripts/run", post(scripts::run_script))
+        .route("/api/v1/scripts/{id}", axum::routing::put(scripts::update_script).delete(scripts::delete_script))
+        .route("/api/v1/script-runs", get(scripts::list_runs))
+        .route("/api/v1/script-runs/{id}", get(scripts::get_run))
+        .route("/api/v1/script-schedules", get(scripts::list_schedules))
+        .route("/api/v1/script-schedules/{id}", delete(scripts::delete_schedule))
         .route("/api/v1/ai/oauth/start", get(rmm_ai_api::ai_oauth_start))
         .route("/api/v1/ai/oauth/device/start", post(rmm_ai_api::ai_oauth_device_start))
         .route("/api/v1/ai/oauth/callback", get(rmm_ai_api::ai_oauth_callback))

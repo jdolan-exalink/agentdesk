@@ -165,6 +165,7 @@ impl Client {
     pub fn open_ai_config(&mut self, cx: &mut Context<Self>) {
         self.ai_cfg_open = true;
         self.ai_cfg_drop = None;
+        self.load_ai_usage(cx);
         if self.ai_models_info.is_empty() && self.is_ai_connected() {
             self.load_ai_models(cx);
         }
@@ -479,6 +480,9 @@ impl Client {
                 })
             })
             .when(prov != "disabled", |d| d.child(pickers))
+            .when_some(self.render_ai_usage_row(p).filter(|_| oauth), |d, u| {
+                d.child(div().flex().flex_col().gap(px(5.)).child(field_label("Uso de la cuenta ChatGPT", p)).child(u))
+            })
             .when_some(list, |d, l| d.child(l))
             .when(!self.ai_status.is_empty(), |d| {
                 d.child(div().text_xs().text_color(rgb(p.faint)).child(self.ai_status.clone()))
@@ -729,13 +733,182 @@ impl Client {
 
         // La lista va pegada debajo del botón que la abrió.
         let (dev_list, model_list) = if drop == Some("device") { (list, None) } else { (None, list) };
+        let usage = self.render_ai_usage_row(p);
         div()
             .flex()
             .flex_col()
             .gap(px(6.))
+            .when_some(usage, |d, u| d.child(u))
             .child(row)
             .when_some(dev_list, |d, l| d.child(l))
             .child(model_row)
             .when_some(model_list, |d, l| d.child(l))
+    }
+}
+
+/// Uso de la cuenta ChatGPT que informa el servidor (`GET /api/v1/ai/usage`).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct UsageWindow {
+    pub used_percent: f64,
+    pub window_minutes: Option<i64>,
+    pub resets_in_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct UsageSnapshot {
+    pub primary: Option<UsageWindow>,
+    pub secondary: Option<UsageWindow>,
+    #[serde(default)]
+    pub plan_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct AiUsageInfo {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub usage: Option<UsageSnapshot>,
+    #[serde(default)]
+    pub requests_5h: i64,
+    #[serde(default)]
+    pub requests_7d: i64,
+}
+
+fn fmt_reset(secs: Option<i64>) -> String {
+    match secs {
+        Some(s) if s >= 3600 * 24 => format!("se renueva en {} d", s / 86400),
+        Some(s) if s >= 3600 => format!("se renueva en {} h {} min", s / 3600, (s % 3600) / 60),
+        Some(s) => format!("se renueva en {} min", (s / 60).max(1)),
+        None => String::new(),
+    }
+}
+
+fn window_label(w: &UsageWindow, fallback: &str) -> String {
+    match w.window_minutes {
+        Some(m) if m >= 60 * 24 * 6 => "Semana".into(),
+        Some(m) if m >= 60 => format!("{} h", m / 60),
+        _ => fallback.into(),
+    }
+}
+
+/// Barra de uso: rótulo, barra y porcentaje; el tooltip dice cuándo se renueva.
+fn usage_bar(id: &'static str, label: String, w: &UsageWindow, p: Palette) -> Stateful<Div> {
+    let pct = w.used_percent.clamp(0.0, 100.0) as f32;
+    let col = crate::theme::bar_color(p, pct);
+    let tip_text = format!("{label}: {:.0}% usado · {}", pct, fmt_reset(w.resets_in_seconds));
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_xs()
+        .child(div().flex_none().text_color(rgb(p.muted)).child(label))
+        .child(
+            div()
+                .flex_1()
+                .h(px(5.))
+                .rounded_full()
+                .bg(rgb(p.raised))
+                .overflow_hidden()
+                .child(div().h_full().w(relative(pct / 100.0)).rounded_full().bg(rgb(col))),
+        )
+        .child(div().flex_none().font_family(MONO).text_color(rgb(p.muted)).child(format!("{pct:.0}%")))
+        .tooltip(tip(tip_text))
+}
+
+#[cfg(windows)]
+fn trigger_voice_typing() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN,
+    };
+    std::thread::spawn(|| {
+        // Dejar que el campo tome el foco antes de abrir el dictado de Windows (Win+H).
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let h = VIRTUAL_KEY(b'H' as u16);
+        let seq = [key(VK_LWIN, false), key(h, false), key(h, true), key(VK_LWIN, true)];
+        unsafe {
+            let _ = SendInput(&seq, std::mem::size_of::<INPUT>() as i32);
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn trigger_voice_typing() {}
+
+impl Client {
+    pub fn load_ai_usage(&mut self, cx: &mut Context<Self>) {
+        let Some(auth) = &self.auth else { return };
+        let base = self.base_url(cx);
+        let tok = auth.token.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    reqwest::blocking::Client::builder()
+                        .timeout(std::time::Duration::from_secs(20))
+                        .build()
+                        .ok()?
+                        .get(format!("{base}/api/v1/ai/usage"))
+                        .bearer_auth(tok)
+                        .send()
+                        .ok()?
+                        .json::<AiUsageInfo>()
+                        .ok()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if res.is_some() {
+                    this.ai_usage = res;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Fila con el uso de ChatGPT (5 h y semana). Sin datos, muestra las consultas.
+    pub fn render_ai_usage_row(&self, p: Palette) -> Option<Div> {
+        let info = self.ai_usage.as_ref()?;
+        let mut row = div().flex().items_center().gap_3();
+        match info.usage.as_ref() {
+            Some(u) if u.primary.is_some() || u.secondary.is_some() => {
+                if let Some(w) = &u.primary {
+                    row = row.child(usage_bar("ai-use-5h", window_label(w, "5 h"), w, p));
+                }
+                if let Some(w) = &u.secondary {
+                    row = row.child(usage_bar("ai-use-wk", window_label(w, "Semana"), w, p));
+                }
+            }
+            _ => {
+                row = row.child(div().text_xs().text_color(rgb(p.faint)).child(format!(
+                    "{} consultas en 5 h · {} en 7 días",
+                    info.requests_5h, info.requests_7d
+                )));
+            }
+        }
+        Some(row)
+    }
+
+    /// Enfoca la pregunta y abre el dictado por voz de Windows.
+    pub fn start_ai_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_prompt.update(cx, |st, cx| st.focus(window, cx));
+        self.ai_status = "Dictado: hablá y el texto aparece en la pregunta (Win+H)".into();
+        trigger_voice_typing();
+        cx.notify();
     }
 }

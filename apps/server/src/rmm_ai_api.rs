@@ -648,7 +648,7 @@ pub fn spawn_metrics_collector(state: AppState, interval: Duration) {
     });
 }
 
-async fn dispatch_agent_rpc(
+pub(crate) async fn dispatch_agent_rpc(
     state: &AppState,
     org_id: Uuid,
     device_id: Uuid,
@@ -686,7 +686,7 @@ async fn dispatch_agent_rpc(
         return Err(ApiError::conflict("canal del agente cerrado"));
     }
 
-    match tokio::time::timeout(Duration::from_secs(timeout_secs.clamp(3, 60)), rx_wait).await {
+    match tokio::time::timeout(Duration::from_secs(timeout_secs.clamp(3, 3600)), rx_wait).await {
         Ok(Ok(val)) => Ok(val),
         _ => {
             state.pending_agent_requests.write().await.remove(&req_id);
@@ -1081,7 +1081,7 @@ fn autonomy_str(a: AiAutonomyLevel) -> &'static str {
     }
 }
 
-async fn load_org_ai_config(pool: &sqlx::PgPool, org_id: Uuid) -> Result<AiConfig, ApiError> {
+pub(crate) async fn load_org_ai_config(pool: &sqlx::PgPool, org_id: Uuid) -> Result<AiConfig, ApiError> {
     let row = sqlx::query(
         "SELECT provider, model, base_url, api_key, oauth_client_id, oauth_auth_url, oauth_token_url, oauth_access_token, oauth_refresh_token, autonomy_level, redact_pii, reasoning_effort
          FROM ai_settings WHERE organization_id = $1",
@@ -1161,7 +1161,7 @@ async fn save_oauth_tokens(
 
 static OAUTH_REFRESH_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
 
-async fn ensure_fresh_oauth_token(
+pub(crate) async fn ensure_fresh_oauth_token(
     state: &AppState,
     org_id: Uuid,
     cfg: &mut AiConfig,
@@ -1921,6 +1921,9 @@ pub async fn ai_chat(
         Err(e) => return Err(ApiError::bad_request(e.to_string())),
     };
 
+    if let Some(u) = resp.usage.clone() {
+        state.ai_usage.lock().unwrap().insert(auth.user.organization_id, (u, Utc::now()));
+    }
     let actions_dto: Vec<AiProposedActionDto> = resp
         .proposed_actions
         .into_iter()
@@ -3216,4 +3219,43 @@ pub async fn assign_device(
         device,
         address_book_entry: entry_dto,
     }))
+}
+
+/// Uso de la cuenta ChatGPT (ventana de 5 h y semanal) y consultas recientes.
+pub async fn get_ai_usage(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let org = auth.user.organization_id;
+    let mut cfg = load_org_ai_config(&state.pool, org).await?;
+    if cfg.provider == AiProviderKind::ChatGptOAuth && !cfg.oauth_access_token.trim().is_empty() {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .build()
+            .unwrap_or_default();
+        ensure_fresh_oauth_token(&state, org, &mut cfg, &http, false).await;
+        match agentdesk_ai::fetch_codex_usage(&http, &cfg.oauth_access_token).await {
+            Ok(u) => {
+                state.ai_usage.lock().unwrap().insert(org, (u, Utc::now()));
+            }
+            Err(e) => tracing::debug!(error = %e, "uso de ChatGPT no disponible"),
+        }
+    }
+    let snap = state.ai_usage.lock().unwrap().get(&org).cloned();
+    let counts = sqlx::query(
+        "SELECT count(*) FILTER (WHERE created_at > now() - interval '5 hours') AS h5,
+                count(*) FILTER (WHERE created_at > now() - interval '7 days') AS d7
+         FROM ai_conversations WHERE organization_id = $1",
+    )
+    .bind(org)
+    .fetch_one(&state.pool)
+    .await?;
+    Ok(Json(json!({
+        "provider": provider_str(cfg.provider),
+        "available": snap.is_some(),
+        "usage": snap.as_ref().map(|(u, _)| u),
+        "updated_at": snap.map(|(_, t)| t),
+        "requests_5h": counts.get::<i64, _>("h5"),
+        "requests_7d": counts.get::<i64, _>("d7"),
+    })))
 }

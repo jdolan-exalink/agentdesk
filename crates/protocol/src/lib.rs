@@ -1275,3 +1275,100 @@ pub struct AgentInstallResponse {
     /// false si el servidor todavía no tiene publicado el binario del agente.
     pub available: bool,
 }
+
+// ---------------------------------------------------------------------------
+// Scripts y automatizaciones
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptDto {
+    pub id: Uuid,
+    pub name: String,
+    pub description: String,
+    /// "powershell" | "cmd" (Windows) o "bash" (Linux/macOS).
+    pub shell: String,
+    pub body: String,
+    pub timeout_secs: i32,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertScriptRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub shell: String,
+    pub body: String,
+    #[serde(default)]
+    pub timeout_secs: Option<i32>,
+}
+
+/// La IA escribe un script a partir de lo que querés lograr.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerateScriptRequest {
+    pub goal: String,
+    pub shell: String,
+}
+
+/// Ejecutar un script guardado (o uno suelto) en equipos y/o un grupo.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunScriptRequest {
+    #[serde(default)]
+    pub script_id: Option<Uuid>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub shell: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub device_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub group_id: Option<Uuid>,
+    /// Programar en vez de correr ya: primera ejecución (UTC) y repetición.
+    #[serde(default)]
+    pub schedule_at: Option<DateTime<Utc>>,
+    /// 0 = una vez; 1440 = diario; 10080 = semanal.
+    #[serde(default)]
+    pub every_minutes: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptRunResultDto {
+    pub device_id: Uuid,
+    pub hostname: String,
+    /// pending | running | ok | failed | offline | skipped
+    pub status: String,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptRunDto {
+    pub id: Uuid,
+    pub script_id: Option<Uuid>,
+    pub script_name: String,
+    pub shell: String,
+    pub target_label: String,
+    pub created_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub total: i64,
+    pub ok: i64,
+    pub failed: i64,
+    pub pending: i64,
+    #[serde(default)]
+    pub results: Vec<ScriptRunResultDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptScheduleDto {
+    pub id: Uuid,
+    pub script_id: Uuid,
+    pub script_name: String,
+    pub target_label: String,
+    pub next_run_at: DateTime<Utc>,
+    pub every_minutes: i32,
+    pub enabled: bool,
+}

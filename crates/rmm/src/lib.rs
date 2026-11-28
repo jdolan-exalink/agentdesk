@@ -104,8 +104,8 @@ pub fn execute_shell_command(shell: &str, command: &str, timeout_secs: u64) -> C
 
     #[cfg(not(windows))]
     let mut cmd = {
-        let _ = shell;
-        let mut c = Command::new("sh");
+        let bash = shell.eq_ignore_ascii_case("bash") && std::path::Path::new("/bin/bash").exists();
+        let mut c = Command::new(if bash { "/bin/bash" } else { "sh" });
         c.args(["-c", trimmed]);
         c
     };
@@ -129,7 +129,8 @@ pub fn execute_shell_command(shell: &str, command: &str, timeout_secs: u64) -> C
         }
     };
 
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 60));
+    // Scripts largos (instalar o actualizar programas): hasta 1 h.
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 3600));
     loop {
         match child.try_wait() {
             Ok(Some(_)) => {
