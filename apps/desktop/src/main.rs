@@ -1004,6 +1004,8 @@ impl AgentDeskApp {
                                                         });
                                                     });
                                                 }
+                                                // Túneles SSH: solo los usa el agente de servidores Linux.
+                                                ServerToAgentMessage::OpenTunnel { .. } => {}
                                                 ServerToAgentMessage::SendWakeOnLan {
                                                     request_id,
                                                     mac_addresses,

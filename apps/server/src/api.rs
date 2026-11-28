@@ -178,12 +178,17 @@ pub async fn enroll_device(
     if req.ed25519_pubkey.len() != 64 {
         return Err(ApiError::bad_request("invalid ed25519 pubkey hex"));
     }
-    if req.kind != "host" && req.kind != "quicksupport" {
-        return Err(ApiError::bad_request("kind must be host or quicksupport"));
+    if !matches!(req.kind.as_str(), "host" | "quicksupport" | "server") {
+        return Err(ApiError::bad_request("kind must be host, quicksupport or server"));
+    }
+    // Un agente de servidor solo se da de alta con token (no con código de soporte).
+    if req.kind == "server" && req.enrollment_token.is_none() {
+        return Err(ApiError::bad_request("server agents need an enrollment token"));
     }
 
     let mut tx = state.pool.begin().await?;
 
+    let mut enroll_group: Option<Uuid> = None;
     let (org_id, linked_ticket_id): (Uuid, Option<Uuid>) = if let Some(ref etok) =
         req.enrollment_token
     {
@@ -192,12 +197,13 @@ pub async fn enroll_device(
             "UPDATE enrollments
              SET used_count = used_count + 1
              WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > now() AND used_count < max_uses
-             RETURNING organization_id",
+             RETURNING organization_id, group_id",
         )
         .bind(&thash)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| ApiError::unauthorized("invalid, expired, or exhausted enrollment token"))?;
+        enroll_group = erow.get("group_id");
         (erow.get("organization_id"), None)
     } else if let Some(ref scode) = req.support_code {
         let trow = sqlx::query(
@@ -256,8 +262,8 @@ pub async fn enroll_device(
         let did = Uuid::new_v4();
         let pcode = generate_short_code("AD");
         sqlx::query(
-            "INSERT INTO devices (id, organization_id, public_code, ed25519_pubkey, device_token_hash, hostname, os_name, os_arch, agent_version, kind, screen_width, screen_height, private_mem_mb, mac_addresses, lan_ips, status)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'online')",
+            "INSERT INTO devices (id, organization_id, public_code, ed25519_pubkey, device_token_hash, hostname, os_name, os_arch, agent_version, kind, screen_width, screen_height, private_mem_mb, mac_addresses, lan_ips, status, group_id, icon_kind)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'online', $16, $17)",
         )
         .bind(did)
         .bind(org_id)
@@ -274,6 +280,8 @@ pub async fn enroll_device(
         .bind(req.private_mem_mb)
         .bind(&req.mac_addresses)
         .bind(&req.lan_ips)
+        .bind(enroll_group)
+        .bind(if req.kind == "server" { "server" } else { "desktop" })
         .execute(&mut *tx)
         .await?;
         (did, pcode)

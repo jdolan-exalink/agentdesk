@@ -776,6 +776,8 @@ async fn run_agent(
                                                 });
                                             });
                                         }
+                                        // Túneles SSH: solo los usa el agente de servidores Linux.
+                                        ServerToAgentMessage::OpenTunnel { .. } => {}
                                         ServerToAgentMessage::SendWakeOnLan {
                                             request_id,
                                             mac_addresses,

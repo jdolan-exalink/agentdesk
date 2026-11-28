@@ -7,6 +7,7 @@ mod host;
 mod pages;
 mod session_panel;
 mod shell;
+mod ssh;
 mod theme;
 mod os_icons;
 mod ui;
@@ -528,6 +529,16 @@ pub struct Client {
     pub ai_cfg_drop: Option<&'static str>,
     /// Desplegable abierto en el panel de chat IA ("model" | "device").
     pub ai_chat_drop: Option<&'static str>,
+    /// SSH a servidores Linux: equipo elegido (id, nombre) y usuario.
+    pub ssh_prompt: Option<(Uuid, String)>,
+    pub ssh_user_in: Entity<InputState>,
+    pub ssh_status: String,
+    /// Comando curl de instalación del agente Linux (popup).
+    pub agent_install_open: bool,
+    pub agent_install: Option<agentdesk_protocol::AgentInstallResponse>,
+    pub agent_install_status: String,
+    pub agent_install_group: Option<Uuid>,
+    pub agent_install_group_drop: bool,
     pub ai_chat_session_id: Option<Uuid>,
     pub ai_chat_sessions: Vec<AiChatSessionSummaryDto>,
     pub ai_chat_messages: Vec<AiChatMessageDto>,
@@ -729,6 +740,14 @@ impl Client {
             ai_cfg_open: false,
             ai_cfg_drop: None,
             ai_chat_drop: None,
+            ssh_prompt: None,
+            ssh_user_in: mk(window, cx, "usuario (ej. root)", "root", false),
+            ssh_status: String::new(),
+            agent_install_open: false,
+            agent_install: None,
+            agent_install_status: String::new(),
+            agent_install_group: None,
+            agent_install_group_drop: false,
             ai_chat_session_id: None,
             ai_chat_sessions: Vec::new(),
             ai_chat_messages: Vec::new(),
@@ -1634,6 +1653,13 @@ impl Client {
         initial_panel: Option<&'static str>,
         cx: &mut Context<Self>,
     ) {
+        // Los servidores Linux no tienen pantalla: "conectar" abre SSH.
+        if self.devices.iter().any(|d| d.id == device_id && d.kind == "server") {
+            self.ssh_status.clear();
+            self.ssh_prompt = Some((device_id, label));
+            cx.notify();
+            return;
+        }
         let Some(auth) = &self.auth else {
             self.login_open = true;
             cx.notify();
@@ -4749,6 +4775,8 @@ impl Render for Client {
         let incoming_pop = self.render_incoming_banner(p, cx);
         let update_pop = self.render_update_popup(cx);
         let ai_cfg_pop = self.render_ai_config_popup(p, cx);
+        let ssh_pop = self.render_ssh_popup(p, cx);
+        let agent_pop = self.render_agent_install_popup(p, cx);
         let rail = self.render_rail(cx);
         let topbar = self.render_topbar(cx);
         let page = self.render_page(cx);
@@ -4821,6 +4849,8 @@ impl Render for Client {
             .when_some(reconn_pop, |this, pop| this.child(pop))
             .when_some(palette_pop, |this, pop| this.child(pop))
             .when_some(ai_cfg_pop, |this, pop| this.child(pop))
+            .when_some(ssh_pop, |this, pop| this.child(pop))
+            .when_some(agent_pop, |this, pop| this.child(pop))
             // Versión instalada, discreta abajo a la derecha.
             .child(
                 div()

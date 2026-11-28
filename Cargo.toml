@@ -10,13 +10,14 @@ members = [
     "apps/server",
     "apps/server-console",
     "apps/agent-host",
+    "apps/agent-linux",
     "apps/desktop",
     "apps/desktop-gpui",
     "apps/quicksupport",
 ]
 
 [workspace.package]
-version = "0.1.16"
+version = "0.1.17"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 

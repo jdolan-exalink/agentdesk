@@ -52,6 +52,9 @@ if (-not $SkipLinux) {
     $env:MSYS_NO_PATHCONV = '1'
     docker run --rm -v "${Root}:/src" -v agentdesk-cargo-cache:/usr/local/cargo/registry -v agentdesk-linux-target:/target -e CARGO_TARGET_DIR=/target -w /src rust:1-bookworm sh -c "cargo build --release -p agentdesk-server && cp /target/release/agentdesk-server /src/target/release-$V/agentdesk-server"
     if ($LASTEXITCODE -ne 0) { throw 'build Linux del servidor falló' }
+    # Agente para servidores Linux: binario estático (musl) para cualquier distro x86_64.
+    docker run --rm -v "${Root}:/src" -v agentdesk-cargo-cache:/usr/local/cargo/registry -v agentdesk-linux-target:/target -e CARGO_TARGET_DIR=/target -w /src rust:1-bookworm sh -c "apt-get update -qq >/dev/null && apt-get install -y -qq musl-tools >/dev/null && rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 && cargo build --release --target x86_64-unknown-linux-musl -p agentdesk-agent && cp /target/x86_64-unknown-linux-musl/release/agentdesk-agent /src/target/release-$V/agentdesk-agent-v$V-linux-x64"
+    if ($LASTEXITCODE -ne 0) { throw 'build del agente Linux falló' }
 }
 
 # Manifiesto firmado del actualizador del cliente.
@@ -64,7 +67,7 @@ $deploy = @"
 `$R = '$Server'
 `$D = '$Out'
 ssh `$R 'mkdir -p /root/agentdesk-$V-staging'
-scp "`$D\agentdesk-server" "`$D\agentdesk-server-v$V-windows-x64.zip" "`$D\agentdesk-desktop-v$V-x64.exe" "`$D\agentdesk-host-v$V-x64.exe" "`$D\agentdesk-quicksupport-v$V-x64.exe" "`$D\agentdesk-desktop-update.json" "`$D\deploy-remote.sh" "`${R}:/root/agentdesk-$V-staging/"
+scp "`$D\agentdesk-server" "`$D\agentdesk-server-v$V-windows-x64.zip" "`$D\agentdesk-desktop-v$V-x64.exe" "`$D\agentdesk-host-v$V-x64.exe" "`$D\agentdesk-quicksupport-v$V-x64.exe" "`$D\agentdesk-desktop-update.json" "`$D\agentdesk-agent-v$V-linux-x64" "`$D\deploy-remote.sh" "`${R}:/root/agentdesk-$V-staging/"
 ssh `$R "sed -i 's/\r`$//' /root/agentdesk-$V-staging/deploy-remote.sh && bash /root/agentdesk-$V-staging/deploy-remote.sh"
 "@
 Set-Content -Path "$Out\deploy.ps1" -Value $deploy -Encoding UTF8
@@ -85,6 +88,12 @@ cp -a /etc/systemd/system/agentdesk-server.service "$BK/" 2>/dev/null || true
 for f in agentdesk-desktop.exe agentdesk-host.exe agentdesk-quicksupport.exe agentdesk-desktop-update.json; do
   [ -f "$ART/$f" ] && cp -a "$ART/$f" "$BK/" || true
 done
+# Base de datos (las versiones nuevas pueden traer migraciones).
+if command -v pg_dump >/dev/null && su - postgres -c "psql -Atqc \"select 1 from pg_database where datname='agentdesk'\"" 2>/dev/null | grep -q 1; then
+  su - postgres -c "pg_dump -Fc agentdesk" > "$BK/agentdesk.dump" && echo "base respaldada: $BK/agentdesk.dump ($(du -h "$BK/agentdesk.dump" | cut -f1))"
+else
+  echo "AVISO: no encontré PostgreSQL local con la base agentdesk; respaldala a mano si está en otro lado"
+fi
 ls -la "$BK"
 
 echo "== Instalando $V"
@@ -95,6 +104,8 @@ done
 # Distribución del servidor (solo la ve el administrador de la instancia).
 install -m 0644 "$STG/agentdesk-server-v$V-windows-x64.zip" "$ART/agentdesk-server-v$V-windows-x64.zip"
 install -m 0644 "$STG/agentdesk-server" "$ART/agentdesk-server-v$V-linux-x64"
+# Agente para servidores Linux (lo descarga install-agent.sh).
+[ -f "$STG/agentdesk-agent-v$V-linux-x64" ] && install -m 0644 "$STG/agentdesk-agent-v$V-linux-x64" "$ART/agentdesk-agent-v$V-linux-x64"
 install -m 0755 "$STG/agentdesk-server" /usr/local/bin/agentdesk-server.new
 mv -f /usr/local/bin/agentdesk-server.new /usr/local/bin/agentdesk-server
 systemctl restart agentdesk-server
@@ -113,10 +124,12 @@ echo "manifiesto $(sha256sum "$ART/agentdesk-desktop-update.json" | cut -c1-16)"
 echo "== Borrando versiones viejas"
 find "$ART" -maxdepth 1 -name 'agentdesk-*-v*-x64.exe' ! -name "*-v$V-x64.exe" -print -delete
 find "$ART" -maxdepth 1 -name 'agentdesk-server-v*' ! -name "agentdesk-server-v$V-*" -print -delete
+find "$ART" -maxdepth 1 -name 'agentdesk-agent-v*' ! -name "agentdesk-agent-v$V-*" -print -delete
 find /root -maxdepth 1 -type d -name 'agentdesk-*-staging' ! -name "agentdesk-$V-staging" -print -exec rm -rf {} +
 ls -1dt /root/agentdesk-backups/*/ 2>/dev/null | tail -n +4 | while read -r d; do echo "$d"; rm -rf "$d"; done
 
 echo "== Listo. Volver atras: cp -a $BK/agentdesk-server /usr/local/bin/ && cp -a $BK/*.exe $BK/*.json $ART/ && systemctl restart agentdesk-server"
+echo "   base: su - postgres -c 'pg_restore --clean -d agentdesk' < $BK/agentdesk.dump"
 '@
 $remote = $remote.Replace('__V__', $V)
 [IO.File]::WriteAllText("$Out\deploy-remote.sh", ($remote -replace "`r`n", "`n"))

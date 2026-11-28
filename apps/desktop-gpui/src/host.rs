@@ -369,6 +369,8 @@ pub fn start_embedded_host(
                                     });
                                 });
                             }
+                            // Túneles SSH: solo los usa el agente de servidores Linux.
+                            ServerToAgentMessage::OpenTunnel { .. } => {}
                             ServerToAgentMessage::SendWakeOnLan { request_id, mac_addresses, broadcast_ips } => {
                                 let tx_rep = ctrl_tx.clone();
                                 tokio::task::spawn_blocking(move || {

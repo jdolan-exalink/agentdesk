@@ -226,7 +226,54 @@ $ips = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Whe
 "#;
         run_ps_json(ps)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let host = hostname::get()
+            .ok()
+            .and_then(|s| s.into_string().ok())
+            .unwrap_or_else(|| "unknown".into());
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        let cpu = cpuinfo
+            .lines()
+            .find(|l| l.starts_with("model name"))
+            .and_then(|l| l.split(':').nth(1))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let logical = cpuinfo.lines().filter(|l| l.starts_with("processor")).count();
+        let uptime_h = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+            .map(|s| (s / 360.0).round() / 10.0)
+            .unwrap_or(0.0);
+        let sh = |c: &str| execute_shell_command("sh", c, 10).stdout.trim().to_string();
+        let disks: Vec<serde_json::Value> = sh("df -BG -P -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null | tail -n +2")
+            .lines()
+            .filter_map(|l| {
+                let c: Vec<&str> = l.split_whitespace().collect();
+                (c.len() >= 6).then(|| {
+                    json!({
+                        "mount": c[5],
+                        "total_gb": c[1].trim_end_matches('G').parse::<f64>().unwrap_or(0.0),
+                        "free_gb": c[3].trim_end_matches('G').parse::<f64>().unwrap_or(0.0),
+                    })
+                })
+            })
+            .collect();
+        json!({
+            "hostname": host,
+            "os_caption": sh(". /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\""),
+            "os_version": sh("uname -r"),
+            "arch": std::env::consts::ARCH,
+            "cpu": cpu,
+            "logical_processors": logical,
+            "total_ram_gb": (meminfo_kb(&meminfo, "MemTotal") / 1024.0 / 1024.0 * 100.0).round() / 100.0,
+            "uptime_hours": uptime_h,
+            "ipv4": sh("hostname -I 2>/dev/null").split_whitespace().collect::<Vec<_>>(),
+            "disks": disks,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let host = hostname::get()
             .ok()
@@ -238,6 +285,16 @@ $ips = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Whe
             "arch": std::env::consts::ARCH
         })
     }
+}
+
+#[cfg(target_os = "linux")]
+fn meminfo_kb(meminfo: &str, key: &str) -> f64 {
+    meminfo
+        .lines()
+        .find(|l| l.starts_with(key) && l[key.len()..].starts_with(':'))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0)
 }
 
 pub fn collect_metrics() -> serde_json::Value {
@@ -267,7 +324,40 @@ $topProcs = Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -
 "#;
         run_ps_json(ps)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let total = meminfo_kb(&meminfo, "MemTotal") / 1024.0;
+        let avail = meminfo_kb(&meminfo, "MemAvailable") / 1024.0;
+        let cores = std::fs::read_to_string("/proc/cpuinfo")
+            .map(|c| c.lines().filter(|l| l.starts_with("processor")).count().max(1))
+            .unwrap_or(1) as f64;
+        let load1 = std::fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+            .unwrap_or(0.0);
+        let sh = |c: &str| execute_shell_command("sh", c, 10).stdout.trim().to_string();
+        let root_free = sh("df -P / | tail -1 | awk '{print 100 - $5}'").trim_end_matches('%').parse::<f64>().unwrap_or(0.0);
+        let top: Vec<serde_json::Value> = sh("ps -eo comm,pid,rss --sort=-rss --no-headers | head -6")
+            .lines()
+            .filter_map(|l| {
+                let c: Vec<&str> = l.split_whitespace().collect();
+                (c.len() >= 3).then(|| json!({ "name": c[0], "pid": c[1].parse::<u32>().unwrap_or(0), "ram_mb": (c[2].parse::<f64>().unwrap_or(0.0) / 102.4).round() / 10.0 }))
+            })
+            .collect();
+        json!({
+            "hostname": hostname::get().ok().and_then(|s| s.into_string().ok()).unwrap_or_default(),
+            "cpu_load_pct": ((load1 / cores * 100.0).min(100.0) * 10.0).round() / 10.0,
+            "load_avg_1m": load1,
+            "ram_total_mb": total.round(),
+            "ram_used_mb": (total - avail).round(),
+            "ram_free_mb": avail.round(),
+            "c_drive_free_pct": root_free,
+            "process_count": std::fs::read_dir("/proc").map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit())).count()).unwrap_or(0),
+            "top_processes": top,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         json!({ "os": std::env::consts::OS, "status": "ok" })
     }
@@ -286,7 +376,20 @@ $stoppedAuto = Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State
 "#;
         run_ps_json(ps)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let sh = |c: &str| execute_shell_command("sh", c, 10).stdout;
+        let key: Vec<serde_json::Value> = sh("for u in ssh sshd docker nginx apache2 httpd postgresql mysql mariadb cron crond agentdesk-agent agentdesk-server; do s=$(systemctl is-active $u 2>/dev/null); [ \"$s\" = inactive ] && ! systemctl list-unit-files $u.service >/dev/null 2>&1 && continue; [ -n \"$s\" ] && echo \"$u $s\"; done")
+            .lines()
+            .filter_map(|l| l.split_once(' ').map(|(n, st)| json!({ "name": n, "display": n, "status": st })))
+            .collect();
+        let failed: Vec<serde_json::Value> = sh("systemctl --failed --no-legend --plain --no-pager 2>/dev/null")
+            .lines()
+            .filter_map(|l| l.split_whitespace().next().map(|n| json!({ "name": n, "display": n, "state": "failed" })))
+            .collect();
+        json!({ "key_services": key, "stopped_auto_services": failed })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         json!({ "key_services": [] })
     }
@@ -612,6 +715,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn executes_local_shell_command() {
         let res = execute_shell_command("powershell", "Write-Output 'AGENTDESK_RMM_OK'", 10);
         assert!(res.ok);
@@ -619,6 +723,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn collect_hardware_resources_has_cpu_ram_and_disks() {
         let hw = collect_hardware_resources();
         assert!(hw.get("cpu").is_some());

@@ -46,7 +46,7 @@ pub fn provider_icon(p: &str) -> IconName {
 }
 
 /// Botón que abre un desplegable: icono, texto truncado y chevron.
-fn drop_btn(
+pub(crate) fn drop_btn(
     id: impl Into<ElementId>,
     icon: IconName,
     text: impl Into<SharedString>,
@@ -79,7 +79,7 @@ fn drop_btn(
 }
 
 /// Lista desplegada (con scroll propio) debajo de un `drop_btn`.
-fn drop_list(id: impl Into<ElementId>, max_h: f32, p: Palette) -> Scrollable<Stateful<Div>> {
+pub(crate) fn drop_list(id: impl Into<ElementId>, max_h: f32, p: Palette) -> Scrollable<Stateful<Div>> {
     div()
         .id(id)
         .flex()
@@ -95,7 +95,7 @@ fn drop_list(id: impl Into<ElementId>, max_h: f32, p: Palette) -> Scrollable<Sta
         .shadow_sm()
 }
 
-fn drop_item(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool, p: Palette) -> Stateful<Div> {
+pub(crate) fn drop_item(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool, p: Palette) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -113,7 +113,7 @@ fn drop_item(id: impl Into<ElementId>, text: impl Into<SharedString>, on: bool, 
         .when(on, |d| d.child(Icon::new(IconName::Check).size(px(14.))))
 }
 
-fn field_label(text: &'static str, p: Palette) -> Div {
+pub(crate) fn field_label(text: &'static str, p: Palette) -> Div {
     div().text_xs().font_medium().text_color(rgb(p.muted)).child(text)
 }
 

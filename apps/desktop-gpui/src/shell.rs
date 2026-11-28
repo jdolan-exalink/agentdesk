@@ -473,6 +473,17 @@ impl Client {
                                 cx.notify();
                             },
                         )))
+                        .child(item("plus-linux", IconName::SquareTerminal, "Agregar servidor Linux").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.plus_menu_open = false;
+                                if this.auth.is_none() {
+                                    this.login_open = true;
+                                    cx.notify();
+                                } else {
+                                    this.open_agent_install(None, cx);
+                                }
+                            },
+                        )))
                         .child(item("plus-contact", IconName::UserPlus, "Agregar contacto").on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.plus_menu_open = false;
@@ -2607,6 +2618,13 @@ impl Client {
                                         .child(div().font_family(MONO).child(group_id(&d.public_code))),
                                 ),
                         )
+                        .when(d.kind == "server", |row| {
+                            row.child(
+                                icon_btn_sm("drawer-ssh", IconName::SquareTerminal, "Abrir SSH", false, p).on_click(
+                                    cx.listener(move |this, _, window, cx| this.open_ssh_prompt(did, window, cx)),
+                                ),
+                            )
+                        })
                         .child(
                             icon_btn_sm("drawer-edit", IconName::Pencil, "Editar propiedades", false, p).on_click(cx.listener(
                                 move |this, _, window, cx| {

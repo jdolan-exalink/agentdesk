@@ -1,3 +1,4 @@
+pub mod agent_dist;
 pub mod api;
 pub mod auth;
 pub mod config;
@@ -35,6 +36,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/server-dist", get(dist::server_dist_info))
         .route("/dist/server/{filename}", get(dist::server_dist_file))
         .route("/dist/install-server.sh", get(dist::install_script))
+        .route("/dist/install-agent.sh", get(agent_dist::install_agent_script))
+        .route("/dist/agent/{filename}", get(agent_dist::agent_binary))
+        .route("/api/v1/agent-install", post(agent_dist::agent_install))
+        .route("/api/v1/devices/{id}/ssh", post(agent_dist::device_ssh_tunnel))
         // Setup & Auth
         .route("/api/v1/setup/status", get(auth::setup_status))
         .route("/api/v1/setup/bootstrap", post(auth::bootstrap))

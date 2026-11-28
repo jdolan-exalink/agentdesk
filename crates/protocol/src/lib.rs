@@ -420,6 +420,15 @@ pub enum ServerToAgentMessage {
         mac_addresses: Vec<String>,
         broadcast_ips: Vec<String>,
     },
+    /// Túnel TCP por el relay hacia un puerto local del equipo (hoy solo SSH,
+    /// lo manda el servidor únicamente a agentes de servidor Linux). El agente
+    /// se une al relay como "host" y copia bytes entre el relay y 127.0.0.1:port.
+    OpenTunnel {
+        session_id: Uuid,
+        relay_path: String,
+        host_relay_token: String,
+        target_port: u16,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1238,4 +1247,31 @@ mod tests {
             assert_eq!(decoded.encode().unwrap(), raw);
         }
     }
+}
+
+/// Respuesta de `POST /api/v1/devices/{id}/ssh`: el visor se une al relay con
+/// este token y conecta su cliente SSH al túnel.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshTunnelResponse {
+    pub session_id: Uuid,
+    pub relay_path: String,
+    pub viewer_relay_token: String,
+    pub public_code: String,
+}
+
+/// `POST /api/v1/agent-install`: comando de instalación del agente Linux.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentInstallRequest {
+    #[serde(default)]
+    pub group_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentInstallResponse {
+    /// `curl -fsSL '<base>/dist/install-agent.sh' | sudo sh -s -- '<token>'`
+    pub curl: String,
+    pub expires_hours: i64,
+    pub max_uses: i32,
+    /// false si el servidor todavía no tiene publicado el binario del agente.
+    pub available: bool,
 }

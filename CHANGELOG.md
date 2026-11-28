@@ -4,6 +4,11 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.17 — 2026-11-28
+- Servidores Linux: en "+" › "Agregar servidor Linux" se genera un comando para pegar en el servidor (curl … | sudo sh). Instala un agente liviano como servicio y el servidor aparece en el grupo elegido con un ícono de terminal.
+- SSH sin abrir puertos: en un servidor Linux, "Conectar" (o el botón de terminal en su panel) abre una terminal con SSH a través del relay de AgentDesk. Recuerda el usuario por servidor.
+- El agente Linux reporta inventario, métricas, servicios y logs (journalctl, systemd, kernel, discos), así que "Analizar logs con IA" y los comandos aprobados también funcionan en servidores.
+
 ## 0.1.16 — 2026-11-28
 - Configuración de AgentDesk AI en una ventana propia: proveedor con íconos y desplegables para el modelo y el razonamiento. Nada se sale de su caja.
 - Panel de chat IA más limpio: un solo desplegable "modelo · razonamiento" y el equipo de contexto en otro desplegable.

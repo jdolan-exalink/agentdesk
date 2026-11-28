@@ -72,6 +72,9 @@ pub struct DesktopConfig {
     /// Carpetas contraídas en la vista árbol ("none" = Sin grupo).
     #[serde(default)]
     pub tree_collapsed: Vec<String>,
+    /// Usuario SSH recordado por servidor Linux (id del equipo → usuario).
+    #[serde(default)]
+    pub ssh_users: std::collections::HashMap<String, String>,
 }
 
 impl Default for DesktopConfig {
@@ -92,6 +95,7 @@ impl Default for DesktopConfig {
             devices_tree: false,
             group_colors: Default::default(),
             tree_collapsed: Vec::new(),
+            ssh_users: Default::default(),
         }
     }
 }

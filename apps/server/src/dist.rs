@@ -31,7 +31,7 @@ pub fn linux_file() -> String {
 }
 
 /// URL pública con la que el navegador llegó (respeta el proxy inverso).
-fn base_url(headers: &HeaderMap, state: &AppState) -> String {
+pub(crate) fn base_url(headers: &HeaderMap, state: &AppState) -> String {
     let host = headers
         .get("x-forwarded-host")
         .or_else(|| headers.get("host"))
