@@ -14,6 +14,12 @@ mod win_wb {
         AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use std::cell::RefCell;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, LoadCursorW, SetCursor, SetWindowLongPtrW, GWL_EXSTYLE, IDC_CROSS,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SETCURSOR,
+    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetSystemMetrics, IsWindowVisible, PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos, ShowWindow,
@@ -31,7 +37,39 @@ mod win_wb {
         Clear,
         SetVisible(bool),
         SetMonitor(usize),
+        /// El usuario del equipo dibuja con el mouse sobre su propia pantalla.
+        SetLocalDraw(bool),
         Close,
+    }
+
+    /// Color del trazo local (naranja) para distinguirlo del técnico.
+    const LOCAL_COLOR: u32 = 0xF97316FF;
+
+    /// Trazo local en curso: lo llena `wnd_proc` y lo consume el bucle de mensajes.
+    #[derive(Default)]
+    struct LocalInk {
+        enabled: bool,
+        drawing: bool,
+        points: Vec<(f32, f32)>,
+        finished: Vec<Vec<(f32, f32)>>,
+        dirty: bool,
+        size: (i32, i32),
+        /// Clic derecho: salida de emergencia del modo dibujo.
+        exit: bool,
+    }
+
+    thread_local! {
+        static INK: RefCell<LocalInk> = RefCell::new(LocalInk::default());
+    }
+
+    fn lparam_point(lparam: LPARAM) -> (f32, f32) {
+        let x = (lparam.0 & 0xFFFF) as u16 as i16 as f32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as f32;
+        INK.with(|k| {
+            let k = k.borrow();
+            let (w, h) = (k.size.0.max(1) as f32, k.size.1.max(1) as f32);
+            ((x / w).clamp(0.0, 1.0), (y / h).clamp(0.0, 1.0))
+        })
     }
 
     pub struct Overlay {
@@ -44,6 +82,13 @@ mod win_wb {
         strokes: Vec<WhiteboardStroke>,
         visible: bool,
         bounds: (i32, i32, i32, i32),
+        local_draw: bool,
+        /// Trazo local que se está dibujando (todavía no terminado).
+        live: Option<WhiteboardStroke>,
+    }
+
+    fn local_stroke(points: Vec<(f32, f32)>) -> WhiteboardStroke {
+        WhiteboardStroke { id: 0, tool: WhiteboardTool::Pen, color_rgba: LOCAL_COLOR, thickness: 4.0, points }
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -53,6 +98,55 @@ mod win_wb {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            WM_SETCURSOR if INK.with(|k| k.borrow().enabled) => {
+                if let Ok(c) = LoadCursorW(None, IDC_CROSS) {
+                    SetCursor(c);
+                }
+                LRESULT(1)
+            }
+            WM_RBUTTONDOWN if INK.with(|k| k.borrow().enabled) => {
+                INK.with(|k| {
+                    let mut k = k.borrow_mut();
+                    k.exit = true;
+                    k.dirty = true;
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN if INK.with(|k| k.borrow().enabled) => {
+                let pt = lparam_point(lparam);
+                SetCapture(hwnd);
+                INK.with(|k| {
+                    let mut k = k.borrow_mut();
+                    k.drawing = true;
+                    k.points = vec![pt];
+                    k.dirty = true;
+                });
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE if INK.with(|k| k.borrow().drawing) => {
+                let pt = lparam_point(lparam);
+                INK.with(|k| {
+                    let mut k = k.borrow_mut();
+                    if k.points.last().is_none_or(|l| (l.0 - pt.0).abs() + (l.1 - pt.1).abs() > 0.0008) {
+                        k.points.push(pt);
+                        k.dirty = true;
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_LBUTTONUP if INK.with(|k| k.borrow().drawing) => {
+                let _ = ReleaseCapture();
+                INK.with(|k| {
+                    let mut k = k.borrow_mut();
+                    k.drawing = false;
+                    let pts = std::mem::take(&mut k.points);
+                    if !pts.is_empty() {
+                        k.finished.push(pts);
+                    }
+                    k.dirty = true;
+                });
+                LRESULT(0)
+            }
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
@@ -133,20 +227,23 @@ mod win_wb {
             return;
         }
         unsafe {
-            if !st.visible && st.strokes.is_empty() {
+            if !st.visible && !st.local_draw && st.strokes.is_empty() {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 return;
             }
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                vx,
-                vy,
-                vw,
-                vh,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE,
-            );
+            // En modo dibujo local no se re-sube: el panel de la sesión tiene que quedar encima.
+            if !st.local_draw {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
 
             let mem_dc = CreateCompatibleDC(None);
             if mem_dc.is_invalid() {
@@ -177,9 +274,17 @@ mod win_wb {
             }
             let old = SelectObject(mem_dc, dib);
             let slice = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (vw * vh * 4) as usize);
-            slice.fill(0);
+            if st.local_draw {
+                // Alfa 1 en todo el monitor: casi invisible, pero recibe los clics del mouse
+                // (los píxeles con alfa 0 de una ventana layered dejan pasar el clic).
+                for px4 in slice.chunks_exact_mut(4) {
+                    px4[3] = 1;
+                }
+            } else {
+                slice.fill(0);
+            }
 
-            for stroke in &st.strokes {
+            for stroke in st.strokes.iter().chain(st.live.iter()) {
                 let col = match stroke.tool {
                     WhiteboardTool::Highlighter => (stroke.color_rgba & 0xFFFF_FF00) | 0x6E,
                     _ => stroke.color_rgba,
@@ -323,7 +428,11 @@ mod win_wb {
                     strokes: Vec::new(),
                     visible: false,
                     bounds: (vx, vy, vw, vh),
+                    local_draw: false,
+                    live: None,
                 };
+                // Trazos locales terminados: se avisan afuera para mandarlos al técnico.
+                let mut last_live_render = std::time::Instant::now();
 
                 // Other always-on-top windows (support tools, kiosk apps) can cover the overlay
                 // after it was shown; re-assert the top of the z-order once a second.
@@ -332,7 +441,7 @@ mod win_wb {
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     if msg.message == WM_TIMER {
-                        if state.visible || !state.strokes.is_empty() {
+                        if !state.local_draw && (state.visible || !state.strokes.is_empty()) {
                             let _ = SetWindowPos(
                                 hwnd,
                                 HWND_TOPMOST,
@@ -365,6 +474,22 @@ mod win_wb {
                                 }
                                 WbCmd::SetMonitor(idx) => {
                                     state.bounds = monitor_rect(idx);
+                                    INK.with(|k| k.borrow_mut().size = (state.bounds.2, state.bounds.3));
+                                    dirty = true;
+                                }
+                                WbCmd::SetLocalDraw(on) => {
+                                    state.local_draw = on;
+                                    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                                    let t = WS_EX_TRANSPARENT.0 as isize;
+                                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, if on { ex & !t } else { ex | t });
+                                    INK.with(|k| {
+                                        let mut k = k.borrow_mut();
+                                        k.size = (state.bounds.2, state.bounds.3);
+                                        k.enabled = on;
+                                        k.drawing = false;
+                                        k.points.clear();
+                                    });
+                                    state.live = None;
                                     dirty = true;
                                 }
                                 WbCmd::Close => {
@@ -378,6 +503,33 @@ mod win_wb {
                     } else {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
+                        // Trazo local: refresco a ~30 fps mientras se dibuja.
+                        let (finished, live, dirty, exit) = INK.with(|k| {
+                            let mut k = k.borrow_mut();
+                            let exit = std::mem::take(&mut k.exit);
+                            if exit {
+                                k.enabled = false;
+                                k.drawing = false;
+                            }
+                            k.size = (state.bounds.2, state.bounds.3);
+                            let d = std::mem::take(&mut k.dirty);
+                            let live = (k.drawing && !k.points.is_empty()).then(|| k.points.clone());
+                            (std::mem::take(&mut k.finished), live, d, exit)
+                        });
+                        if exit && state.local_draw {
+                            state.local_draw = false;
+                            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_TRANSPARENT.0 as isize);
+                        }
+                        let had_finished = !finished.is_empty();
+                        for pts in finished {
+                            state.strokes.push(local_stroke(pts));
+                        }
+                        state.live = live.map(local_stroke);
+                        if exit || had_finished || (dirty && last_live_render.elapsed() >= std::time::Duration::from_millis(33)) {
+                            last_live_render = std::time::Instant::now();
+                            render_overlay(hwnd, &state);
+                        }
                     }
                 }
             });
@@ -421,6 +573,10 @@ mod win_wb {
 
         pub fn set_monitor(&self, idx: usize) {
             self.send_cmd(WbCmd::SetMonitor(idx));
+        }
+
+        pub fn set_local_draw(&self, on: bool) {
+            self.send_cmd(WbCmd::SetLocalDraw(on));
         }
     }
 
@@ -482,5 +638,43 @@ impl WhiteboardOverlay {
         self.inner.set_monitor(idx);
         #[cfg(not(windows))]
         let _ = idx;
+    }
+
+    /// Modo "dibujar en mi pantalla" del usuario del equipo: la capa recibe el mouse y los
+    /// trazos quedan en naranja (el técnico los ve en el video).
+    pub fn set_local_draw(&self, on: bool) {
+        #[cfg(windows)]
+        self.inner.set_local_draw(on);
+        #[cfg(not(windows))]
+        let _ = on;
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// Dibuja un trazo local simulando el mouse con mensajes a la capa y lo deja 8 s en
+    /// pantalla para mirarlo: `cargo test -p agentdesk-capture local_draw -- --ignored`.
+    #[test]
+    #[ignore]
+    fn local_draw_paints_orange_stroke() {
+        use windows::core::w;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+        let wb = WhiteboardOverlay::new();
+        wb.set_local_draw(true);
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let hwnd = unsafe { FindWindowW(w!("AgentDeskWhiteboardOverlay"), None) }.expect("overlay");
+        let lp = |x: i32, y: i32| LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF));
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(1), lp(300, 300));
+            for i in 0..60 {
+                let _ = PostMessageW(hwnd, WM_MOUSEMOVE, WPARAM(1), lp(300 + i * 8, 300 + ((i as f32 * 0.3).sin() * 80.0) as i32));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _ = PostMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), lp(780, 300));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(8));
     }
 }

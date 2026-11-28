@@ -1,17 +1,38 @@
+//! Panel flotante que ve el usuario del equipo controlado durante una sesión: quién está
+//! conectado, tiempo de sesión, chat, micrófono, pizarra, pausar el control y cortar.
+//! Lo comparten el cliente (host integrado) y QuickSupport (`#[path]`).
+
+use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc as tokio_mpsc, watch};
 
 pub enum PanelEvent {
     Chat { sender: String, text: String },
     Toast(String),
+    /// El técnico abrió (true) o cerró su micrófono.
+    RemoteVoice(bool),
     Close,
+}
+
+/// Lo que el panel le pide al bucle de la sesión del host.
+pub enum PanelCommand {
+    Chat(String),
+    /// Abrir/cerrar el micrófono local (voz hacia el técnico).
+    Mic(bool),
+    /// Dibujar con el mouse sobre la propia pantalla.
+    Draw(bool),
+    /// Borrar la pizarra (trazos del técnico y propios).
+    ClearBoard,
+    /// Pausar (true) o devolver el control de mouse y teclado al técnico.
+    PauseControl(bool),
 }
 
 pub struct FloatingPanelLaunch {
@@ -22,9 +43,16 @@ pub struct FloatingPanelLaunch {
     pub logo: Arc<RenderImage>,
     pub stop_tx: watch::Sender<bool>,
     pub stop_rx: watch::Receiver<bool>,
-    pub chat_tx: tokio_mpsc::UnboundedSender<String>,
+    pub chat_tx: tokio_mpsc::UnboundedSender<PanelCommand>,
     pub incoming_rx: Receiver<PanelEvent>,
 }
+
+/// Tamaños de la ventana del panel (px lógicos).
+const PANEL_W: i32 = 320;
+const PANEL_H: i32 = 206;
+const PANEL_H_CHAT: i32 = 470;
+const TAB_W: i32 = 44;
+const TAB_H: i32 = 132;
 
 #[cfg(windows)]
 fn work_area_rect() -> (i32, i32, i32, i32) {
@@ -71,15 +99,18 @@ fn extract_hwnd(_window: &mut Window) -> Option<isize> {
 }
 
 #[cfg(windows)]
-fn dock_hwnd_bottom_right(hwnd_val: Option<isize>, w: i32, h: i32, flush_edge: bool) {
+fn dock_hwnd_bottom_right(hwnd_val: Option<isize>, w: i32, h: i32, flush_edge: bool, scale: f32) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW};
     let Some(val) = hwnd_val else {
         return;
     };
+    // w/h vienen en px lógicos (los de gpui); SetWindowPos usa px físicos.
+    let scale = if scale > 0.5 { scale } else { 1.0 };
+    let (w, h) = ((w as f32 * scale).round() as i32, (h as f32 * scale).round() as i32);
     let (_, _, right, bottom) = work_area_rect();
-    let margin_x = if flush_edge { 0 } else { 14 };
-    let margin_y = if flush_edge { 96 } else { 16 };
+    let margin_x = if flush_edge { 0 } else { (14.0 * scale) as i32 };
+    let margin_y = if flush_edge { (96.0 * scale) as i32 } else { (16.0 * scale) as i32 };
     let x = (right - w - margin_x).max(0);
     let y = (bottom - h - margin_y).max(0);
     unsafe {
@@ -96,7 +127,7 @@ fn dock_hwnd_bottom_right(hwnd_val: Option<isize>, w: i32, h: i32, flush_edge: b
 }
 
 #[cfg(not(windows))]
-fn dock_hwnd_bottom_right(_hwnd: Option<isize>, _w: i32, _h: i32, _flush_edge: bool) {}
+fn dock_hwnd_bottom_right(_hwnd: Option<isize>, _w: i32, _h: i32, _flush_edge: bool, _scale: f32) {}
 
 #[derive(Clone)]
 struct ChatBubble {
@@ -108,27 +139,36 @@ struct ChatBubble {
 pub struct FloatingSessionPanel {
     caller_name: String,
     allow_control: bool,
+    #[allow(dead_code)]
     connection_id: String,
     dark: bool,
     logo: Arc<RenderImage>,
     stop_tx: watch::Sender<bool>,
     stop_rx: watch::Receiver<bool>,
-    chat_tx: tokio_mpsc::UnboundedSender<String>,
+    cmd_tx: tokio_mpsc::UnboundedSender<PanelCommand>,
     incoming_rx: Receiver<PanelEvent>,
     hwnd: Option<isize>,
+    /// Escala de la pantalla (px físicos por px lógico) para dimensionar la ventana.
+    scale: f32,
     compact: bool,
     chat_open: bool,
     unread: usize,
     messages: Vec<ChatBubble>,
     last_toast: String,
     chat_input: Entity<InputState>,
+    started: Instant,
+    last_second: u64,
+    mic_on: bool,
+    remote_voice: bool,
+    drawing: bool,
+    control_paused: bool,
+    ticks: u32,
 }
 
 impl FloatingSessionPanel {
     pub fn open(launch: FloatingPanelLaunch, cx: &mut App) {
         let (_, _, right, bottom) = work_area_rect();
-        let w = 324.0f32;
-        let h = 236.0f32;
+        let (w, h) = (PANEL_W as f32, PANEL_H as f32);
         let x = ((right as f32) - w - 14.0).max(0.0);
         let y = ((bottom as f32) - h - 16.0).max(0.0);
 
@@ -145,20 +185,15 @@ impl FloatingSessionPanel {
             cx,
             |window, cx| {
                 let hwnd = extract_hwnd(window);
-                dock_hwnd_bottom_right(hwnd, 324, 236, false);
-                cx.new(|cx| Self::new(launch, hwnd, window, cx))
+                let scale = window.scale_factor();
+                dock_hwnd_bottom_right(hwnd, PANEL_W, PANEL_H, false, scale);
+                cx.new(|cx| Self::new(launch, hwnd, scale, window, cx))
             },
         );
     }
 
-    fn new(launch: FloatingPanelLaunch, hwnd: Option<isize>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let chat_input = cx.new(|cx| InputState::new(window, cx).placeholder("Escribí un mensaje al técnico…"));
-        cx.subscribe_in(&chat_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.send_chat(window, cx);
-            }
-        })
-        .detach();
+    fn new(launch: FloatingPanelLaunch, hwnd: Option<isize>, scale: f32, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let chat_input = Self::make_input(window, cx);
 
         let weak = cx.entity().downgrade();
         window
@@ -186,25 +221,44 @@ impl FloatingSessionPanel {
             logo: launch.logo,
             stop_tx: launch.stop_tx,
             stop_rx: launch.stop_rx,
-            chat_tx: launch.chat_tx,
+            cmd_tx: launch.chat_tx,
             incoming_rx: launch.incoming_rx,
             hwnd,
+            scale,
             compact: false,
             chat_open: false,
             unread: 0,
             messages: Vec::new(),
             last_toast: String::new(),
             chat_input,
+            started: Instant::now(),
+            last_second: 0,
+            mic_on: false,
+            remote_voice: false,
+            drawing: false,
+            control_paused: false,
+            ticks: 0,
         }
+    }
+
+    fn make_input(window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Escribile al técnico…"));
+        cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.send_chat(window, cx);
+            }
+        })
+        .detach();
+        input
     }
 
     fn sync_window_size(&self) {
         if self.compact {
-            dock_hwnd_bottom_right(self.hwnd, 40, 108, true);
+            dock_hwnd_bottom_right(self.hwnd, TAB_W, TAB_H, true, self.scale);
         } else if self.chat_open {
-            dock_hwnd_bottom_right(self.hwnd, 324, 412, false);
+            dock_hwnd_bottom_right(self.hwnd, PANEL_W, PANEL_H_CHAT, false, self.scale);
         } else {
-            dock_hwnd_bottom_right(self.hwnd, 324, 236, false);
+            dock_hwnd_bottom_right(self.hwnd, PANEL_W, PANEL_H, false, self.scale);
         }
     }
 
@@ -218,11 +272,7 @@ impl FloatingSessionPanel {
             dirty = true;
             match ev {
                 PanelEvent::Chat { sender, text } => {
-                    self.messages.push(ChatBubble {
-                        mine: false,
-                        sender,
-                        text,
-                    });
+                    self.messages.push(ChatBubble { mine: false, sender, text });
                     if self.compact || !self.chat_open {
                         self.unread += 1;
                     }
@@ -233,11 +283,31 @@ impl FloatingSessionPanel {
                 PanelEvent::Toast(msg) => {
                     self.last_toast = msg;
                 }
+                PanelEvent::RemoteVoice(on) => {
+                    self.remote_voice = on;
+                    self.last_toast = if on {
+                        "El técnico abrió su micrófono. Abrí el tuyo para hablar.".into()
+                    } else {
+                        "El técnico cerró su micrófono.".into()
+                    };
+                }
                 PanelEvent::Close => {
                     window.remove_window();
                     return false;
                 }
             }
+        }
+        // Reloj de la sesión: redibuja una vez por segundo.
+        let secs = self.started.elapsed().as_secs();
+        if secs != self.last_second {
+            self.last_second = secs;
+            dirty = true;
+        }
+        // Mientras se dibuja, la capa de la pizarra cubre la pantalla: el panel se re-sube
+        // cada ~1 s para seguir siendo clickeable.
+        self.ticks = self.ticks.wrapping_add(1);
+        if self.drawing && self.ticks % 12 == 0 {
+            self.sync_window_size();
         }
         if dirty {
             cx.notify();
@@ -250,19 +320,9 @@ impl FloatingSessionPanel {
         if msg.is_empty() {
             return;
         }
-        let _ = self.chat_tx.send(msg.clone());
-        self.messages.push(ChatBubble {
-            mine: true,
-            sender: "Yo".into(),
-            text: msg,
-        });
-        self.chat_input = cx.new(|cx| InputState::new(window, cx).placeholder("Escribí un mensaje al técnico…"));
-        cx.subscribe_in(&self.chat_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.send_chat(window, cx);
-            }
-        })
-        .detach();
+        let _ = self.cmd_tx.send(PanelCommand::Chat(msg.clone()));
+        self.messages.push(ChatBubble { mine: true, sender: "Yo".into(), text: msg });
+        self.chat_input = Self::make_input(window, cx);
         cx.notify();
     }
 
@@ -283,13 +343,54 @@ impl FloatingSessionPanel {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PanelPalette {
+    bg: u32,
+    raised: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    active: u32,
+    success: u32,
+    danger: u32,
+    warning: u32,
+}
+
+// Tokens del cliente (docs/ui-mockup/agentdesk-maqueta.html).
+const PANEL_DARK: PanelPalette = PanelPalette {
+    bg: 0x13161D,
+    raised: 0x1A1E27,
+    border: 0x2A3040,
+    text: 0xE9ECF2,
+    muted: 0x8C95A8,
+    accent: 0x3B7BFF,
+    active: 0x16233F,
+    success: 0x2BC46A,
+    danger: 0xF05252,
+    warning: 0xF5A524,
+};
+
+const PANEL_LIGHT: PanelPalette = PanelPalette {
+    bg: 0xFFFFFF,
+    raised: 0xF1F3F7,
+    border: 0xD9DEE6,
+    text: 0x0E1117,
+    muted: 0x667085,
+    accent: 0x2563EB,
+    active: 0xE8EFFE,
+    success: 0x16A34A,
+    danger: 0xDC2626,
+    warning: 0xC97A06,
+};
+
+fn panel_tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+}
+
 impl Render for FloatingSessionPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (bg, panel, border, text, muted, accent, header_bg) = if self.dark {
-            (0x0B1120u32, 0x131C2E, 0x263449, 0xF1F5F9, 0x94A3B8, 0x2563EB, 0x1D4ED8)
-        } else {
-            (0xFFFFFFu32, 0xF8FAFC, 0xCBD5E1, 0x0F172A, 0x64748B, 0x1D4ED8, 0x0E2A8A)
-        };
+        let p = if self.dark { PANEL_DARK } else { PANEL_LIGHT };
 
         if self.compact {
             return div()
@@ -300,308 +401,402 @@ impl Render for FloatingSessionPanel {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .rounded_l_xl()
+                .rounded_l(px(12.))
                 .border_1()
-                .border_color(rgb(accent))
-                .bg(rgb(0x0E2A8A))
-                .text_color(rgb(0xFFFFFF))
-                .shadow_xl()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.bg))
+                .text_color(rgb(p.text))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.compact = false;
                     this.sync_window_size();
                     cx.notify();
                 }))
-                .child(div().size_2().rounded_full().bg(rgb(0x22C55E)))
-                .child(div().text_sm().font_bold().child("«"))
+                .child(img(ImageSource::Render(self.logo.clone())).size(px(20.)).rounded(px(5.)))
+                .child(div().size(px(8.)).rounded_full().bg(rgb(p.success)))
+                .when(self.mic_on, |b| {
+                    b.child(Icon::new(IconName::Mic).size(px(14.)).text_color(rgb(p.success)))
+                })
                 .when(self.unread > 0, |b| {
                     b.child(
                         div()
-                            .px_1()
+                            .min_w(px(18.))
+                            .px(px(4.))
                             .rounded_full()
-                            .bg(rgb(0xEF4444))
+                            .bg(rgb(p.danger))
+                            .text_color(rgb(0xFFFFFF))
                             .text_xs()
-                            .font_bold()
+                            .font_semibold()
+                            .flex()
+                            .justify_center()
                             .child(self.unread.to_string()),
                     )
-                });
+                })
+                .child(Icon::new(IconName::ChevronLeft).size(px(16.)).text_color(rgb(p.muted)));
         }
+
+        // Botón de acción redondo (icono + tooltip), estilo de la barra de la sesión.
+        let action = |id: &'static str, icon: IconName, label: &'static str, on: bool, on_color: u32| {
+            div()
+                .id(id)
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(40.))
+                .rounded(px(11.))
+                .cursor_pointer()
+                .border_1()
+                .border_color(rgb(if on { on_color } else { p.border }))
+                .bg(rgb(if on { p.active } else { p.raised }))
+                .text_color(rgb(if on { on_color } else { p.text }))
+                .hover(move |s| s.border_color(rgb(on_color)))
+                .child(Icon::new(icon).size(px(18.)))
+                .tooltip(panel_tip(label))
+        };
+
+        let elapsed = self.started.elapsed().as_secs();
+        let clock = if elapsed >= 3600 {
+            format!("{}:{:02}:{:02}", elapsed / 3600, elapsed / 60 % 60, elapsed % 60)
+        } else {
+            format!("{:02}:{:02}", elapsed / 60, elapsed % 60)
+        };
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(42.))
+            .pl(px(12.))
+            .pr(px(6.))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .child(img(ImageSource::Render(self.logo.clone())).size(px(20.)).rounded(px(5.)))
+            .child(div().text_sm().font_semibold().child("AgentDesk"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(rgb(p.raised))
+                    .text_xs()
+                    .text_color(rgb(p.success))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(p.success)))
+                    .child(div().font_family("Consolas").child(clock)),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("panel-compact-btn")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(28.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_color(rgb(p.muted))
+                    .hover(|s| s.bg(rgb(p.raised)).text_color(rgb(p.text)))
+                    .child(Icon::new(IconName::ChevronRight).size(px(16.)))
+                    .tooltip(panel_tip("Minimizar al costado"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.compact = true;
+                        this.sync_window_size();
+                        cx.notify();
+                    })),
+            );
+
+        let (status_text, status_color) = if !self.allow_control {
+            ("Solo ve tu pantalla", p.muted)
+        } else if self.control_paused {
+            ("Control en pausa", p.warning)
+        } else {
+            ("Puede usar el mouse y el teclado", p.muted)
+        };
+        let person = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px(px(12.))
+            .pt(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(36.))
+                    .rounded_full()
+                    .bg(rgb(p.accent))
+                    .text_color(rgb(0xFFFFFF))
+                    .text_sm()
+                    .font_semibold()
+                    .child(self.initials()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(div().text_sm().font_semibold().truncate().child(self.caller_name.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_xs()
+                            .text_color(rgb(status_color))
+                            .child(Icon::new(IconName::ShieldCheck).size(px(12.)).text_color(rgb(p.success)))
+                            .child(status_text),
+                    ),
+            )
+            .when(self.remote_voice, |d| {
+                d.child(
+                    div()
+                        .id("panel-remote-voice")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.))
+                        .rounded_full()
+                        .bg(rgb(p.active))
+                        .text_color(rgb(p.success))
+                        .child(Icon::new(IconName::Volume2).size(px(14.)))
+                        .tooltip(panel_tip("El técnico tiene el micrófono abierto")),
+                )
+            });
+
+        let chat_badge = self.unread;
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(12.))
+            .child(
+                action("panel-chat-toggle", IconName::MessageSquare, "Chat", self.chat_open, p.accent)
+                    .when(chat_badge > 0, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(-5.))
+                                .right(px(-5.))
+                                .min_w(px(16.))
+                                .h(px(16.))
+                                .px(px(3.))
+                                .rounded_full()
+                                .bg(rgb(p.danger))
+                                .text_color(rgb(0xFFFFFF))
+                                .text_size(px(10.))
+                                .font_semibold()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(chat_badge.to_string()),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.chat_open = !this.chat_open;
+                        if this.chat_open {
+                            this.unread = 0;
+                        }
+                        this.sync_window_size();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                action(
+                    "panel-mic",
+                    if self.mic_on { IconName::Mic } else { IconName::MicOff },
+                    if self.mic_on { "Cerrar micrófono" } else { "Hablar con el técnico (micrófono)" },
+                    self.mic_on,
+                    p.success,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.mic_on = !this.mic_on;
+                    let _ = this.cmd_tx.send(PanelCommand::Mic(this.mic_on));
+                    cx.notify();
+                })),
+            )
+            .child(
+                action(
+                    "panel-draw",
+                    IconName::PenLine,
+                    if self.drawing { "Dejar de dibujar" } else { "Dibujar en la pantalla" },
+                    self.drawing,
+                    p.accent,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.drawing = !this.drawing;
+                    let _ = this.cmd_tx.send(PanelCommand::Draw(this.drawing));
+                    this.sync_window_size();
+                    cx.notify();
+                })),
+            )
+            .child(
+                action("panel-clear-board", IconName::Eraser, "Borrar la pizarra", false, p.accent).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        let _ = this.cmd_tx.send(PanelCommand::ClearBoard);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .when(self.allow_control, |d| {
+                d.child(
+                    action(
+                        "panel-pause",
+                        if self.control_paused { IconName::Play } else { IconName::Pause },
+                        if self.control_paused { "Devolver el control" } else { "Pausar el control del técnico" },
+                        self.control_paused,
+                        p.warning,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.control_paused = !this.control_paused;
+                        let _ = this.cmd_tx.send(PanelCommand::PauseControl(this.control_paused));
+                        cx.notify();
+                    })),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("panel-cut-btn")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(40.))
+                    .rounded(px(11.))
+                    .cursor_pointer()
+                    .bg(rgb(p.danger))
+                    .text_color(rgb(0xFFFFFF))
+                    .hover(|s| s.opacity(0.88))
+                    .child(Icon::new(IconName::PhoneOff).size(px(18.)))
+                    .tooltip(panel_tip("Cortar la sesión"))
+                    .on_click(cx.listener(|this, _, window, _| {
+                        let _ = this.stop_tx.send(true);
+                        window.remove_window();
+                    })),
+            );
+
+        let toast = (!self.last_toast.is_empty()).then(|| {
+            div()
+                .mx(px(12.))
+                .mb(px(10.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .bg(rgb(p.raised))
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child(self.last_toast.clone())
+        });
+
+        let chat = self.chat_open.then(|| {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .px(px(12.))
+                .pb(px(12.))
+                .child(
+                    div()
+                        .id("panel-chat-list")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scrollbar()
+                        .p_2()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.raised))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .when(self.messages.is_empty(), |m| {
+                            m.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_1()
+                                    .py_4()
+                                    .text_xs()
+                                    .text_color(rgb(p.muted))
+                                    .child(Icon::new(IconName::MessageCircle).size(px(20.)))
+                                    .child("Escribile al técnico"),
+                            )
+                        })
+                        .children(self.messages.iter().map(|m| {
+                            div().flex().w_full().when(m.mine, |d| d.justify_end()).child(
+                                div()
+                                    .max_w(px(220.))
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .rounded(px(10.))
+                                    .bg(rgb(if m.mine { p.accent } else { p.bg }))
+                                    .text_color(rgb(if m.mine { 0xFFFFFF } else { p.text }))
+                                    .text_xs()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .when(!m.mine, |d| {
+                                        d.child(div().font_semibold().text_color(rgb(p.muted)).child(m.sender.clone()))
+                                    })
+                                    .child(m.text.clone()),
+                            )
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(Input::new(&self.chat_input).flex_1())
+                        .child(
+                            div()
+                                .id("panel-send-chat")
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(px(34.))
+                                .rounded(px(9.))
+                                .cursor_pointer()
+                                .bg(rgb(p.accent))
+                                .text_color(rgb(0xFFFFFF))
+                                .hover(|s| s.opacity(0.9))
+                                .child(Icon::new(IconName::Send).size(px(16.)))
+                                .tooltip(panel_tip("Enviar"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send_chat(window, cx);
+                                })),
+                        ),
+                )
+        });
 
         div()
             .id("floating-session-panel")
             .size_full()
             .flex()
             .flex_col()
-            .rounded_xl()
+            .rounded(px(14.))
             .overflow_hidden()
             .border_1()
-            .border_color(rgb(border))
-            .bg(rgb(bg))
-            .text_color(rgb(text))
-            .shadow_2xl()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .h(px(40.))
-                    .px_3()
-                    .bg(rgb(header_bg))
-                    .text_color(rgb(0xFFFFFF))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(img(ImageSource::Render(self.logo.clone())).size(px(20.)).rounded_sm())
-                            .child(div().text_sm().font_bold().child("AgentDesk"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .px_2()
-                                    .py(px(1.))
-                                    .rounded_full()
-                                    .bg(rgb(0x16A34A))
-                                    .text_xs()
-                                    .font_semibold()
-                                    .child("En vivo"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .id("panel-compact-btn")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .hover(|s| s.bg(rgb(0x1E40AF)))
-                                    .child("»")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.compact = true;
-                                        this.sync_window_size();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("panel-close-btn")
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(rgb(0xDC2626))
-                                    .text_xs()
-                                    .font_bold()
-                                    .hover(|s| s.bg(rgb(0xB91C1C)))
-                                    .child("×")
-                                    .on_click(cx.listener(|this, _, window, _| {
-                                        let _ = this.stop_tx.send(true);
-                                        window.remove_window();
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(rgb(border))
-                    .bg(rgb(panel))
-                    .child(
-                        div()
-                            .id("panel-chat-toggle")
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(rgb(if self.chat_open { accent } else { border }))
-                            .bg(rgb(if self.chat_open { accent } else { bg }))
-                            .text_color(rgb(if self.chat_open { 0xFFFFFF } else { text }))
-                            .text_xs()
-                            .font_semibold()
-                            .child(if self.unread > 0 {
-                                format!("Chat ({})", self.unread)
-                            } else {
-                                "Chat".into()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.chat_open = !this.chat_open;
-                                if this.chat_open {
-                                    this.unread = 0;
-                                }
-                                this.sync_window_size();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("panel-minimize-bar")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(rgb(border))
-                            .bg(rgb(bg))
-                            .text_xs()
-                            .child("Compactar »")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.compact = true;
-                                this.sync_window_size();
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("panel-cut-btn")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(rgb(0xDC2626))
-                            .text_color(rgb(0xFFFFFF))
-                            .text_xs()
-                            .font_semibold()
-                            .child("Cortar")
-                            .on_click(cx.listener(|this, _, window, _| {
-                                let _ = this.stop_tx.send(true);
-                                window.remove_window();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(rgb(muted))
-                            .child(format!("Sesión remota · ID local {}", self.connection_id)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .p_2()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(border))
-                            .bg(rgb(panel))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(34.))
-                                    .rounded_full()
-                                    .bg(rgb(accent))
-                                    .text_color(rgb(0xFFFFFF))
-                                    .text_xs()
-                                    .font_bold()
-                                    .child(self.initials()),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(div().text_sm().font_semibold().child(self.caller_name.clone()))
-                                    .child(div().text_xs().text_color(rgb(muted)).child(if self.allow_control {
-                                        "Control total · Cifrado E2EE · Fondo optimizado"
-                                    } else {
-                                        "Solo visualización · Cifrado E2EE"
-                                    })),
-                            ),
-                    )
-                    .when(!self.last_toast.is_empty(), |b| {
-                        b.child(div().text_xs().text_color(rgb(0x16A34A)).child(self.last_toast.clone()))
-                    }),
-            )
-            .when(self.chat_open, |b| {
-                b.child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .px_3()
-                        .pb_3()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scrollbar()
-                                .p_2()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(rgb(border))
-                                .bg(rgb(panel))
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .when(self.messages.is_empty(), |m| {
-                                    m.child(div().text_xs().text_color(rgb(muted)).child("Sin mensajes todavía…"))
-                                })
-                                .children(self.messages.iter().map(|m| {
-                                    div()
-                                        .p_2()
-                                        .rounded_md()
-                                        .bg(rgb(if m.mine { accent } else { bg }))
-                                        .text_color(rgb(if m.mine { 0xFFFFFF } else { text }))
-                                        .text_xs()
-                                        .child(format!("{}: {}", m.sender, m.text))
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Input::new(&self.chat_input).flex_1())
-                                .child(
-                                    div()
-                                        .id("panel-send-chat")
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_md()
-                                        .cursor_pointer()
-                                        .bg(rgb(accent))
-                                        .text_color(rgb(0xFFFFFF))
-                                        .text_xs()
-                                        .font_semibold()
-                                        .child("Enviar")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.send_chat(window, cx);
-                                        })),
-                                ),
-                        ),
-                )
-            })
+            .border_color(rgb(p.border))
+            .bg(rgb(p.bg))
+            .text_color(rgb(p.text))
+            .child(header)
+            .child(person)
+            .child(actions)
+            .children(toast)
+            .children(chat)
     }
 }

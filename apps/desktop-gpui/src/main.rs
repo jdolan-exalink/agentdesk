@@ -979,6 +979,11 @@ impl Client {
                         let _ = ptx.send(PanelEvent::Chat { sender, text });
                     }
                 }
+                HostEvent::RemoteVoice(on) => {
+                    if let Some(ptx) = &self.incoming_panel_tx {
+                        let _ = ptx.send(PanelEvent::RemoteVoice(on));
+                    }
+                }
                 HostEvent::IncomingToast(msg) => {
                     if let Some(ptx) = &self.incoming_panel_tx {
                         let _ = ptx.send(PanelEvent::Toast(msg));
@@ -6237,6 +6242,10 @@ fn main() {
         file_browser::run_demo(|cx| apply_theme(cx, ThemeMode::Dark));
         return;
     }
+    if std::env::args().any(|a| a == "--panel-demo") {
+        run_panel_demo(std::env::args().any(|a| a == "--light"));
+        return;
+    }
 
     #[cfg(windows)]
     let _instance_guard = match acquire_single_instance() {
@@ -6338,4 +6347,66 @@ fn main() {
             )
             .expect("no se pudo abrir AgentDesk");
         });
+}
+
+/// `agentdesk-desktop-gpui --panel-demo [--light]`: abre el panel de sesión del equipo
+/// controlado sin sesión real. La pizarra local y el micrófono funcionan de verdad (el audio
+/// del micrófono se cuenta y se descarta).
+fn run_panel_demo(light: bool) {
+    use agentdesk_capture::{spawn_voice_capture_worker, WhiteboardOverlay};
+    use session_panel::PanelCommand;
+    application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(
+            include_bytes!("../../desktop/assets/fonts/Inter.ttf").as_slice(),
+        )]);
+        apply_theme(cx, if light { ThemeMode::Light } else { ThemeMode::Dark });
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<PanelCommand>();
+        let (ptx, prx) = mpsc::channel::<PanelEvent>();
+        let mic = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (vtx, mut vrx) = tokio::sync::mpsc::channel(32);
+        spawn_voice_capture_worker(stop_rx.clone(), mic.clone(), vtx);
+        let ptx2 = ptx.clone();
+        host::runtime().spawn(async move {
+            let wb = WhiteboardOverlay::new();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let _ = ptx2.send(PanelEvent::Chat { sender: "Juan (técnico)".into(), text: "Hola, ya estoy viendo tu pantalla.".into() });
+            let _ = ptx2.send(PanelEvent::RemoteVoice(true));
+            let mut voice_pkts = 0u64;
+            loop {
+                tokio::select! {
+                    Some(cmd) = cmd_rx.recv() => match cmd {
+                        PanelCommand::Chat(t) => { let _ = ptx2.send(PanelEvent::Chat { sender: "Eco".into(), text: t }); }
+                        PanelCommand::Mic(on) => mic.store(on, std::sync::atomic::Ordering::Relaxed),
+                        PanelCommand::Draw(on) => wb.set_local_draw(on),
+                        PanelCommand::ClearBoard => wb.clear(),
+                        PanelCommand::PauseControl(p) => { let _ = ptx2.send(PanelEvent::Toast(if p { "Control en pausa".into() } else { "Control devuelto".into() })); }
+                    },
+                    Some(_) = vrx.recv() => {
+                        voice_pkts += 1;
+                        if voice_pkts % 25 == 1 {
+                            let _ = ptx2.send(PanelEvent::Toast(format!("Micrófono: {voice_pkts} paquetes de voz capturados")));
+                        }
+                    }
+                    else => break,
+                }
+            }
+        });
+        FloatingSessionPanel::open(
+            FloatingPanelLaunch {
+                caller_name: "Juan Dolan".into(),
+                allow_control: true,
+                connection_id: "123 456 789".into(),
+                dark: !light,
+                logo: load_brand_logo_image(include_bytes!("../../../logos/agentdesk-icono.png")),
+                stop_tx,
+                stop_rx,
+                chat_tx: cmd_tx,
+                incoming_rx: prx,
+            },
+            cx,
+        );
+        drop(ptx);
+    });
 }

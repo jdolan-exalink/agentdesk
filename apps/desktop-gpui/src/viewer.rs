@@ -7,7 +7,8 @@ use agentdesk_capture::win::{
     write_clipboard_text,
 };
 use agentdesk_capture::{
-    enumerate_printers, print_file_to_printer, AudioPlayer, ViewerFrameCanvas,
+    enumerate_printers, is_voice_packet, print_file_to_printer, spawn_voice_capture_worker, AudioPlayer,
+    ViewerFrameCanvas,
 };
 use agentdesk_protocol::{
     ControlMessage, CursorShape, DataPacket, FileDropTarget, InputEvent, MonitorInfo, MouseBtn,
@@ -103,6 +104,8 @@ enum TunnelEvent {
     Fs(FsEvent),
     /// Connection progress while the status line still says "Negociando…".
     Stage(String),
+    /// El usuario remoto borró la pizarra desde su panel.
+    WhiteboardCleared,
     Ended(String),
 }
 
@@ -155,6 +158,9 @@ pub struct RemoteSession {
 
     audio_enabled: bool,
     audio_mute_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// Micrófono del técnico (voz hacia el equipo remoto).
+    mic_on: bool,
+    mic_flag: Arc<std::sync::atomic::AtomicBool>,
     codec_pref: VideoCodecPreference,
     active_codec_label: String,
     active_codec_hw: bool,
@@ -226,6 +232,8 @@ impl RemoteSession {
         let ws_url = launch.ws_url.clone();
         let audio_mute_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let audio_mute_bg = audio_mute_flag.clone();
+        let mic_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mic_bg = mic_flag.clone();
 
         let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<VideoFrame>(4);
         // Telemetry shared between the network task and the decoder thread.
@@ -361,6 +369,12 @@ impl RemoteSession {
             };
             stage("túnel cifrado listo, esperando la primera imagen");
             let audio_player = AudioPlayer::new();
+            // Voz: la del usuario remoto suena aparte del audio del equipo; el micrófono propio
+            // solo se abre cuando el técnico lo activa en la barra.
+            let voice_player = AudioPlayer::new();
+            let (voice_tx, mut voice_rx) = tokio_mpsc::channel::<DataPacket>(12);
+            let (voice_stop_tx, voice_stop_rx) = tokio::sync::watch::channel(false);
+            spawn_voice_capture_worker(voice_stop_rx, mic_bg, voice_tx);
 
             tel_transport.store(false, std::sync::atomic::Ordering::Relaxed);
                             let _ = ev_tx.send(TunnelEvent::TransportMode(false, "☁ Relay WSS".into()));
@@ -424,6 +438,9 @@ impl RemoteSession {
                             tel_transport.store(false, std::sync::atomic::Ordering::Relaxed);
                             let _ = ev_tx.send(TunnelEvent::TransportMode(false, "☁ Relay WSS".into()));
                         }
+                    }
+                    Some(vp) = voice_rx.recv() => {
+                        let _ = send_adaptive_packet(&mut tunnel, &mut udp_ch, &vp).await;
                     }
                     Some((paths, target)) = file_rx.recv() => {
                         match tunnel.send_files_to_target(&paths, target).await {
@@ -547,6 +564,9 @@ impl RemoteSession {
                                     tel_queue_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 }
                                     }
+                                    DataPacket::Audio(ap) if is_voice_packet(&ap) => {
+                                        voice_player.push(ap);
+                                    }
                                     DataPacket::Audio(ap) => {
                                         audio_player
                                             .set_muted(audio_mute_bg.load(std::sync::atomic::Ordering::Relaxed));
@@ -597,10 +617,16 @@ impl RemoteSession {
                                     tel_queue_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 }
                             }
+                            Ok(DataPacket::Audio(ap)) if is_voice_packet(&ap) => {
+                                voice_player.push(ap);
+                            }
                             Ok(DataPacket::Audio(ap)) => {
                                 audio_player
                                     .set_muted(audio_mute_bg.load(std::sync::atomic::Ordering::Relaxed));
                                 audio_player.push(ap);
+                            }
+                            Ok(DataPacket::Control(ControlMessage::WhiteboardClear)) => {
+                                let _ = ev_tx.send(TunnelEvent::WhiteboardCleared);
                             }
                             Ok(DataPacket::Control(ControlMessage::CursorUpdate { x_norm, y_norm, visible, shape })) => {
                                 let _ = ev_tx.send(TunnelEvent::Cursor(x_norm, y_norm, visible, shape));
@@ -705,6 +731,7 @@ impl RemoteSession {
                     }
                 }
             }
+            let _ = voice_stop_tx.send(true);
             let _ = tunnel.close().await;
         });
 
@@ -788,6 +815,8 @@ impl RemoteSession {
             active_monitor: 0,
             audio_enabled: true,
             audio_mute_flag,
+            mic_on: false,
+            mic_flag,
             codec_pref: VideoCodecPreference::Auto,
             active_codec_label: "Auto".into(),
             active_codec_hw: false,
@@ -917,6 +946,10 @@ impl RemoteSession {
                     let prefix = if ok { "✓ " } else { "✗ " };
                     self.print_status = format!("{prefix}{message}");
                     self.status_line = self.print_status.clone();
+                }
+                TunnelEvent::WhiteboardCleared => {
+                    self.wb_strokes.clear();
+                    self.wb_drawing = None;
                 }
                 TunnelEvent::Stage(text) => {
                     if self.status_line.starts_with("Negociando") {
@@ -2917,6 +2950,32 @@ impl RemoteSession {
                     this.audio_mute_flag
                         .store(!this.audio_enabled, std::sync::atomic::Ordering::Relaxed);
                     this.send_control(ControlMessage::AudioControl { enabled: this.audio_enabled });
+                    cx.notify();
+                })),
+            )
+            .child(
+                icon_btn(
+                    "tb-mic",
+                    if self.mic_on { IconName::Mic } else { IconName::MicOff },
+                    if self.mic_on { "Cerrar micrófono" } else { "Hablar (abrir micrófono)" },
+                    self.mic_on,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ui.pop = None;
+                    this.mic_on = !this.mic_on;
+                    this.mic_flag.store(this.mic_on, std::sync::atomic::Ordering::Relaxed);
+                    this.send_control(ControlMessage::SessionAction {
+                        action: if this.mic_on { "voice_on" } else { "voice_off" }.into(),
+                        target_user: None,
+                        delay_secs: None,
+                    });
+                    this.status_line = if this.mic_on {
+                        "Micrófono abierto: el usuario te escucha (mejor con auriculares)".into()
+                    } else {
+                        "Micrófono cerrado".into()
+                    };
+                    this.ui.last_activity = Instant::now();
                     cx.notify();
                 })),
             )

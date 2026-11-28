@@ -5,7 +5,7 @@ pub mod printing;
 pub mod stream;
 pub mod whiteboard;
 
-pub use audio::{spawn_audio_capture_worker, AudioPlayer};
+pub use audio::{is_voice_packet, spawn_audio_capture_worker, spawn_voice_capture_worker, AudioPlayer, VOICE_SEQ_FLAG};
 pub use h264::{MfH264Decoder, MfH264Encoder};
 pub use printing::{enumerate_printers, print_file_to_printer};
 pub use stream::{

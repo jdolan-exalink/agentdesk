@@ -3,7 +3,7 @@
 //! ed25519 + SHA-256 + tamaño), reemplaza el ejecutable y reinicia.
 
 use crate::theme::Palette;
-use crate::ui::{ghost_btn, icon_btn, primary_btn, tip};
+use crate::ui::{ghost_btn, icon_btn, primary_btn};
 use crate::Client;
 use agentdesk_identity::release::{is_newer, SignedUpdateManifest, UpdateInfo};
 use gpui_kit::assets::IconName;

@@ -7,6 +7,8 @@ use agentdesk_capture::{
     encode_frame, enumerate_printers, print_file_to_printer, spawn_audio_capture_worker, spawn_capture_worker,
     AbrController, ScreenCapturer, WhiteboardOverlay,
 };
+use agentdesk_capture::{is_voice_packet, spawn_voice_capture_worker, AudioPlayer};
+use crate::session_panel::PanelCommand;
 use agentdesk_identity::DeviceIdentity;
 use agentdesk_protocol::{
     AgentToServerMessage, ControlMessage, DataPacket, FileDropTarget, FrameEncoding, QuickRegisterRequest,
@@ -88,13 +90,15 @@ pub enum HostEvent {
         caller_name: String,
         allow_control: bool,
         stop_tx: watch::Sender<bool>,
-        chat_tx: mpsc::UnboundedSender<String>,
+        chat_tx: mpsc::UnboundedSender<PanelCommand>,
     },
     IncomingChat {
         sender: String,
         text: String,
     },
     IncomingToast(String),
+    /// El técnico abrió (true) o cerró su micrófono.
+    RemoteVoice(bool),
     IncomingEnded,
 }
 
@@ -319,7 +323,7 @@ pub fn start_embedded_host(
                                     let _ = prev_stop.send(true);
                                 }
                                 let (sess_stop_tx, sess_stop_rx) = watch::channel(false);
-                                let (chat_tx, chat_rx) = mpsc::unbounded_channel::<String>();
+                                let (chat_tx, chat_rx) = mpsc::unbounded_channel::<PanelCommand>();
                                 active_incoming = Some((session_id, sess_stop_tx.clone()));
                                 let _ = tx.send(HostEvent::IncomingStarted {
                                     caller_name: technician_name.clone(),
@@ -547,7 +551,7 @@ async fn run_incoming_host_session(
     local_label: String,
     host_ev_tx: Sender<HostEvent>,
     mut stop_rx: watch::Receiver<bool>,
-    mut chat_rx: mpsc::UnboundedReceiver<String>,
+    mut chat_rx: mpsc::UnboundedReceiver<PanelCommand>,
 ) -> anyhow::Result<()> {
     let t_sess = std::time::Instant::now();
     agentdesk_protocol::telemetry::tlog("host", "incoming session: connecting to relay");
@@ -583,7 +587,7 @@ async fn run_incoming_host_session(
 
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<DataPacket>(2);
     let (cursor_tx, mut cursor_rx) = mpsc::channel::<DataPacket>(4);
-    let (audio_tx, mut audio_rx) = mpsc::channel::<DataPacket>(6);
+    let (audio_tx, mut audio_rx) = mpsc::channel::<DataPacket>(12);
     let abr = std::sync::Arc::new(std::sync::Mutex::new(AbrController::new()));
     let monitor_idx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let keyframe_req = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -599,7 +603,16 @@ async fn run_incoming_host_session(
         pkt_tx,
         cursor_tx,
     );
+    // Voz: el micrófono local lo abre el panel; la voz del técnico va a su propio reproductor.
+    let mic_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    spawn_voice_capture_worker(stop_rx.clone(), mic_enabled.clone(), audio_tx.clone());
     spawn_audio_capture_worker(stop_rx.clone(), audio_enabled.clone(), audio_tx);
+    let mut voice_player: Option<AudioPlayer> = None;
+    let mut last_voice_rx: Option<std::time::Instant> = None;
+    // Audio del equipo pedido por el visor; se silencia mientras hay voz para no hacer eco.
+    let mut audio_wanted = true;
+    // "Pausar control" del panel: el técnico sigue viendo pero no mueve mouse ni teclado.
+    let mut control_paused = false;
 
     let whiteboard = WhiteboardOverlay::new();
     let mut injector = agentdesk_capture::RemoteInputInjector::new();
@@ -646,11 +659,42 @@ async fn run_incoming_host_session(
                     break;
                 }
             }
-            Some(chat_msg) = chat_rx.recv() => {
-                let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::Chat {
-                    sender: local_label.clone(),
-                    text: chat_msg,
-                })).await;
+            Some(cmd) = chat_rx.recv() => {
+                let notice = |text: &str| DataPacket::Control(ControlMessage::Chat { sender: "AgentDesk".into(), text: text.into() });
+                match cmd {
+                    PanelCommand::Chat(chat_msg) => {
+                        let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::Chat {
+                            sender: local_label.clone(),
+                            text: chat_msg,
+                        })).await;
+                    }
+                    PanelCommand::Mic(on) => {
+                        mic_enabled.store(on, std::sync::atomic::Ordering::Relaxed);
+                        let _ = tunnel.send_packet(&notice(if on {
+                            "El usuario abrió su micrófono: ya te puede hablar."
+                        } else {
+                            "El usuario cerró su micrófono."
+                        })).await;
+                    }
+                    PanelCommand::Draw(on) => {
+                        whiteboard.set_local_draw(on);
+                        if on {
+                            let _ = tunnel.send_packet(&notice("El usuario está dibujando en su pantalla (trazos naranjas).")).await;
+                        }
+                    }
+                    PanelCommand::ClearBoard => {
+                        whiteboard.clear();
+                        let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::WhiteboardClear)).await;
+                    }
+                    PanelCommand::PauseControl(paused) => {
+                        control_paused = paused;
+                        let _ = tunnel.send_packet(&notice(if paused {
+                            "El usuario pausó tu control: seguís viendo la pantalla."
+                        } else {
+                            "El usuario te devolvió el control."
+                        })).await;
+                    }
+                }
             }
             _ = clip_tick.tick() => {
                 let seq = clipboard_sequence_number();
@@ -722,8 +766,12 @@ async fn run_incoming_host_session(
                     last_peer_rx = std::time::Instant::now();
                     if let Some(pkt) = udp_ch.as_mut().and_then(|c| c.try_feed_datagram(&udp_buf[..n])) {
                         match pkt {
+                            DataPacket::Audio(ap) if is_voice_packet(&ap) => {
+                                last_voice_rx = Some(std::time::Instant::now());
+                                voice_player.get_or_insert_with(AudioPlayer::new).push(ap);
+                            }
                             DataPacket::Input(ev) => {
-                                if allow_control {
+                                if allow_control && !control_paused {
                                     if let Some(text) = injector.inject(&ev) {
                                         let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::Chat { sender: "AgentDesk".into(), text })).await;
                                     }
@@ -741,6 +789,10 @@ async fn run_incoming_host_session(
                 }
             }
             _ = ka_tick.tick() => {
+                // Con voz activa no se manda el audio del equipo: llevaría la voz del técnico de vuelta (eco).
+                let voice_active = mic_enabled.load(std::sync::atomic::Ordering::Relaxed)
+                    || last_voice_rx.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                audio_enabled.store(audio_wanted && !voice_active, std::sync::atomic::Ordering::Relaxed);
                 if last_peer_rx.elapsed() > std::time::Duration::from_secs(30) {
                     agentdesk_capture::hostdiag::log("session ended: no packets from the viewer for 30 s");
                     break;
@@ -769,8 +821,12 @@ async fn run_incoming_host_session(
             incoming = tunnel.recv_packet() => {
                 last_peer_rx = std::time::Instant::now();
                 match incoming {
+                    Ok(DataPacket::Audio(ap)) if is_voice_packet(&ap) => {
+                        last_voice_rx = Some(std::time::Instant::now());
+                        voice_player.get_or_insert_with(AudioPlayer::new).push(ap);
+                    }
                     Ok(DataPacket::Input(ev)) => {
-                        if allow_control {
+                        if allow_control && !control_paused {
                             if let Some(text) = injector.inject(&ev) {
                                 let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::Chat { sender: "AgentDesk".into(), text })).await;
                             }
@@ -805,6 +861,7 @@ async fn run_incoming_host_session(
                         injector.set_monitor(index);
                     }
                     Ok(DataPacket::Control(ControlMessage::AudioControl { enabled })) => {
+                        audio_wanted = enabled;
                         audio_enabled.store(enabled, std::sync::atomic::Ordering::Relaxed);
                     }
                     Ok(DataPacket::Control(ControlMessage::VideoCodecPolicy { preference })) => {
@@ -854,7 +911,7 @@ async fn run_incoming_host_session(
                         let _ = host_ev_tx.send(HostEvent::IncomingChat { sender, text });
                     }
                     Ok(DataPacket::Control(ControlMessage::SpecialKey { combo })) => {
-                        if allow_control {
+                        if allow_control && !control_paused {
                             inject_special_combo(&combo);
                         }
                     }
@@ -867,6 +924,9 @@ async fn run_incoming_host_session(
                                 let _ = hw_done_tx.send(hw.to_string());
                             });
                         }
+                    }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == "voice_on" || action == "voice_off" => {
+                        let _ = host_ev_tx.send(HostEvent::RemoteVoice(action == "voice_on"));
                     }
                     Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == "fs2" => {
                         fs.accept_hello();

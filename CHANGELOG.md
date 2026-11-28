@@ -4,6 +4,14 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.14 — 2026-11-28
+- Panel nuevo en el equipo controlado: quién está conectado, tiempo de sesión y botones de chat, micrófono, pizarra, borrar pizarra, pausar el control y cortar. Se puede minimizar al costado.
+- Voz en la sesión: el técnico abre el micrófono desde la barra de la sesión y el usuario desde su panel. Mientras hay voz no se manda el audio del equipo, para evitar eco (mejor con auriculares).
+- El usuario del equipo puede dibujar en su pantalla (trazos naranjas) y borrar la pizarra; el técnico lo ve en vivo. Clic derecho sale del modo dibujo.
+- "Pausar control": el técnico sigue viendo la pantalla pero no puede mover el mouse ni escribir hasta que el usuario lo devuelva.
+- Explorador de archivos: una carpeta sin permiso ya no cambia la ruta ni acumula subcarpetas; se queda donde estabas y muestra el error.
+- Las funciones nuevas del panel necesitan esta versión en las dos puntas (cliente o QuickSupport).
+
 ## 0.1.13 — 2026-11-28
 - Al tocar el aviso de actualización se abre una ventana con la versión nueva, las novedades y el botón "Actualizar y reiniciar".
 - La versión instalada se ve abajo a la derecha del cliente.

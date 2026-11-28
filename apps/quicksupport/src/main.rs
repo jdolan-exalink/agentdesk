@@ -528,6 +528,11 @@ impl QuickSupportApp {
                         let _ = ptx.send(PanelEvent::Chat { sender, text });
                     }
                 }
+                HostEvent::RemoteVoice(on) => {
+                    if let Some(ptx) = &self.incoming_panel_tx {
+                        let _ = ptx.send(PanelEvent::RemoteVoice(on));
+                    }
+                }
                 HostEvent::IncomingToast(msg) => {
                     if let Some(ptx) = &self.incoming_panel_tx {
                         let _ = ptx.send(PanelEvent::Toast(msg));
