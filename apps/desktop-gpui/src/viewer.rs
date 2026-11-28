@@ -217,11 +217,13 @@ struct ToolbarUi {
     pop: Option<&'static str>,
     last_activity: Instant,
     granted_control: bool,
+    /// Barra fijada (chinche): queda siempre visible.
+    pinned: bool,
 }
 
 impl ToolbarUi {
     fn new(granted_control: bool) -> Self {
-        Self { pop: None, last_activity: Instant::now(), granted_control }
+        Self { pop: None, last_activity: Instant::now(), granted_control, pinned: false }
     }
 }
 
@@ -1409,14 +1411,14 @@ impl Render for RemoteSession {
             .bg(rgb(0x090B0E))
             .text_color(rgb(p.text))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                // La barra ya no aparece sola al acercar el mouse arriba (tapaba la
+                // pantalla remota): se abre con la pestaña. Mientras está abierta y el
+                // mouse anda por la barra, no se esconde.
                 let y: f32 = ev.position.y.into();
-                if y < 72.0 {
-                    let was_hidden = !this.toolbar_visible();
+                if y < 56.0 && this.toolbar_visible() && !this.ui.pinned {
                     this.ui.last_activity = Instant::now();
-                    if was_hidden {
-                        cx.notify();
-                    }
                 }
+                let _ = cx;
             }))
             .child(
                 div()
@@ -2526,6 +2528,7 @@ impl RemoteSession {
 impl RemoteSession {
     fn toolbar_visible(&self) -> bool {
         self.ui.pop.is_some()
+            || self.ui.pinned
             || self.current_frame.is_none()
             || self.ui.last_activity.elapsed() < Duration::from_millis(2500)
             || self.chat_attention_active()
@@ -2794,7 +2797,7 @@ impl RemoteSession {
         Some(
             div()
                 .absolute()
-                .top(px(60.))
+                .top(px(52.))
                 .left_0()
                 .right_0()
                 .flex()
@@ -2809,13 +2812,44 @@ impl RemoteSession {
         use gpui_kit::component::Icon;
 
         if !self.toolbar_visible() {
-            // Asa mínima: acercar el mouse al borde superior vuelve a mostrar la barra.
-            return div().absolute().top(px(6.)).left_0().right_0().flex().justify_center().child(
+            // Minimizada: pestañita pegada al borde superior; un clic despliega la barra.
+            let unread = self.chat_unread;
+            return div().absolute().top_0().left_0().right_0().flex().justify_center().child(
                 div()
-                    .w(px(56.))
-                    .h(px(5.))
-                    .rounded_full()
-                    .bg(rgba(0xFFFFFF55)),
+                    .id("toolbar-tab")
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .w(px(64.))
+                    .h(px(18.))
+                    .rounded_b(px(9.))
+                    .bg(rgb(p.accent))
+                    .text_color(rgb(0xFFFFFF))
+                    .shadow_md()
+                    .cursor_pointer()
+                    .hover(|s| s.h(px(22.)))
+                    .tooltip(tip("Mostrar la barra de herramientas"))
+                    .child(Icon::new(IconName::ChevronDown).size(px(14.)))
+                    .when(unread > 0, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(2.))
+                                .right(px(-6.))
+                                .size(px(9.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgb(0xFFFFFF))
+                                .bg(rgb(0xEF4444)),
+                        )
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ui.last_activity = Instant::now();
+                        cx.notify();
+                    })),
             );
         }
 
@@ -2852,8 +2886,9 @@ impl RemoteSession {
             .items_center()
             .gap_1()
             .p(px(5.))
-            .rounded(px(14.))
+            .rounded_b(px(14.))
             .border_1()
+            .border_t_0()
             .border_color(rgb(p.border))
             .bg(rgba((p.panel << 8) | 0xEB))
             .shadow_lg()
@@ -3052,6 +3087,31 @@ impl RemoteSession {
             )
             .child(vsep(p))
             .child(
+                icon_btn(
+                    "tb-pin",
+                    if self.ui.pinned { IconName::PinOff } else { IconName::Pin },
+                    if self.ui.pinned { "Desfijar la barra" } else { "Fijar la barra" },
+                    self.ui.pinned,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ui.pinned = !this.ui.pinned;
+                    this.ui.last_activity = Instant::now();
+                    cx.notify();
+                })),
+            )
+            .child(
+                icon_btn("tb-min", IconName::ChevronUp, "Minimizar la barra", false, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.ui.pinned = false;
+                        this.ui.pop = None;
+                        this.chat_attention_until = None;
+                        this.ui.last_activity = Instant::now() - Duration::from_secs(10);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
                 div()
                     .id("end-session")
                     .flex()
@@ -3074,7 +3134,7 @@ impl RemoteSession {
 
         div()
             .absolute()
-            .top(px(12.))
+            .top_0()
             .left_0()
             .right_0()
             .flex()
