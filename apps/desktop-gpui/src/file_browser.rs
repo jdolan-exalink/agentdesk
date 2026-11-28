@@ -283,6 +283,9 @@ struct Pane {
     scroll: UniformListScrollHandle,
     /// Nombre a enfocar al terminar de cargar (al subir de carpeta).
     focus_name: Option<String>,
+    /// Remoto: carpeta pedida que todavía no respondió. `path` no cambia hasta que llega
+    /// el listado; si falla (acceso denegado) el panel se queda donde estaba.
+    pending: Option<String>,
 }
 
 impl Pane {
@@ -303,7 +306,30 @@ impl Pane {
             desc: false,
             scroll: UniformListScrollHandle::new(),
             focus_name: None,
+            pending: None,
         }
+    }
+
+    /// Entra a `path` con su contenido ya leído.
+    fn commit(&mut self, path: String, entries: Vec<FsEntry>) {
+        if self.path != path {
+            self.selected.clear();
+            self.cursor = 0;
+            self.anchor = 0;
+        }
+        self.path = path;
+        self.entries = entries;
+        self.error = None;
+        self.loading = false;
+        self.rebuild();
+    }
+
+    /// No se pudo abrir la carpeta pedida: se queda en la actual y muestra el error.
+    fn reject(&mut self, error: String) {
+        self.pending = None;
+        self.focus_name = None;
+        self.loading = false;
+        self.error = Some(error);
     }
 
     fn rebuild(&mut self) {
@@ -640,14 +666,21 @@ impl FileBrowser {
                     Ok(FsReply::Drives { drives, places }) => {
                         pane.drives = drives.clone();
                         pane.places = places.clone();
-                        if pane.path.is_empty() {
-                            pane.loading = false;
-                            pane.error = None;
+                        if pane.pending.as_deref() == Some("") {
+                            pane.pending = None;
+                            pane.commit(String::new(), Vec::new());
+                        } else {
+                            if pane.path.is_empty() && pane.pending.is_none() {
+                                pane.loading = false;
+                            }
+                            pane.rebuild();
                         }
-                        pane.rebuild();
                     }
                     Ok(FsReply::Listing { path, entries }) => {
-                        if *path == pane.path {
+                        if pane.pending.as_deref() == Some(path.as_str()) {
+                            pane.pending = None;
+                            pane.commit(path.clone(), entries.clone());
+                        } else if *path == pane.path && pane.pending.is_none() {
                             pane.entries = entries.clone();
                             pane.loading = false;
                             pane.error = None;
@@ -661,10 +694,7 @@ impl FileBrowser {
                             self.refresh(Side::Remote, cx);
                         }
                     }
-                    Err(e) => {
-                        pane.loading = false;
-                        pane.error = Some(e.clone());
-                    }
+                    Err(e) => pane.reject(e.clone()),
                 }
             }
             FsEvent::Finished { ok: true, incoming, dest: FsDest::Dir(_), .. } => {
@@ -681,15 +711,40 @@ impl FileBrowser {
 
     // ---------------------------------------------------------------- navegación
 
+    /// Abre `path`; el panel solo cambia de carpeta si se pudo leer.
     fn navigate(&mut self, side: Side, path: String, cx: &mut Context<Self>) {
-        let pane = self.pane_mut(side);
-        if pane.path != path {
-            pane.selected.clear();
-            pane.cursor = 0;
-            pane.anchor = 0;
+        if self.pane(side).path == path && self.pane(side).pending.is_none() {
+            self.refresh(side, cx);
+            return;
         }
-        pane.path = path;
-        self.refresh(side, cx);
+        match side {
+            Side::Local => {
+                let pane = self.pane_mut(Side::Local);
+                pane.drives = list_drives();
+                pane.places = list_places();
+                let listed = if path.is_empty() { Ok(Vec::new()) } else { list_dir(std::path::Path::new(&path)) };
+                match listed {
+                    Ok(entries) => pane.commit(path, entries),
+                    Err(e) => {
+                        pane.reject(e);
+                        pane.rebuild();
+                    }
+                }
+            }
+            Side::Remote => {
+                if self.remote_ready != Some(true) {
+                    return;
+                }
+                let pane = self.pane_mut(Side::Remote);
+                pane.pending = Some(path.clone());
+                pane.loading = true;
+                self.send(FsCmd::Request(FsOp::Drives));
+                if !path.is_empty() {
+                    self.send(FsCmd::Request(FsOp::List { path }));
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn refresh(&mut self, side: Side, cx: &mut Context<Self>) {
@@ -1972,6 +2027,24 @@ mod tests {
         let c = crumbs("C:\\Users\\juan");
         assert_eq!(c[0], ("C:".to_string(), "C:\\".to_string()));
         assert_eq!(c[2].1, "C:\\Users\\juan");
+    }
+
+    /// Una carpeta que no se puede abrir no cambia la ruta: volver a intentarlo no acumula
+    /// "AvigilonData\AvigilonData\..." (bug de 0.1.12).
+    #[::core::prelude::v1::test]
+    fn denied_folder_keeps_current_path() {
+        let mut pane = Pane::new();
+        pane.commit("D:\\".into(), vec![FsEntry { name: "AvigilonData".into(), is_dir: true, size: 0, mtime_ms: 0, hidden: false }]);
+        for _ in 0..3 {
+            let target = join_path(&pane.path, "AvigilonData");
+            assert_eq!(target, r"D:\AvigilonData");
+            pane.pending = Some(target);
+            pane.reject(r"D:\AvigilonData: acceso denegado".into());
+            assert_eq!(pane.path, "D:\\");
+            assert!(pane.pending.is_none());
+            assert_eq!(pane.rows.len(), 2);
+        }
+        assert!(pane.error.as_deref().unwrap().contains("acceso denegado"));
     }
 
     #[::core::prelude::v1::test]
