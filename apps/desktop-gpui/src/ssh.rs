@@ -114,7 +114,14 @@ fn open_terminal(port: u16, user: &str, code: &str, title: &str) -> anyhow::Resu
         if !has("ssh") {
             anyhow::bail!("falta el cliente SSH de Windows (Configuración › Aplicaciones › Características opcionales › Cliente OpenSSH)");
         }
-        if has("wt") {
+        // Preferimos WezTerm (GPU, copiar/pegar, pestañas) y si no Windows Terminal.
+        if has("wezterm") {
+            std::process::Command::new("wezterm")
+                .args(["start", "--", "ssh"])
+                .args(&ssh_args)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()?;
+        } else if has("wt") {
             std::process::Command::new("wt")
                 .args(["-w", "new", "--title", title, "ssh"])
                 .args(&ssh_args)

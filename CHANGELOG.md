@@ -5,6 +5,7 @@ al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
 ## 0.1.21 — 2026-11-28
+- Conectar a un servidor Linux (por ID, desde recientes o la libreta) abre SSH en vez del visor, que daba "403 Forbidden". La terminal se abre en WezTerm si está instalado (aceleración por GPU, copiar y pegar, pestañas) o en Windows Terminal.
 - Agente Linux con menú: en el servidor, "sudo agentdesk-agent" abre un menú con el teclado (flechas y Enter) que muestra el ID y el estado, y permite cambiar o quitar la contraseña, actualizar, ver los mensajes del agente y desinstalar.
 - El instalador del agente pide la contraseña de acceso; si lo reinstalás, Enter mantiene la que ya tenía.
 - Agregar servidor Linux: además del comando, podés escribir el ID de un servidor ya instalado y agregarlo a la carpeta elegida.

@@ -2146,7 +2146,7 @@ pub async fn connect_by_id(
     connect_rate_check(&state, &norm)?;
 
     let row = sqlx::query(
-        "SELECT id, organization_id, hostname, public_code, ed25519_pubkey, access_password_hash, personal_password_hash
+        "SELECT id, organization_id, hostname, public_code, ed25519_pubkey, access_password_hash, personal_password_hash, kind
          FROM devices
          WHERE regexp_replace(UPPER(public_code), '[^A-Z0-9]', '', 'g') = $1
          LIMIT 1",
@@ -2161,6 +2161,11 @@ pub async fn connect_by_id(
     let target_hostname: String = row.get("hostname");
     let target_connection_id: String = row.get("public_code");
     let device_pubkey: String = row.get("ed25519_pubkey");
+    if row.get::<String, _>("kind") == "server" {
+        return Err(ApiError::bad_request(
+            "Es un servidor Linux sin pantalla: conectate con SSH desde su panel en Dispositivos",
+        ));
+    }
 
     // Checked before the password so a single-use password isn't burned for a host that
     // can't receive the session.

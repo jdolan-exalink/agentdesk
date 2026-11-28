@@ -1490,6 +1490,18 @@ impl Client {
             cx.notify();
             return;
         }
+        // Un servidor Linux no tiene pantalla: conectarse es abrir SSH.
+        if let Some(d) = self
+            .devices
+            .iter()
+            .find(|d| d.kind == "server" && normalize_conn_code(&d.public_code) == norm)
+            .cloned()
+        {
+            self.ssh_status.clear();
+            self.ssh_prompt = Some((d.id, d.hostname));
+            cx.notify();
+            return;
+        }
 
         // Si tenemos un grant de reconexión (< 1h) guardado en historial, conectar directo sin popup.
         let now = now_unix();
@@ -1684,6 +1696,18 @@ impl Client {
         allow_control: bool,
         cx: &mut Context<Self>,
     ) {
+        let norm = normalize_conn_code(&connection_id);
+        if let Some(d) = self
+            .devices
+            .iter()
+            .find(|d| d.kind == "server" && normalize_conn_code(&d.public_code) == norm)
+            .cloned()
+        {
+            self.ssh_status.clear();
+            self.ssh_prompt = Some((d.id, d.hostname));
+            cx.notify();
+            return;
+        }
         let base = self.base_url(cx);
         let caller = self
             .auth
