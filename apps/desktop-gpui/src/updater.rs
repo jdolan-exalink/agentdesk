@@ -8,6 +8,7 @@ use crate::Client;
 use agentdesk_identity::release::{is_newer, SignedUpdateManifest, UpdateInfo};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -49,6 +50,8 @@ pub struct Updater {
     pub last_check: Option<chrono::DateTime<chrono::Local>>,
     /// Hay una consulta en curso (la automática no pasa por `Checking`).
     pub in_flight: bool,
+    /// Popup "Nueva versión" abierto (desde el botón del topbar).
+    pub popup_open: bool,
 }
 
 impl Default for Updater {
@@ -59,6 +62,7 @@ impl Default for Updater {
             progress: Arc::new(AtomicU64::new(0)),
             last_check: None,
             in_flight: false,
+            popup_open: false,
         }
     }
 }
@@ -298,6 +302,29 @@ fn reveal_in_explorer(path: &Path) {
 impl Client {
     /// Primera consulta a los 20 s y luego cada minuto. Nunca instala sola.
     pub fn schedule_update_checks(&mut self, cx: &mut Context<Self>) {
+        // Vista previa del popup sin servidor: AGENTDESK_UPDATE_DEMO=1.
+        if std::env::var("AGENTDESK_UPDATE_DEMO").is_ok_and(|v| v == "1") {
+            self.updater.state = UpdateState::Available(UpdateInfo {
+                product: PRODUCT.into(),
+                version: "9.9.9".into(),
+                filename: "demo.exe".into(),
+                sha256: "0".repeat(64),
+                size_bytes: 31_457_280,
+                download_path: String::new(),
+                published_at: 0,
+                changelog: vec![agentdesk_identity::release::ChangelogEntry {
+                    version: "9.9.9".into(),
+                    date: "28/11/2026".into(),
+                    items: vec![
+                        "Popup de actualización con la versión y las novedades".into(),
+                        "Versión instalada visible abajo a la derecha".into(),
+                        "QuickSupport con tema claro y el mismo estilo que el cliente".into(),
+                    ],
+                }],
+            });
+            self.updater.popup_open = true;
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let mut wait = FIRST_CHECK;
             loop {
@@ -447,9 +474,9 @@ impl Client {
             _ => return None,
         };
         Some(
-            icon_btn("topbar-update", IconName::ArrowDown, label.clone(), busy, p)
+            // `icon_btn` ya trae tooltip: un segundo `.tooltip` hace panic en gpui.
+            icon_btn("topbar-update", IconName::ArrowDown, label, busy, p)
                 .relative()
-                .tooltip(tip(label))
                 .child(
                     div()
                         .absolute()
@@ -460,8 +487,7 @@ impl Client {
                         .bg(rgb(p.success)),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.page = crate::Page::Settings;
-                    this.settings_section = "about";
+                    this.updater.popup_open = true;
                     cx.notify();
                 })),
         )
@@ -511,7 +537,6 @@ impl Client {
                 .when(!busy, |d| {
                     d.child(
                         icon_btn("upd-check", IconName::RefreshCw, "Buscar actualizaciones", false, p)
-                            .tooltip(tip("Buscar actualizaciones"))
                             .on_click(cx.listener(|this, _, _, cx| this.check_updates(true, cx))),
                     )
                 }),
@@ -564,6 +589,241 @@ impl Client {
                 );
         }
         panel
+    }
+
+    /// Popup "Nueva versión disponible": versión, changelog y botón de actualizar.
+    pub fn render_update_popup(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.updater.popup_open {
+            return None;
+        }
+        let p = self.palette();
+        let st = self.updater.state.clone();
+        let info = match &st {
+            UpdateState::Available(i) | UpdateState::Downloading(i) | UpdateState::Installing(i) | UpdateState::Manual(i, _) => i.clone(),
+            _ => {
+                // El estado cambió (p. ej. falló): el popup muestra el error y se puede cerrar.
+                if !matches!(st, UpdateState::Failed(_)) {
+                    self.updater.popup_open = false;
+                    return None;
+                }
+                UpdateInfo {
+                    product: String::new(),
+                    version: String::new(),
+                    filename: String::new(),
+                    sha256: String::new(),
+                    size_bytes: 0,
+                    download_path: String::new(),
+                    published_at: 0,
+                    changelog: vec![],
+                }
+            }
+        };
+        let busy = matches!(st, UpdateState::Downloading(_) | UpdateState::Installing(_));
+        let close = cx.listener(|this, _, _, cx| {
+            if !matches!(this.updater.state, UpdateState::Downloading(_) | UpdateState::Installing(_)) {
+                this.updater.popup_open = false;
+                cx.notify();
+            }
+        });
+
+        // Encabezado: icono grande, título y "v actual → v nueva".
+        let pill = |text: String, fg: u32, bg: u32| {
+            div()
+                .px(px(9.))
+                .py(px(3.))
+                .rounded_full()
+                .text_xs()
+                .font_family(crate::ui::MONO)
+                .text_color(rgb(fg))
+                .bg(rgb(bg))
+                .child(text)
+        };
+        let header = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .pt(px(28.))
+            .pb(px(18.))
+            .px_6()
+            .child(
+                div()
+                    .size(px(56.))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgb(p.active))
+                    .border_1()
+                    .border_color(rgb(p.accent))
+                    .text_color(rgb(p.accent))
+                    .child(Icon::new(IconName::Rocket).size(px(26.))),
+            )
+            .child(div().text_lg().font_semibold().child(match &st {
+                UpdateState::Failed(_) => "No se pudo actualizar".to_string(),
+                UpdateState::Installing(_) => "Instalando…".to_string(),
+                UpdateState::Manual(..) => "Lista para instalar".to_string(),
+                _ => "Nueva versión disponible".to_string(),
+            }))
+            .when(!info.version.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(pill(format!("v{CURRENT_VERSION}"), p.muted, p.raised))
+                        .child(Icon::new(IconName::ArrowRight).size(px(14.)).text_color(rgb(p.faint)))
+                        .child(pill(format!("v{}", info.version), p.success, p.badge_ok_bg)),
+                )
+            });
+
+        // Cuerpo: changelog con scroll, o el estado (progreso / manual / error).
+        let body: AnyElement = match &st {
+            UpdateState::Failed(e) => div()
+                .px_6()
+                .pb_4()
+                .text_sm()
+                .text_color(rgb(p.danger))
+                .child(e.clone())
+                .into_any_element(),
+            UpdateState::Manual(_, path) => div()
+                .px_6()
+                .pb_4()
+                .text_sm()
+                .text_color(rgb(p.warning))
+                .child(format!(
+                    "Descargada y verificada, pero no tengo permiso para reemplazar el cliente. Cerralo y ejecutá: {}",
+                    path.display()
+                ))
+                .into_any_element(),
+            _ => div()
+                .id("upd-popup-notes")
+                .mx_6()
+                .mb_4()
+                .p_4()
+                .max_h(px(260.))
+                .overflow_y_scrollbar()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.raised))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .pb_2()
+                        .text_xs()
+                        .text_color(rgb(p.faint))
+                        .child(Icon::new(IconName::Sparkles).size(px(13.)))
+                        .child("NOVEDADES"),
+                )
+                .child(changelog_view(&info, p))
+                .into_any_element(),
+        };
+
+        let progress = if let UpdateState::Downloading(_) = st {
+            let pct = self.updater.progress.load(Ordering::Relaxed).min(100);
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_6()
+                    .pb_4()
+                    .child(
+                        div()
+                            .h(px(6.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(rgb(p.raised))
+                            .child(div().h_full().rounded_full().bg(rgb(p.accent)).w(relative(pct as f32 / 100.))),
+                    )
+                    .child(div().text_xs().text_color(rgb(p.muted)).child(format!("Descargando… {pct}%"))),
+            )
+        } else {
+            None
+        };
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_6()
+            .py_4()
+            .border_t_1()
+            .border_color(rgb(p.border))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(rgb(p.faint))
+                    .when(info.size_bytes > 0, |d| {
+                        d.child(Icon::new(IconName::ShieldCheck).size(px(13.)).text_color(rgb(p.success)))
+                            .child(format!("Firmada · {:.1} MB", info.size_bytes as f64 / 1_048_576.0))
+                    }),
+            )
+            .when(!busy, |d| {
+                d.child(ghost_btn("upd-pop-later", None, "Más tarde", p).on_click(cx.listener(|this, _, _, cx| {
+                    this.updater.popup_open = false;
+                    if this.updater.available().is_some() {
+                        this.updater.dismissed = true;
+                    }
+                    cx.notify();
+                })))
+            })
+            .when(matches!(st, UpdateState::Available(_)), |d| {
+                d.child(
+                    primary_btn("upd-pop-install", Some(IconName::ArrowDown), "Actualizar y reiniciar", p)
+                        .on_click(cx.listener(|this, _, _, cx| this.start_update(cx))),
+                )
+            });
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000099))
+                .child(div().id("upd-pop-backdrop").absolute().inset_0().on_click(close))
+                .child(
+                    div()
+                        .id("upd-pop-card")
+                        .relative()
+                        .w(px(460.))
+                        .flex()
+                        .flex_col()
+                        .rounded(px(16.))
+                        .border_1()
+                        .border_color(rgb(p.line2))
+                        .bg(rgb(p.panel))
+                        .shadow_lg()
+                        .text_color(rgb(p.text))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .when(!busy, |d| {
+                            d.child(
+                                div().absolute().top(px(10.)).right(px(10.)).child(
+                                    crate::ui::icon_btn_sm("upd-pop-x", IconName::X, "Cerrar", false, p).on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.updater.popup_open = false;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                            )
+                        })
+                        .child(header)
+                        .child(body)
+                        .when_some(progress, |d, pr| d.child(pr))
+                        .child(footer),
+                ),
+        )
     }
 }
 

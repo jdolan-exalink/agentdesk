@@ -1,26 +1,25 @@
-﻿use agentdesk_capture::win::{
-    clipboard_sequence_number, current_process_private_mb, enumerate_monitors,
-    inject_special_combo, read_clipboard_files, read_clipboard_text, write_clipboard_files,
-    write_clipboard_text, WallpaperBlackoutGuard, WindowsCapturer,
+use agentdesk_capture::win::{
+    clipboard_sequence_number, current_process_private_mb, enumerate_monitors, inject_special_combo,
+    read_clipboard_files, read_clipboard_text, write_clipboard_files, write_clipboard_text, WallpaperBlackoutGuard,
+    WindowsCapturer,
 };
 use agentdesk_capture::{
-    encode_frame, enumerate_printers, print_file_to_printer, spawn_audio_capture_worker,
-    spawn_capture_worker, AbrController, ScreenCapturer, WhiteboardOverlay,
+    encode_frame, enumerate_printers, print_file_to_printer, spawn_audio_capture_worker, spawn_capture_worker,
+    AbrController, ScreenCapturer, WhiteboardOverlay,
 };
 use agentdesk_identity::DeviceIdentity;
 use agentdesk_protocol::{
-    AgentToServerMessage, ControlMessage, DataPacket, FileDropTarget, FrameEncoding,
-    QuickRegisterRequest, QuickRegisterResponse, RotatePasswordRequest, ServerToAgentMessage,
+    AgentToServerMessage, ControlMessage, DataPacket, FileDropTarget, FrameEncoding, QuickRegisterRequest,
+    QuickRegisterResponse, RotatePasswordRequest, ServerToAgentMessage,
 };
-use rand::Rng;
 use agentdesk_transport::{
-    connect_ws, enumerate_local_mac_and_ips, send_adaptive_packet, send_wol_magic_packets,
-    start_host_p2p_handshake, store_received_file_for_target, verify_sha256_hex, P2pUdpChannel,
-    RelayTunnel,
+    connect_ws, enumerate_local_mac_and_ips, send_adaptive_packet, send_wol_magic_packets, start_host_p2p_handshake,
+    store_received_file_for_target, verify_sha256_hex, P2pUdpChannel, RelayTunnel,
 };
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
+use rand::Rng;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{mpsc::Sender, Mutex, OnceLock};
@@ -144,10 +143,10 @@ pub fn start_embedded_host(
             let (mac_addresses, lan_ips) = enumerate_local_mac_and_ips();
             let access_pw = current_access_pw();
             let signed_at_ms = chrono_now_ms();
-            let signature = hex::encode(identity.sign(
-                agentdesk_protocol::register_proof_message(&identity.public_key_hex(), signed_at_ms)
-                    .as_bytes(),
-            ));
+            let signature =
+                hex::encode(identity.sign(
+                    agentdesk_protocol::register_proof_message(&identity.public_key_hex(), signed_at_ms).as_bytes(),
+                ));
 
             let reg_res = http
                 .post(format!("{server}/api/v1/clients/register"))
@@ -190,9 +189,7 @@ pub fn start_embedded_host(
                     }
                 }
                 Err(_) => {
-                    let _ = tx.send(HostEvent::Status(format!(
-                        "Sin conexión con {server} (reintentando…)"
-                    )));
+                    let _ = tx.send(HostEvent::Status(format!("Sin conexión con {server} (reintentando…)")));
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
                         _ = stop_rx.changed() => break,
@@ -222,9 +219,7 @@ pub fn start_embedded_host(
             let ws_stream = match connect_ws(&ws_url).await {
                 Ok((ws, _)) => ws,
                 Err(e) => {
-                    let _ = tx.send(HostEvent::Status(format!(
-                        "Reconectando canal de control ({e})…"
-                    )));
+                    let _ = tx.send(HostEvent::Status(format!("Reconectando canal de control ({e})…")));
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(4)) => continue,
                         _ = stop_rx.changed() => break,
@@ -502,9 +497,7 @@ pub fn rotate_password_async(
     });
 }
 
-fn run_local_diagnostic(
-    kind: &str,
-) -> (bool, serde_json::Value, Option<String>, Option<String>) {
+fn run_local_diagnostic(kind: &str) -> (bool, serde_json::Value, Option<String>, Option<String>) {
     match kind {
         "inventory" => (true, agentdesk_rmm::collect_inventory(), None, None),
         "metrics" => (true, agentdesk_rmm::collect_metrics(), None, None),
@@ -561,11 +554,20 @@ async fn run_incoming_host_session(
     let mut tunnel = match RelayTunnel::connect(&relay_url, false).await {
         Ok(t) => t,
         Err(e) => {
-            agentdesk_protocol::telemetry::tlog("host", format!("relay/E2EE connect FAILED after {} ms: {e}", t_sess.elapsed().as_millis()));
+            agentdesk_protocol::telemetry::tlog(
+                "host",
+                format!(
+                    "relay/E2EE connect FAILED after {} ms: {e}",
+                    t_sess.elapsed().as_millis()
+                ),
+            );
             return Err(e.into());
         }
     };
-    agentdesk_protocol::telemetry::tlog("host", format!("relay + Noise E2EE ready in {} ms", t_sess.elapsed().as_millis()));
+    agentdesk_protocol::telemetry::tlog(
+        "host",
+        format!("relay + Noise E2EE ready in {} ms", t_sess.elapsed().as_millis()),
+    );
     let mut net_send = agentdesk_protocol::telemetry::Stat::default();
     let mut net_report = std::time::Instant::now();
     let mut net_udp_frames = 0u32;
@@ -603,7 +605,10 @@ async fn run_incoming_host_session(
     let mut injector = agentdesk_capture::RemoteInputInjector::new();
     if let Some(text) = injector.startup_notice() {
         let _ = tunnel
-            .send_packet(&DataPacket::Control(ControlMessage::Chat { sender: "AgentDesk".into(), text }))
+            .send_packet(&DataPacket::Control(ControlMessage::Chat {
+                sender: "AgentDesk".into(),
+                text,
+            }))
             .await;
     }
     // The hardware snapshot shells out to PowerShell/WMI (seconds, far longer on domain-joined
@@ -611,8 +616,7 @@ async fn run_incoming_host_session(
     // whiteboard all stopped, and the viewer polls it every 10 s.
     let (hw_tx, mut hw_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     let hw_busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut pending_print_jobs: std::collections::VecDeque<(Uuid, Option<String>)> =
-        std::collections::VecDeque::new();
+    let mut pending_print_jobs: std::collections::VecDeque<(Uuid, Option<String>)> = std::collections::VecDeque::new();
     let mut uploads: HashMap<Uuid, PendingHostUpload> = HashMap::new();
     let mut udp_ch: Option<P2pUdpChannel> = None;
     let mut p2p_ep_rx: Option<tokio::sync::oneshot::Receiver<Vec<String>>> = None;

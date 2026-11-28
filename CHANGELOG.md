@@ -4,6 +4,11 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.13 — 2026-11-28
+- Al tocar el aviso de actualización se abre una ventana con la versión nueva, las novedades y el botón "Actualizar y reiniciar".
+- La versión instalada se ve abajo a la derecha del cliente.
+- QuickSupport con tema claro y el mismo diseño que el cliente (riel con íconos a la izquierda). Ya no muestra el nombre del equipo.
+
 ## 0.1.12 — 2026-11-28
 - Sitio web nuevo con la misma estética del cliente: página de producto, descargas, asistencia y documentación, con tema claro y oscuro.
 - Descargas públicas: solo el cliente AgentDesk y QuickSupport.

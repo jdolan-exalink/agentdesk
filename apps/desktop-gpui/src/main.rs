@@ -4811,6 +4811,7 @@ impl Render for Client {
         let plus_pop = self.render_plus_menu(p, cx);
         let palette_pop = self.render_command_palette(p, cx);
         let incoming_pop = self.render_incoming_banner(p, cx);
+        let update_pop = self.render_update_popup(cx);
         let rail = self.render_rail(cx);
         let topbar = self.render_topbar(cx);
         let page = self.render_page(cx);
@@ -4882,6 +4883,18 @@ impl Render for Client {
             .when_some(connect_auth_pop, |this, pop| this.child(pop))
             .when_some(reconn_pop, |this, pop| this.child(pop))
             .when_some(palette_pop, |this, pop| this.child(pop))
+            // Versión instalada, discreta abajo a la derecha.
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(4.))
+                    .right(px(10.))
+                    .text_size(px(10.))
+                    .font_family(crate::ui::MONO)
+                    .text_color(rgb(p.faint))
+                    .child(format!("v{}", updater::CURRENT_VERSION)),
+            )
+            .when_some(update_pop, |this, pop| this.child(pop))
     }
 }
 
@@ -6228,6 +6241,8 @@ fn main() {
     #[cfg(windows)]
     let _instance_guard = match acquire_single_instance() {
         Ok(Some(handle)) => handle,
+        // La vista previa del popup de actualización convive con el cliente abierto.
+        Ok(None) if std::env::var("AGENTDESK_UPDATE_DEMO").is_ok_and(|v| v == "1") => Default::default(),
         Ok(None) => {
             startup_log("another AgentDesk instance owns mutex");
             return;

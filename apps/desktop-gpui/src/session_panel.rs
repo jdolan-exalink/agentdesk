@@ -73,9 +73,7 @@ fn extract_hwnd(_window: &mut Window) -> Option<isize> {
 #[cfg(windows)]
 fn dock_hwnd_bottom_right(hwnd_val: Option<isize>, w: i32, h: i32, flush_edge: bool) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW};
     let Some(val) = hwnd_val else {
         return;
     };
@@ -153,15 +151,8 @@ impl FloatingSessionPanel {
         );
     }
 
-    fn new(
-        launch: FloatingPanelLaunch,
-        hwnd: Option<isize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let chat_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Escribí un mensaje al técnico…")
-        });
+    fn new(launch: FloatingPanelLaunch, hwnd: Option<isize>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let chat_input = cx.new(|cx| InputState::new(window, cx).placeholder("Escribí un mensaje al técnico…"));
         cx.subscribe_in(&chat_input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 this.send_chat(window, cx);
@@ -172,9 +163,7 @@ impl FloatingSessionPanel {
         let weak = cx.entity().downgrade();
         window
             .spawn(cx, async move |cx| loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
+                cx.background_executor().timer(Duration::from_millis(80)).await;
                 let keep = cx
                     .update(|window, cx| {
                         let Some(ent) = weak.upgrade() else {
@@ -267,9 +256,7 @@ impl FloatingSessionPanel {
             sender: "Yo".into(),
             text: msg,
         });
-        self.chat_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Escribí un mensaje al técnico…")
-        });
+        self.chat_input = cx.new(|cx| InputState::new(window, cx).placeholder("Escribí un mensaje al técnico…"));
         cx.subscribe_in(&self.chat_input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 this.send_chat(window, cx);
@@ -366,11 +353,7 @@ impl Render for FloatingSessionPanel {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                img(ImageSource::Render(self.logo.clone()))
-                                    .size(px(20.))
-                                    .rounded_sm(),
-                            )
+                            .child(img(ImageSource::Render(self.logo.clone())).size(px(20.)).rounded_sm())
                             .child(div().text_sm().font_bold().child("AgentDesk"))
                             .child(
                                 div()
@@ -547,31 +530,16 @@ impl Render for FloatingSessionPanel {
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_semibold()
-                                            .child(self.caller_name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(muted))
-                                            .child(if self.allow_control {
-                                                "Control total · Cifrado E2EE · Fondo optimizado"
-                                            } else {
-                                                "Solo visualización · Cifrado E2EE"
-                                            }),
-                                    ),
+                                    .child(div().text_sm().font_semibold().child(self.caller_name.clone()))
+                                    .child(div().text_xs().text_color(rgb(muted)).child(if self.allow_control {
+                                        "Control total · Cifrado E2EE · Fondo optimizado"
+                                    } else {
+                                        "Solo visualización · Cifrado E2EE"
+                                    })),
                             ),
                     )
                     .when(!self.last_toast.is_empty(), |b| {
-                        b.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0x16A34A))
-                                .child(self.last_toast.clone()),
-                        )
+                        b.child(div().text_xs().text_color(rgb(0x16A34A)).child(self.last_toast.clone()))
                     }),
             )
             .when(self.chat_open, |b| {
@@ -598,12 +566,7 @@ impl Render for FloatingSessionPanel {
                                 .flex_col()
                                 .gap_1()
                                 .when(self.messages.is_empty(), |m| {
-                                    m.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(rgb(muted))
-                                            .child("Sin mensajes todavía…"),
-                                    )
+                                    m.child(div().text_xs().text_color(rgb(muted)).child("Sin mensajes todavía…"))
                                 })
                                 .children(self.messages.iter().map(|m| {
                                     div()
