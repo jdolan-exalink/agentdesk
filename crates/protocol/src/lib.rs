@@ -938,6 +938,10 @@ pub struct AiChatRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Qué diagnóstico pedirle al equipo cuando `include_diagnostics`:
+    /// "all" (por defecto) o "logs" (errores/advertencias para análisis con IA).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

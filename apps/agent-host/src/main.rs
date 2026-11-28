@@ -839,6 +839,7 @@ fn run_diagnostic_sync(
         "resources" => (true, agentdesk_rmm::collect_hardware_resources(), None, None),
         "services" => (true, agentdesk_rmm::collect_services(), None, None),
         "events" => (true, agentdesk_rmm::collect_recent_events(), None, None),
+        "logs" => (true, agentdesk_rmm::collect_logs(), None, None),
         "screenshot" => {
             let mut cap = WindowsCapturer::new();
             match cap.capture_rgba().and_then(|raw| encode_frame(&raw, FrameEncoding::Jpeg, 65)) {

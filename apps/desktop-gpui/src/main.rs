@@ -3839,12 +3839,47 @@ impl Client {
         if prompt.is_empty() || self.ai_busy {
             return;
         }
+        self.ai_prompt = cx.new(|cx| InputState::new(window, cx).placeholder("Preguntá sobre un equipo o un problema…"));
+        self.bind_ai_prompt_enter(&self.ai_prompt, window, cx);
+        let _ = auth;
+        self.send_ai_chat(prompt, None, cx);
+    }
+
+    /// Pide a la IA que lea los logs del equipo (errores, servicios caídos,
+    /// eventos críticos) y explique los problemas con su solución.
+    pub fn analyze_logs_with_ai(&mut self, device_id: Uuid, cx: &mut Context<Self>) {
+        if self.auth.is_none() {
+            self.login_open = true;
+            cx.notify();
+            return;
+        }
+        self.show_ai = true;
+        if !self.is_ai_connected() {
+            self.ai_status = "Conectá un proveedor de IA para analizar los logs.".into();
+            self.open_ai_config(cx);
+            return;
+        }
+        if let Some(i) = self.devices.iter().position(|d| d.id == device_id) {
+            if self.ai_device_idx != i + 1 {
+                self.ai_device_idx = i + 1;
+                self.start_new_ai_session(cx);
+                self.load_ai_chat_sessions(cx);
+            }
+        }
+        if self.ai_busy {
+            return;
+        }
+        self.send_ai_chat(LOGS_ANALYSIS_PROMPT.to_string(), Some("logs"), cx);
+    }
+
+    fn send_ai_chat(&mut self, prompt: String, diagnostic_kind: Option<&'static str>, cx: &mut Context<Self>) {
+        let Some(auth) = &self.auth else { return };
         let device_id = self
             .ai_device_idx
             .checked_sub(1)
             .and_then(|i| self.devices.get(i))
             .map(|d| d.id);
-        let include_diagnostics = self.ai_include_diag && device_id.is_some();
+        let include_diagnostics = (self.ai_include_diag || diagnostic_kind.is_some()) && device_id.is_some();
         let active_model = if self.ai_chat_model.trim().is_empty() {
             self.ai_selected_model.clone()
         } else {
@@ -3858,9 +3893,10 @@ impl Client {
         let chat_session_id = self.ai_chat_session_id;
         let base = self.base_url(cx);
         let tok = auth.token.clone();
-        self.ai_prompt = cx.new(|cx| InputState::new(window, cx).placeholder("Preguntá sobre un equipo o un problema…"));
-        self.bind_ai_prompt_enter(&self.ai_prompt, window, cx);
         self.ai_busy = true;
+        if diagnostic_kind == Some("logs") {
+            self.ai_status = "Leyendo los logs del equipo y analizando con IA…".into();
+        }
         self.ai_reply.clear();
         cx.notify();
         let prompt_sent = prompt.clone();
@@ -3869,7 +3905,7 @@ impl Client {
                 .background_executor()
                 .spawn(async move {
                     let r = reqwest::blocking::Client::builder()
-                        .timeout(Duration::from_secs(90))
+                        .timeout(Duration::from_secs(150))
                         .build()
                         .map_err(|e| e.to_string())?
                         .post(format!("{base}/api/v1/ai/chat"))
@@ -3883,6 +3919,7 @@ impl Client {
                             chat_session_id,
                             model: if active_model.is_empty() { None } else { Some(active_model) },
                             reasoning_effort: if active_effort.is_empty() { None } else { Some(active_effort) },
+                            diagnostic_kind: diagnostic_kind.map(str::to_string),
                         })
                         .send()
                         .map_err(|e| e.to_string())?;
@@ -5966,6 +6003,9 @@ fn ws_url_base(base: &str) -> String {
 
 /// Encabezado de página: el título ya está en la barra superior, así que aquí
 /// solo queda la descripción breve (o nada).
+/// Pedido fijo del botón "Analizar logs con IA".
+pub const LOGS_ANALYSIS_PROMPT: &str = "Analizá los logs de este equipo (errores y advertencias recientes, servicios automáticos detenidos, eventos críticos, cierres inesperados de aplicaciones y uso de disco). Listá los problemas reales ordenados por gravedad; para cada uno: qué pasa, causa probable y cómo resolverlo paso a paso. Ignorá el ruido conocido que no afecta al usuario. Si todo está bien, decilo en una línea.";
+
 pub fn page_heading(_title: &'static str, subtitle: &'static str, p: Palette) -> Div {
     div()
         .flex()

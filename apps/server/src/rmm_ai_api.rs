@@ -1705,6 +1705,10 @@ pub async fn ai_chat(
     Json(req): Json<AiChatRequest>,
 ) -> Result<Json<AiChatResponse>, ApiError> {
     let mut cfg = load_org_ai_config(&state.pool, auth.user.organization_id).await?;
+    let diag_kind = match req.diagnostic_kind.as_deref().map(str::trim) {
+        Some("logs") => "logs".to_string(),
+        _ => "all".to_string(),
+    };
     let mut diag_snapshot = None;
     let mut screenshot_b64 = None;
     let mut ticket_context = None;
@@ -1805,10 +1809,13 @@ pub async fn ai_chat(
             .await?;
         }
         if req.include_diagnostics {
-            if let Ok(val) = dispatch_agent_rpc(&state, auth.user.organization_id, did, 18, |rid| {
+            let kind = diag_kind.clone();
+            // Juntar logs en Windows puede tardar (Visor de eventos): más margen.
+            let timeout = if kind == "logs" { 55 } else { 18 };
+            if let Ok(val) = dispatch_agent_rpc(&state, auth.user.organization_id, did, timeout, |rid| {
                 ServerToAgentMessage::RunDiagnostic {
                     request_id: rid,
-                    kind: "all".into(),
+                    kind: kind.clone(),
                 }
             })
             .await
@@ -1841,7 +1848,14 @@ pub async fn ai_chat(
         .as_ref()
         .map(|d| serde_json::to_string_pretty(d).unwrap_or_default())
     {
-        context_sections.push(format!("=== DIAGNÓSTICO DEL EQUIPO ===\n{diagnostics}"));
+        if diag_kind == "logs" {
+            context_sections.push(format!(
+                "=== LOGS DEL EQUIPO (errores y advertencias recientes, agrupados) ===
+{diagnostics}"
+            ));
+        } else {
+            context_sections.push(format!("=== DIAGNÓSTICO DEL EQUIPO ===\n{diagnostics}"));
+        }
     }
     let machine_context = (!context_sections.is_empty()).then(|| context_sections.join("\n\n"));
 

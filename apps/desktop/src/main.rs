@@ -2379,6 +2379,7 @@ fn run_local_diagnostic(kind: &str) -> (bool, serde_json::Value, Option<String>,
         ),
         "services" => (true, agentdesk_rmm::collect_services(), None, None),
         "events" => (true, agentdesk_rmm::collect_recent_events(), None, None),
+        "logs" => (true, agentdesk_rmm::collect_logs(), None, None),
         "screenshot" => {
             let mut cap = WindowsCapturer::new();
             match cap

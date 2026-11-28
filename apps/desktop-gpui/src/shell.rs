@@ -2525,6 +2525,11 @@ impl Client {
                         },
                     )),
                 );
+                body = body.child(
+                    ghost_btn("drawer-ai-logs", Some(IconName::Sparkles), "Analizar logs con IA", p)
+                        .tooltip(tip("La IA lee errores, servicios caídos y eventos críticos y propone soluciones"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.analyze_logs_with_ai(did, cx))),
+                );
                 if rmm_is_this && !self.rmm_diag_output.is_empty() {
                     body = body.child(
                         div()

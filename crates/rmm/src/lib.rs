@@ -35,7 +35,12 @@ pub fn redact_sensitive_text(input: &str) -> String {
         let mut rewritten = line.to_string();
 
         for prefix in ["bearer ", "gho_", "ghp_", "sk-proj-", "sk-"] {
-            if let Some(pos) = rewritten.to_lowercase().find(prefix) {
+            // Solo al inicio de una palabra: "agentdesk-server" no es una clave "sk-".
+            let low = rewritten.to_lowercase();
+            let found = low.match_indices(prefix).map(|(i, _)| i).find(|&i| {
+                i == 0 || !low[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            });
+            if let Some(pos) = found {
                 let tail_start = pos + prefix.len();
                 let mut end = tail_start;
                 for ch in rewritten[tail_start..].chars() {
@@ -315,6 +320,103 @@ $events = Get-WinEvent -FilterHashtable @{ LogName = 'System','Application'; Lev
     }
 }
 
+/// Logs para el análisis con IA: errores y advertencias recientes del sistema,
+/// servicios caídos y eventos críticos (cortes, pantallazos, disco). Ya viene
+/// redactado. En Windows usa el Visor de eventos; en Linux journalctl/systemd;
+/// en macOS `log show`.
+pub fn collect_logs() -> serde_json::Value {
+    #[cfg(windows)]
+    let raw = {
+        let ps = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$since = (Get-Date).AddHours(-48)
+function Short($m) { $t = ($m -replace '\s+', ' ').Trim(); if ($t.Length -gt 300) { $t.Substring(0,300) } else { $t } }
+$ev = Get-WinEvent -FilterHashtable @{ LogName = 'System','Application'; Level = 1,2,3; StartTime = $since } -MaxEvents 400 -ErrorAction SilentlyContinue
+$groups = $ev | Group-Object { "$($_.LogName)|$($_.ProviderName)|$($_.Id)" } | Sort-Object Count -Descending | Select-Object -First 40 | ForEach-Object {
+  $f = $_.Group | Select-Object -First 1
+  [ordered]@{ log = $f.LogName; level = $f.LevelDisplayName; provider = $f.ProviderName; id = $f.Id; count = $_.Count;
+              last = $f.TimeCreated.ToString('s'); message = (Short $f.Message) }
+}
+$critIds = @{ 'Microsoft-Windows-Kernel-Power' = @(41); 'BugCheck' = @(1001); 'disk' = @(7, 51, 153); 'Ntfs' = @(55, 98); 'Microsoft-Windows-WHEA-Logger' = @(1, 17, 18, 19); 'EventLog' = @(6008) }
+$crit = $ev | Where-Object { $critIds.ContainsKey($_.ProviderName) -and $critIds[$_.ProviderName] -contains $_.Id } | Select-Object -First 15 | ForEach-Object {
+  [ordered]@{ time = $_.TimeCreated.ToString('s'); provider = $_.ProviderName; id = $_.Id; message = (Short $_.Message) }
+}
+$crashes = $ev | Where-Object { $_.ProviderName -in @('Application Error','Application Hang','Windows Error Reporting') } | Select-Object -First 12 | ForEach-Object {
+  [ordered]@{ time = $_.TimeCreated.ToString('s'); provider = $_.ProviderName; id = $_.Id; message = (Short $_.Message) }
+}
+$stopped = Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State!='Running'" -ErrorAction SilentlyContinue | Select-Object -First 15 | ForEach-Object { [ordered]@{ name = $_.Name; display = $_.DisplayName; state = $_.State; exit_code = $_.ExitCode } }
+$os = Get-CimInstance Win32_OperatingSystem
+$disks = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object { [ordered]@{ drive = $_.DeviceID; free_pct = if ($_.Size) { [math]::Round($_.FreeSpace / $_.Size * 100, 1) } else { 0 } } }
+[ordered]@{
+  os = "$($os.Caption) $($os.Version)"
+  uptime_hours = [math]::Round(((Get-Date) - $os.LastBootUpTime).TotalHours, 1)
+  window_hours = 48
+  total_errors_warnings = @($ev).Count
+  top_event_groups = @($groups)
+  critical_events = @($crit)
+  app_crashes = @($crashes)
+  stopped_auto_services = @($stopped)
+  disks = @($disks)
+} | ConvertTo-Json -Depth 5 -Compress
+"#;
+        let res = execute_shell_command("powershell", ps, 45);
+        if res.ok {
+            serde_json::from_str::<serde_json::Value>(res.stdout.trim())
+                .unwrap_or_else(|_| json!({ "raw": res.stdout.trim() }))
+        } else {
+            json!({ "error": res.stderr, "exit_code": res.exit_code })
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let raw = {
+        let run = |cmd: &str| {
+            let r = execute_shell_command("sh", cmd, 20);
+            if r.stdout.trim().is_empty() { r.stderr } else { r.stdout }
+        };
+        json!({
+            "os": run(". /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || uname -sr").trim(),
+            "kernel": run("uname -r").trim(),
+            "uptime": run("uptime").trim(),
+            "window_hours": 48,
+            "journal_errors_warnings": run("journalctl -p warning --since '48 hours ago' -n 200 --no-pager -o short-iso 2>&1 | tail -n 200"),
+            "failed_units": run("systemctl --failed --no-legend --no-pager 2>&1"),
+            "kernel_errors": run("(dmesg --level=emerg,alert,crit,err,warn -T 2>/dev/null || journalctl -k -p warning -n 60 --no-pager 2>&1) | tail -n 60"),
+            "disk_usage": run("df -hP -x tmpfs -x devtmpfs -x squashfs -x overlay 2>&1"),
+            "memory": run("free -m 2>&1"),
+            "oom_kills": run("journalctl -k --since '7 days ago' --no-pager 2>/dev/null | grep -i 'out of memory' | tail -n 10"),
+            "auth_failures": run("journalctl --since '48 hours ago' --no-pager 2>/dev/null | grep -iE 'failed password|authentication failure|invalid user' | tail -n 20"),
+        })
+    };
+    #[cfg(target_os = "macos")]
+    let raw = {
+        let run = |cmd: &str| execute_shell_command("sh", cmd, 30).stdout;
+        json!({
+            "os": run("sw_vers 2>&1").trim(),
+            "uptime": run("uptime").trim(),
+            "window_hours": 2,
+            "errors": run("log show --last 2h --style compact --predicate 'messageType == error OR messageType == fault' 2>/dev/null | tail -n 200"),
+            "disk_usage": run("df -h 2>&1"),
+        })
+    };
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let raw = json!({ "os": std::env::consts::OS, "error": "logs no soportados en este sistema" });
+
+    redact_json(raw)
+}
+
+/// Redacta cada texto de un JSON por separado (redactar el JSON serializado
+/// entero puede romperlo y terminar enviando el original).
+pub fn redact_json(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => serde_json::Value::String(redact_sensitive_text(&s)),
+        serde_json::Value::Array(a) => serde_json::Value::Array(a.into_iter().map(redact_json).collect()),
+        serde_json::Value::Object(o) => {
+            serde_json::Value::Object(o.into_iter().map(|(k, v)| (k, redact_json(v))).collect())
+        }
+        other => other,
+    }
+}
+
 pub fn collect_hardware_resources() -> serde_json::Value {
     #[cfg(windows)]
     {
@@ -522,5 +624,30 @@ mod tests {
         assert!(hw.get("cpu").is_some());
         assert!(hw.get("ram").and_then(|r| r.get("total_gb")).and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
         assert!(hw.get("disks").and_then(|d| d.as_array()).map(|a| !a.is_empty()).unwrap_or(false));
+    }
+}
+
+#[cfg(test)]
+mod logs_tests {
+    use super::*;
+
+    #[test]
+    fn redact_json_keeps_structure() {
+        let v = json!({ "a": ["login ok", "password: hunter2"], "b": { "c": "Bearer abcdefghijkl" }, "n": 3 });
+        let r = redact_json(v);
+        assert_eq!(r["n"], 3);
+        assert!(!r.to_string().contains("hunter2"));
+        assert!(!r.to_string().contains("abcdefghijkl"));
+        assert_eq!(r["a"][0], "login ok");
+        assert_eq!(redact_sensitive_text("agentdesk-server.exe"), "agentdesk-server.exe");
+        assert!(redact_sensitive_text("key sk-abcdef123456").contains("[REDACTED_TOKEN]"));
+    }
+
+    #[test]
+    #[ignore]
+    fn collect_logs_runs() {
+        let v = collect_logs();
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+        assert!(v.get("error").is_none());
     }
 }

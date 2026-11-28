@@ -620,6 +620,15 @@ impl Client {
                     cx.notify();
                 })),
             )
+            .when_some(
+                self.ai_device_idx.checked_sub(1).and_then(|i| self.devices.get(i)).map(|d| d.id),
+                |d, did| {
+                    d.child(
+                        icon_btn_sm("chat-ai-logs", IconName::ScrollText, "Analizar logs del equipo con IA", false, p)
+                            .on_click(cx.listener(move |this, _, _, cx| this.analyze_logs_with_ai(did, cx))),
+                    )
+                },
+            )
             .child(
                 icon_btn_sm("chat-open-cfg", IconName::Settings2, "Configuración IA", false, p)
                     .on_click(cx.listener(|this, _, _, cx| this.open_ai_config(cx))),
