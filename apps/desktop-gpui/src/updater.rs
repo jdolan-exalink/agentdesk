@@ -533,7 +533,7 @@ impl Client {
                 .items_center()
                 .gap_3()
                 .child(Icon::new(icon).size(px(18.)).text_color(rgb(color)))
-                .child(div().flex_1().text_sm().child(status))
+                .child(div().flex_1().min_w_0().text_sm().child(status))
                 .when(!busy, |d| {
                     d.child(
                         icon_btn("upd-check", IconName::RefreshCw, "Buscar actualizaciones", false, p)
@@ -683,6 +683,7 @@ impl Client {
                 .px_6()
                 .pb_4()
                 .text_sm()
+                .whitespace_normal()
                 .text_color(rgb(p.danger))
                 .child(e.clone())
                 .into_any_element(),
@@ -701,7 +702,8 @@ impl Client {
                 .mx_6()
                 .mb_4()
                 .p_4()
-                .max_h(px(260.))
+                .max_h(px(320.))
+                .min_w_0()
                 .overflow_y_scrollbar()
                 .rounded(px(10.))
                 .border_1()
@@ -796,7 +798,8 @@ impl Client {
                     div()
                         .id("upd-pop-card")
                         .relative()
-                        .w(px(460.))
+                        .w(px(540.))
+                        .max_w(relative(0.92))
                         .flex()
                         .flex_col()
                         .rounded(px(16.))
@@ -852,8 +855,9 @@ fn changelog_view(info: &UpdateInfo, p: Palette) -> Div {
                     .flex()
                     .gap_2()
                     .text_sm()
-                    .child(div().text_color(rgb(p.accent)).child("•"))
-                    .child(div().flex_1().child(item.clone())),
+                    .child(div().flex_none().text_color(rgb(p.accent)).child("•"))
+                    // min_w_0: sin esto el texto no se ajusta al ancho y queda cortado.
+                    .child(div().flex_1().min_w_0().whitespace_normal().child(item.clone())),
             );
         }
         list = list.child(block);

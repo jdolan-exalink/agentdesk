@@ -112,10 +112,11 @@ fn dock_hwnd_bottom_right(hwnd_val: Option<isize>, w: i32, h: i32, flush_edge: b
     let scale = if scale > 0.5 { scale } else { 1.0 };
     let (w, h) = ((w as f32 * scale).round() as i32, (h as f32 * scale).round() as i32);
     let (_, _, right, bottom) = work_area_rect();
-    let margin_x = if flush_edge { 0 } else { (14.0 * scale) as i32 };
-    let margin_y = if flush_edge { (96.0 * scale) as i32 } else { (16.0 * scale) as i32 };
-    let x = (right - w - margin_x).max(0);
-    let y = (bottom - h - margin_y).max(0);
+    // Pestaña y panel van pegados a la esquina: borde derecho de la pantalla y justo
+    // encima de la barra de tareas, sin espacio.
+    let _ = flush_edge;
+    let x = (right - w).max(0);
+    let y = (bottom - h).max(0);
     unsafe {
         let _ = SetWindowPos(
             HWND(val as *mut _),
@@ -173,8 +174,8 @@ impl FloatingSessionPanel {
     pub fn open(launch: FloatingPanelLaunch, cx: &mut App) {
         let (_, _, right, bottom) = work_area_rect();
         let (w, h) = (PANEL_W as f32, PANEL_H as f32);
-        let x = ((right as f32) - w - 14.0).max(0.0);
-        let y = ((bottom as f32) - h - 16.0).max(0.0);
+        let x = ((right as f32) - w).max(0.0);
+        let y = ((bottom as f32) - h).max(0.0);
 
         let bounds = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
         let _ = open_window(
@@ -455,9 +456,10 @@ impl Render for FloatingSessionPanel {
                 .gap(px(9.))
                 .pl(px(10.))
                 .pr(px(8.))
-                .rounded_l(px(16.))
+                .rounded_tl(px(16.))
                 .border_1()
                 .border_r_0()
+                .border_b_0()
                 .border_color(rgba(0xFFFFFF40))
                 .bg(linear_gradient(
                     135.,
@@ -887,7 +889,8 @@ impl Render for FloatingSessionPanel {
             .size_full()
             .flex()
             .flex_col()
-            .rounded(px(14.))
+            // Pegado a la esquina inferior derecha: solo se redondea la esquina libre.
+            .rounded_tl(px(14.))
             .overflow_hidden()
             .border_1()
             .border_color(rgb(p.border))

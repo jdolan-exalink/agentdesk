@@ -1536,7 +1536,8 @@ pub async fn create_session(
         }
     }
     let dev_row = sqlx::query(
-        "SELECT id, ed25519_pubkey, status FROM devices WHERE id = $1 AND organization_id = $2",
+        "SELECT id, ed25519_pubkey, status, public_code, access_password_hash, personal_password_hash
+         FROM devices WHERE id = $1 AND organization_id = $2",
     )
     .bind(req.device_id)
     .bind(auth.user.organization_id)
@@ -1545,6 +1546,33 @@ pub async fn create_session(
     .ok_or_else(|| ApiError::not_found("device not found in organization"))?;
 
     let device_pubkey: String = dev_row.get("ed25519_pubkey");
+
+    // Conectar / Control remoto desde la agenda exige la contraseña del equipo (o un token
+    // de reconexión emitido tras ingresarla), igual que la conexión por ID.
+    let pw = req.device_password.as_deref().map(str::trim).unwrap_or("");
+    let reconnect_tok = req
+        .reconnect_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if pw.is_empty() && reconnect_tok.is_none() {
+        return Err(ApiError::unauthorized("device_password_required"));
+    }
+    let public_code: String = dev_row.get("public_code");
+    let norm = normalize_connection_id(&public_code);
+    connect_rate_check(&state, &norm)?;
+    verify_device_secret(
+        &state,
+        req.device_id,
+        &norm,
+        dev_row.get("access_password_hash"),
+        dev_row.get("personal_password_hash"),
+        pw,
+        reconnect_tok,
+    )
+    .await?;
+    let (reconnect_token, reconnect_expires_at) =
+        issue_reconnect_grant(&state, req.device_id, &auth.user.display_name).await;
 
     let session_id = Uuid::new_v4();
     let host_relay_token = generate_high_entropy_token();
@@ -1623,6 +1651,8 @@ pub async fn create_session(
         viewer_relay_token,
         relay_ws_path,
         device_pubkey,
+        reconnect_token,
+        reconnect_expires_at,
     }))
 }
 
@@ -1983,6 +2013,113 @@ fn connect_rate_fail(state: &AppState, norm_id: &str) {
     entry.0 += 1;
 }
 
+/// Verifica la contraseña del equipo (la aleatoria de un solo uso o la personal) o un token
+/// de reconexión vigente. Lo comparten la conexión por ID y las sesiones gestionadas desde
+/// la agenda/lista de equipos: un técnico autenticado tampoco entra sin la contraseña.
+async fn verify_device_secret(
+    state: &AppState,
+    device_id: Uuid,
+    norm: &str,
+    access_hash: Option<String>,
+    personal_hash: Option<String>,
+    raw_pw: &str,
+    reconnect_tok: Option<&str>,
+) -> Result<(), ApiError> {
+    let mut authenticated = false;
+    if !raw_pw.is_empty() {
+        // Argon2 is deliberately slow: run it off the async workers and stop at the first match.
+        let pw = raw_pw.to_string();
+        let access_for_check = access_hash.clone();
+        let matched = tokio::task::spawn_blocking(move || {
+            if access_for_check
+                .as_deref()
+                .is_some_and(|h| verify_password(&pw, h).unwrap_or(false))
+            {
+                Some(PasswordKind::Access)
+            } else if personal_hash
+                .as_deref()
+                .is_some_and(|h| verify_password(&pw, h).unwrap_or(false))
+            {
+                Some(PasswordKind::Personal)
+            } else {
+                None
+            }
+        })
+        .await
+        .unwrap_or(None);
+        if matched == Some(PasswordKind::Access) {
+            // The random access password is single-use: burn it now, atomically, so it can't be
+            // reused (or raced by a second caller). The host shows a fresh one when the session
+            // ends; until then nobody can get in with a random password.
+            let burned = sqlx::query(
+                "UPDATE devices SET access_password_hash = NULL
+                 WHERE id = $1 AND access_password_hash = $2",
+            )
+            .bind(device_id)
+            .bind(access_hash.as_deref())
+            .execute(&state.pool)
+            .await?;
+            authenticated = burned.rows_affected() == 1;
+        } else {
+            authenticated = matched.is_some();
+        }
+        if !authenticated {
+            connect_rate_fail(state, norm);
+        }
+    } else if let Some(tok) = reconnect_tok {
+        let thash = sha256_hex(tok.as_bytes());
+        let valid: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM direct_reconnect_grants
+             WHERE device_id = $1 AND token_hash = $2 AND expires_at > now()",
+        )
+        .bind(device_id)
+        .bind(&thash)
+        .fetch_optional(&state.pool)
+        .await?;
+        authenticated = valid.is_some();
+        if !authenticated {
+            connect_rate_fail(state, norm);
+            return Err(ApiError::unauthorized(
+                "La ventana de reconexión de 1 hora expiró. Ingresá la contraseña.",
+            ));
+        }
+    }
+    if !authenticated {
+        return Err(ApiError::unauthorized("ID o contraseña incorrectos"));
+    }
+    Ok(())
+}
+
+/// Emite un token de reconexión de 1 hora (se guarda solo el hash).
+async fn issue_reconnect_grant(
+    state: &AppState,
+    device_id: Uuid,
+    caller_label: &str,
+) -> (Option<String>, Option<chrono::DateTime<Utc>>) {
+    let _ = sqlx::query("DELETE FROM direct_reconnect_grants WHERE expires_at < now()")
+        .execute(&state.pool)
+        .await;
+    let token = generate_high_entropy_token();
+    let expires_at = Utc::now() + Duration::hours(1);
+    let ok = sqlx::query(
+        "INSERT INTO direct_reconnect_grants (id, device_id, token_hash, caller_label, expires_at)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(device_id)
+    .bind(sha256_hex(token.as_bytes()))
+    .bind(caller_label)
+    .bind(expires_at)
+    .execute(&state.pool)
+    .await
+    .is_ok();
+    if ok {
+        (Some(token), Some(expires_at))
+    } else {
+        (None, None)
+    }
+}
+
 pub async fn connect_by_id(
     State(state): State<AppState>,
     Json(req): Json<DirectConnectRequest>,
@@ -2033,72 +2170,18 @@ pub async fn connect_by_id(
     }
     .ok_or_else(|| ApiError::conflict("El equipo destino no está conectado al servidor"))?;
 
-    let mut authenticated = false;
-    if !raw_pw.is_empty() {
-        let access_hash: Option<String> = row.get("access_password_hash");
-        let personal_hash: Option<String> = row.get("personal_password_hash");
-        // Argon2 is deliberately slow: run it off the async workers and stop at the first match
-        // (it used to always hash twice on the request path).
-        let pw = raw_pw.to_string();
-        let access_for_check = access_hash.clone();
-        let matched = tokio::task::spawn_blocking(move || {
-            if access_for_check
-                .as_deref()
-                .is_some_and(|h| verify_password(&pw, h).unwrap_or(false))
-            {
-                Some(PasswordKind::Access)
-            } else if personal_hash
-                .as_deref()
-                .is_some_and(|h| verify_password(&pw, h).unwrap_or(false))
-            {
-                Some(PasswordKind::Personal)
-            } else {
-                None
-            }
-        })
-        .await
-        .unwrap_or(None);
-        if matched == Some(PasswordKind::Access) {
-            // The random access password is single-use: burn it now, atomically, so it can't be
-            // reused (or raced by a second caller). The host shows a fresh one when the session
-            // ends; until then nobody can get in with a random password.
-            let burned = sqlx::query(
-                "UPDATE devices SET access_password_hash = NULL
-                 WHERE id = $1 AND access_password_hash = $2",
-            )
-            .bind(device_id)
-            .bind(access_hash.as_deref())
-            .execute(&state.pool)
-            .await?;
-            authenticated = burned.rows_affected() == 1;
-        } else {
-            authenticated = matched.is_some();
-        }
-        if !authenticated {
-            connect_rate_fail(&state, &norm);
-        }
-    } else if let Some(tok) = reconnect_tok {
-        let thash = sha256_hex(tok.as_bytes());
-        let valid: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM direct_reconnect_grants
-             WHERE device_id = $1 AND token_hash = $2 AND expires_at > now()",
-        )
-        .bind(device_id)
-        .bind(&thash)
-        .fetch_optional(&state.pool)
-        .await?;
-        authenticated = valid.is_some();
-        if !authenticated {
-            connect_rate_fail(&state, &norm);
-            return Err(ApiError::unauthorized(
-                "La ventana de reconexión de 1 hora expiró. Ingresá la contraseña.",
-            ));
-        }
-    }
-
-    if !authenticated {
-        return Err(ApiError::unauthorized("ID o contraseña incorrectos"));
-    }
+    let access_hash: Option<String> = row.get("access_password_hash");
+    let personal_hash: Option<String> = row.get("personal_password_hash");
+    verify_device_secret(
+        &state,
+        device_id,
+        &norm,
+        access_hash,
+        personal_hash,
+        raw_pw,
+        reconnect_tok,
+    )
+    .await?;
 
     let session_id = Uuid::new_v4();
     let host_relay_token = generate_high_entropy_token();
@@ -2127,23 +2210,8 @@ pub async fn connect_by_id(
     .await?;
 
     // Emitir token efímero de 1 hora para reconexiones rápidas / Reboot & Reconnect sin guardar contraseñas en disco
-    let _ = sqlx::query("DELETE FROM direct_reconnect_grants WHERE expires_at < now()")
-        .execute(&state.pool)
-        .await;
-    let fresh_reconnect_token = generate_high_entropy_token();
-    let fresh_reconnect_hash = sha256_hex(fresh_reconnect_token.as_bytes());
-    let reconnect_expires_at = Utc::now() + Duration::hours(1);
-    let _ = sqlx::query(
-        "INSERT INTO direct_reconnect_grants (id, device_id, token_hash, caller_label, expires_at)
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(device_id)
-    .bind(&fresh_reconnect_hash)
-    .bind(&caller_label)
-    .bind(reconnect_expires_at)
-    .execute(&state.pool)
-    .await;
+    let (fresh_reconnect_token, fresh_reconnect_expires) =
+        issue_reconnect_grant(&state, device_id, &caller_label).await;
 
     let relay_ws_path = format!("/ws/relay/{session_id}");
     tracing::info!(
@@ -2192,8 +2260,8 @@ pub async fn connect_by_id(
         target_hostname,
         target_connection_id,
         device_pubkey,
-        reconnect_token: Some(fresh_reconnect_token),
-        reconnect_expires_at: Some(reconnect_expires_at),
+        reconnect_token: fresh_reconnect_token,
+        reconnect_expires_at: fresh_reconnect_expires,
     }))
 }
 

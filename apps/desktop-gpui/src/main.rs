@@ -371,6 +371,17 @@ pub struct ConnectAuthPopup {
     pub allow_control: bool,
     pub error: Option<String>,
     pub busy: bool,
+    /// Conexión a un equipo gestionado (agenda / lista de equipos): la contraseña se envía
+    /// con la sesión gestionada en vez de la conexión por ID.
+    pub managed: Option<ManagedConnect>,
+}
+
+#[derive(Clone)]
+pub struct ManagedConnect {
+    pub device_id: Uuid,
+    pub ticket_id: Option<Uuid>,
+    pub label: String,
+    pub panel: Option<&'static str>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -388,6 +399,10 @@ pub struct Client {
     pub incoming_panel_tx: Option<Sender<PanelEvent>>,
     pub connect_auth_popup: Option<ConnectAuthPopup>,
     pub connect_auth_pw_input: Entity<InputState>,
+    /// Pide recrear (vaciar) el campo de contraseña en el próximo render.
+    pub connect_auth_reset: bool,
+    /// Tokens de reconexión (1 h) de equipos gestionados, solo en memoria.
+    pub managed_grants: std::collections::HashMap<Uuid, (String, i64)>,
     pub page: Page,
     pub dark: bool,
     pub brand_logo: Arc<RenderImage>,
@@ -647,6 +662,8 @@ impl Client {
             main_hwnd: None,
             incoming_panel_tx: None,
             connect_auth_popup: None,
+            connect_auth_reset: false,
+            managed_grants: Default::default(),
             connect_auth_pw_input: mk(window, cx, "Contraseña del equipo remoto", "", true),
             page: Page::Home,
             dark,
@@ -1496,6 +1513,7 @@ impl Client {
                             allow_control,
                             error: None,
                             busy: false,
+                            managed: None,
                         });
                     }
                     Err(e) => {
@@ -1527,7 +1545,11 @@ impl Client {
         pop.busy = true;
         pop.error = None;
         self.connect_auth_popup = Some(pop.clone());
-        self.connect_direct(pop.connection_id, pw, None, pop.allow_control, cx);
+        if let Some(m) = pop.managed {
+            self.create_managed_session(m, pop.allow_control, Some(pw), None, cx);
+        } else {
+            self.connect_direct(pop.connection_id, pw, None, pop.allow_control, cx);
+        }
     }
 
     pub fn handle_search_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1733,6 +1755,56 @@ impl Client {
             cx.notify();
             return;
         }
+        if self.auth.is_none() {
+            self.login_open = true;
+            cx.notify();
+            return;
+        }
+        let m = ManagedConnect { device_id, ticket_id, label, panel: initial_panel };
+        // Con un token de reconexión vigente (se ingresó la contraseña hace < 1 h) no se
+        // vuelve a pedir; si no, la contraseña del equipo es obligatoria.
+        let now = now_unix();
+        self.managed_grants.retain(|_, (_, exp)| *exp > now + 30);
+        if let Some((tok, _)) = self.managed_grants.get(&device_id).cloned() {
+            self.create_managed_session(m, allow_control, None, Some(tok), cx);
+        } else {
+            self.ask_managed_password(m, allow_control, None, cx);
+        }
+    }
+
+    fn ask_managed_password(
+        &mut self,
+        m: ManagedConnect,
+        allow_control: bool,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let code = self
+            .devices
+            .iter()
+            .find(|d| d.id == m.device_id)
+            .map(|d| d.public_code.clone())
+            .unwrap_or_default();
+        self.connect_auth_reset = true;
+        self.connect_auth_popup = Some(ConnectAuthPopup {
+            connection_id: code,
+            hostname: m.label.clone(),
+            allow_control,
+            error,
+            busy: false,
+            managed: Some(m),
+        });
+        cx.notify();
+    }
+
+    fn create_managed_session(
+        &mut self,
+        m: ManagedConnect,
+        allow_control: bool,
+        device_password: Option<String>,
+        reconnect_token: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(auth) = &self.auth else {
             self.login_open = true;
             cx.notify();
@@ -1740,6 +1812,8 @@ impl Client {
         };
         let base = self.base_url(cx);
         let token = auth.token.clone();
+        let used_token = reconnect_token.is_some();
+        let ManagedConnect { device_id, ticket_id, label, panel: initial_panel } = m.clone();
         self.connect_status = format!("Iniciando sesión en {label}…");
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1747,9 +1821,9 @@ impl Client {
                 .background_executor()
                 .spawn(async move {
                     let r = reqwest::blocking::Client::builder()
-                        .timeout(Duration::from_secs(12))
+                        .timeout(Duration::from_secs(15))
                         .build()
-                        .map_err(|e| e.to_string())?
+                        .map_err(|e| (0u16, e.to_string()))?
                         .post(format!("{base}/api/v1/sessions"))
                         .bearer_auth(token)
                         .json(&CreateSessionRequest {
@@ -1758,19 +1832,31 @@ impl Client {
                             allow_control,
                             allow_clipboard: true,
                             allow_files: true,
+                            device_password,
+                            reconnect_token,
                         })
                         .send()
-                        .map_err(|e| e.to_string())?;
-                    if r.status().is_success() {
-                        r.json::<CreateSessionResponse>().map_err(|e| e.to_string())
+                        .map_err(|e| (0u16, e.to_string()))?;
+                    let status = r.status();
+                    if status.is_success() {
+                        r.json::<CreateSessionResponse>().map_err(|e| (0u16, e.to_string()))
                     } else {
-                        Err(format!("HTTP {}", r.status()))
+                        let body = r.text().unwrap_or_default();
+                        let msg = serde_json::from_str::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
+                            .unwrap_or_else(|| format!("HTTP {status}"));
+                        Err((status.as_u16(), msg))
                     }
                 })
                 .await;
             this.update(cx, |this, cx| {
                 match res {
                     Ok(sr) => {
+                        this.connect_auth_popup = None;
+                        if let (Some(tok), Some(exp)) = (sr.reconnect_token.clone(), sr.reconnect_expires_at) {
+                            this.managed_grants.insert(device_id, (tok, exp.timestamp()));
+                        }
                         let ws_base = ws_url_base(&this.base_url(cx));
                         let ws_url = format!(
                             "{ws_base}{}?role=viewer&token={}",
@@ -1791,7 +1877,26 @@ impl Client {
                         );
                         this.connect_status.clear();
                     }
-                    Err(e) => {
+                    Err((401, msg)) => {
+                        this.connect_status.clear();
+                        this.managed_grants.remove(&device_id);
+                        let err = if used_token || msg == "device_password_required" {
+                            None
+                        } else {
+                            Some(msg)
+                        };
+                        if let Some(pop) = this.connect_auth_popup.as_mut().filter(|p| p.managed.is_some()) {
+                            pop.busy = false;
+                            pop.error = err.or(Some("Contraseña incorrecta.".into()));
+                        } else {
+                            this.ask_managed_password(m, allow_control, err, cx);
+                        }
+                    }
+                    Err((_, e)) => {
+                        if let Some(pop) = this.connect_auth_popup.as_mut().filter(|p| p.managed.is_some()) {
+                            pop.busy = false;
+                            pop.error = Some(e.clone());
+                        }
                         this.connect_status = format!("No se pudo iniciar sesión: {e}");
                     }
                 }
@@ -4630,7 +4735,11 @@ impl Client {
                             div()
                                 .text_xs()
                                 .text_color(rgb(p.text))
-                                .child("Introducí la contraseña que aparece en el equipo de tu asociado:"),
+                                .child(if pop.managed.is_some() {
+                                    "Ingresá la contraseña del equipo (la personal o la que muestra su pantalla):"
+                                } else {
+                                    "Introducí la contraseña que aparece en el equipo de tu asociado:"
+                                }),
                         )
                         .child(Input::new(&self.connect_auth_pw_input).mask_toggle())
                         .when_some(pop.error.clone(), |b, err| {
@@ -4838,7 +4947,13 @@ impl Client {
 }
 
 impl Render for Client {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.connect_auth_reset) {
+            self.connect_auth_pw_input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Contraseña del equipo").masked(true));
+            self.bind_connect_auth_pw_enter(window, cx);
+            self.connect_auth_pw_input.update(cx, |st, cx| st.focus(window, cx));
+        }
         let p = self.palette();
         let show_ai = self.show_ai;
         let show_notif = self.show_notifications;

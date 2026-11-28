@@ -119,7 +119,6 @@ enum SidePanel {
 }
 
 pub struct RemoteSession {
-    opened_at: Instant,
     session_id: Uuid,
     label: SharedString,
     allow_control: bool,
@@ -189,6 +188,10 @@ pub struct RemoteSession {
     ai_summary_busy: bool,
     ai_summary_text: String,
     chat_log: Vec<String>,
+    /// Mensajes del usuario remoto sin leer (badge en el botón de chat).
+    chat_unread: usize,
+    /// Mantiene la barra visible y el aviso a la vista tras un mensaje entrante.
+    chat_attention_until: Option<Instant>,
     chat_input: Entity<gpui_kit::component::input::InputState>,
     file_path_input: Entity<gpui_kit::component::input::InputState>,
     file_status: String,
@@ -842,11 +845,12 @@ impl RemoteSession {
             ai_summary_busy: false,
             ai_summary_text: String::new(),
             chat_log: Vec::new(),
+            chat_unread: 0,
+            chat_attention_until: None,
             chat_input,
             file_path_input,
             file_status: String::new(),
             status_line: "Negociando túnel E2EE Noise_XX…".into(),
-            opened_at: Instant::now(),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             focus_handle,
             last_mouse_norm: (0.0, 0.0),
@@ -888,6 +892,19 @@ impl RemoteSession {
                     if sender == "AgentDesk" {
                         self.status_line = text.clone();
                         self.ui.last_activity = Instant::now();
+                    } else {
+                        // Mensaje del usuario remoto: mostrar la barra, el aviso y
+                        // el badge; si la ventana no está al frente, hacerla titilar.
+                        if self.side_panel != SidePanel::Chat {
+                            self.chat_unread += 1;
+                        }
+                        let preview: String = text.chars().take(90).collect();
+                        self.status_line = format!("💬 {sender}: {preview}");
+                        self.ui.last_activity = Instant::now();
+                        self.chat_attention_until = Some(Instant::now() + Duration::from_secs(10));
+                        if !window.is_window_active() {
+                            flash_window(window);
+                        }
                     }
                     self.chat_log.push(format!("{sender}: {text}"));
                 }
@@ -976,10 +993,8 @@ impl RemoteSession {
             self.frame_dims = (w, h);
             self.last_bgra_frame = Some((w, h, bgra.clone()));
             if self.status_line.starts_with("Negociando") {
-                self.status_line = format!(
-                    "Sesión E2EE activa · primera imagen en {:.1} s",
-                    self.opened_at.elapsed().as_secs_f32()
-                );
+                // Sin cartel "Sesión E2EE activa": la imagen ya lo dice.
+                self.status_line.clear();
             }
             if let Some(buf) = image::RgbaImage::from_raw(w, h, bgra) {
                 let next_img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
@@ -2513,6 +2528,11 @@ impl RemoteSession {
         self.ui.pop.is_some()
             || self.current_frame.is_none()
             || self.ui.last_activity.elapsed() < Duration::from_millis(2500)
+            || self.chat_attention_active()
+    }
+
+    fn chat_attention_active(&self) -> bool {
+        self.chat_attention_until.is_some_and(|t| Instant::now() < t)
     }
 
     fn apply_quality_preset(&mut self, preset: u8) {
@@ -2542,6 +2562,10 @@ impl RemoteSession {
 
     fn toggle_side(&mut self, panel: SidePanel) {
         self.ui.pop = None;
+        if panel == SidePanel::Chat {
+            self.chat_unread = 0;
+            self.chat_attention_until = None;
+        }
         self.side_panel = if self.side_panel == panel {
             SidePanel::None
         } else {
@@ -2918,12 +2942,32 @@ impl RemoteSession {
                 )),
             )
             .child(
-                side_btn("tb-chat", IconName::MessageSquare, "Chat", SidePanel::Chat).on_click(cx.listener(
-                    |this, _, _, cx| {
+                side_btn("tb-chat", IconName::MessageSquare, "Chat", SidePanel::Chat)
+                    .relative()
+                    .when(self.chat_unread > 0, |b| {
+                        b.child(
+                            div()
+                                .absolute()
+                                .top(px(1.))
+                                .right(px(1.))
+                                .min_w(px(15.))
+                                .h(px(15.))
+                                .px(px(3.))
+                                .rounded_full()
+                                .bg(rgb(0xEF4444))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(9.))
+                                .font_semibold()
+                                .text_color(rgb(0xFFFFFF))
+                                .child(self.chat_unread.min(99).to_string()),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_side(SidePanel::Chat);
                         cx.notify();
-                    },
-                )),
+                    })),
             )
             .child(
                 icon_btn("tb-wb", IconName::PenTool, "Pizarra", self.whiteboard_active, p).on_click(cx.listener(
@@ -3181,6 +3225,8 @@ impl RemoteSession {
         use gpui_kit::component::Icon;
         let (icon, text) = if !self.file_status.is_empty() && self.side_panel != SidePanel::Files {
             (IconName::FileArchive, self.file_status.clone())
+        } else if self.chat_attention_active() && !self.status_line.is_empty() {
+            (IconName::MessageSquare, self.status_line.clone())
         } else if self.current_frame.is_some() && !self.status_line.is_empty() && self.ui.last_activity.elapsed() < Duration::from_secs(6) {
             (IconName::Info, self.status_line.clone())
         } else {
@@ -3215,3 +3261,26 @@ impl Drop for RemoteSession {
         self.finish_session(false);
     }
 }
+
+/// Hace titilar la ventana del visor en la barra de tareas (mensaje entrante).
+#[cfg(windows)]
+fn flash_window(window: &mut Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{FlashWindowEx, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
+    let info = FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd: HWND(h.hwnd.get() as *mut _),
+        dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+        uCount: 0,
+        dwTimeout: 0,
+    };
+    unsafe {
+        let _ = FlashWindowEx(&info);
+    }
+}
+
+#[cfg(not(windows))]
+fn flash_window(_window: &mut Window) {}

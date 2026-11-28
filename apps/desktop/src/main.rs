@@ -1670,6 +1670,8 @@ impl AgentDeskApp {
                     allow_control,
                     allow_clipboard: allow_control,
                     allow_files: false,
+                    device_password: None,
+                    reconnect_token: None,
                 })
                 .send()
                 .await;

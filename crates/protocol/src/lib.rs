@@ -802,6 +802,12 @@ pub struct CreateSessionRequest {
     pub allow_control: bool,
     pub allow_clipboard: bool,
     pub allow_files: bool,
+    /// Contraseña del equipo (aleatoria o personal): obligatoria salvo `reconnect_token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_password: Option<String>,
+    /// Token de reconexión de 1 hora emitido tras ingresar la contraseña.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconnect_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -824,6 +830,10 @@ pub struct CreateSessionResponse {
     pub viewer_relay_token: String,
     pub relay_ws_path: String,
     pub device_pubkey: String,
+    #[serde(default)]
+    pub reconnect_token: Option<String>,
+    #[serde(default)]
+    pub reconnect_expires_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
