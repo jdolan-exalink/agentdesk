@@ -591,6 +591,9 @@ async fn run_incoming_host_session(
     let mut control_paused = false;
 
     let whiteboard = WhiteboardOverlay::new();
+    // Flecha del técnico sobre la pantalla (opción del panel).
+    let remote_pointer = agentdesk_capture::RemotePointer::new();
+    let mut show_pointer = false;
     let mut injector = agentdesk_capture::RemoteInputInjector::new();
     if let Some(text) = injector.startup_notice() {
         let _ = tunnel
@@ -659,6 +662,12 @@ async fn run_incoming_host_session(
                     PanelCommand::ClearBoard => {
                         whiteboard.clear();
                         let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::WhiteboardClear)).await;
+                    }
+                    PanelCommand::ShowPointer(on) => {
+                        show_pointer = on;
+                        if !on {
+                            remote_pointer.hide();
+                        }
                     }
                     PanelCommand::PauseControl(paused) => {
                         control_paused = paused;
@@ -745,6 +754,7 @@ async fn run_incoming_host_session(
                                 voice_player.get_or_insert_with(AudioPlayer::new).push(ap);
                             }
                             DataPacket::Input(ev) => {
+                                if show_pointer { if let agentdesk_protocol::InputEvent::MouseMoveNorm { x, y } = &ev { remote_pointer.move_to(*x, *y); } }
                                 if allow_control && !control_paused {
                                     if let Some(text) = injector.inject(&ev) {
                                         let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::Chat { sender: "AgentDesk".into(), text })).await;
@@ -800,6 +810,7 @@ async fn run_incoming_host_session(
                         voice_player.get_or_insert_with(AudioPlayer::new).push(ap);
                     }
                     Ok(DataPacket::Input(ev)) => {
+                        if show_pointer { if let agentdesk_protocol::InputEvent::MouseMoveNorm { x, y } = &ev { remote_pointer.move_to(*x, *y); } }
                         if allow_control && !control_paused {
                             if let Some(text) = injector.inject(&ev) {
                                 let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::Chat { sender: "AgentDesk".into(), text })).await;
@@ -832,6 +843,7 @@ async fn run_incoming_host_session(
                     Ok(DataPacket::Control(ControlMessage::SelectMonitor { index })) => {
                         monitor_idx.store(index, std::sync::atomic::Ordering::Relaxed);
                         whiteboard.set_monitor(index);
+                        remote_pointer.set_monitor(index);
                         injector.set_monitor(index);
                     }
                     Ok(DataPacket::Control(ControlMessage::AudioControl { enabled })) => {

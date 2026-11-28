@@ -10,6 +10,7 @@ mod shell;
 mod ssh;
 mod theme;
 mod os_icons;
+mod quick_menu;
 mod ui;
 mod updater;
 mod viewer;
@@ -421,6 +422,10 @@ pub struct Client {
     // Inputs
     pub global_search: Entity<InputState>,
     pub quick_id: Entity<InputState>,
+    /// Desplegable de últimas conexiones bajo el cuadro del ID.
+    pub quick_menu_open: bool,
+    pub quick_menu_sel: Option<usize>,
+    pub quick_menu_skip_change: bool,
     pub quick_password: Entity<InputState>,
     pub personal_pw_input: Entity<InputState>,
     pub owner_email_input: Entity<InputState>,
@@ -648,6 +653,10 @@ impl Client {
             oc_filter_in: mk(window, cx, "Buscar ordenadores, grupos o contactos…", "", false),
             global_search: mk(window, cx, "Buscar ID, equipo, grupo o historial…", "", false),
             quick_id: mk(window, cx, "ID del asociado", "", false),
+            // Demo: AGENTDESK_QUICK_MENU_DEMO arranca con el desplegable de recientes abierto.
+            quick_menu_open: std::env::var_os("AGENTDESK_QUICK_MENU_DEMO").is_some(),
+            quick_menu_sel: None,
+            quick_menu_skip_change: false,
             quick_password: mk(window, cx, "Contraseña aleatoria o fija", "", true),
             personal_pw_input: mk(window, cx, "Nueva contraseña personal (mín. 4)", "", true),
             owner_email_input: mk(window, cx, "Email propietario (ej: tecnico@empresa.com)", &owner_val, false),
@@ -810,6 +819,7 @@ impl Client {
             .detach();
         }
         client.bind_quick_connect_enter(&client.quick_id, window, cx);
+        client.bind_quick_id_menu(&client.quick_id, window, cx);
         client.bind_quick_connect_enter(&client.quick_password, window, cx);
         client.bind_global_search_enter(window, cx);
         client.bind_connect_auth_pw_enter(window, cx);
@@ -5199,6 +5209,7 @@ impl Client {
                                                 .default_value(code_fill)
                                         });
                                         this.bind_quick_connect_enter(&this.quick_id, window, cx);
+                                        this.bind_quick_id_menu(&this.quick_id, window, cx);
                                         this.initiate_connect_by_id(code, true, Some(window), cx);
                                         cx.notify();
                                     }),
@@ -6370,6 +6381,11 @@ fn run_panel_demo(light: bool) {
             let _ = ptx2.send(PanelEvent::Chat { sender: "Juan (técnico)".into(), text: "Hola, ya estoy viendo tu pantalla.".into() });
             let _ = ptx2.send(PanelEvent::RemoteVoice(true));
             let mut voice_pkts = 0u64;
+            // Puntero del técnico simulado: da vueltas en el centro de la pantalla.
+            let ptr = agentdesk_capture::RemotePointer::new();
+            let mut show_ptr = std::env::var_os("AGENTDESK_PANEL_DEMO_POINTER").is_some();
+            let mut ptr_t = 0f32;
+            let mut ptr_tick = tokio::time::interval(Duration::from_millis(30));
             loop {
                 tokio::select! {
                     Some(cmd) = cmd_rx.recv() => match cmd {
@@ -6378,7 +6394,14 @@ fn run_panel_demo(light: bool) {
                         PanelCommand::Draw(on) => wb.set_local_draw(on),
                         PanelCommand::ClearBoard => wb.clear(),
                         PanelCommand::PauseControl(p) => { let _ = ptx2.send(PanelEvent::Toast(if p { "Control en pausa".into() } else { "Control devuelto".into() })); }
+                        PanelCommand::ShowPointer(on) => { show_ptr = on; if !on { ptr.hide(); } }
                     },
+                    _ = ptr_tick.tick() => {
+                        if show_ptr {
+                            ptr_t += 0.04;
+                            ptr.move_to(0.5 + ptr_t.cos() * 0.18, 0.45 + ptr_t.sin() * 0.18);
+                        }
+                    }
                     Some(_) = vrx.recv() => {
                         voice_pkts += 1;
                         if voice_pkts % 25 == 1 {

@@ -33,6 +33,8 @@ pub enum PanelCommand {
     ClearBoard,
     /// Pausar (true) o devolver el control de mouse y teclado al técnico.
     PauseControl(bool),
+    /// Mostrar (true) u ocultar la flecha que marca dónde apunta el técnico.
+    ShowPointer(bool),
 }
 
 pub struct FloatingPanelLaunch {
@@ -48,11 +50,12 @@ pub struct FloatingPanelLaunch {
 }
 
 /// Tamaños de la ventana del panel (px lógicos).
-const PANEL_W: i32 = 320;
+const PANEL_W: i32 = 344;
 const PANEL_H: i32 = 206;
 const PANEL_H_CHAT: i32 = 470;
-const TAB_W: i32 = 44;
-const TAB_H: i32 = 132;
+/// Pestaña colapsada: tarjeta azul de AgentDesk pegada al borde derecho.
+const TAB_W: i32 = 196;
+const TAB_H: i32 = 56;
 
 #[cfg(windows)]
 fn work_area_rect() -> (i32, i32, i32, i32) {
@@ -162,6 +165,7 @@ pub struct FloatingSessionPanel {
     remote_voice: bool,
     drawing: bool,
     control_paused: bool,
+    show_pointer: bool,
     ticks: u32,
 }
 
@@ -180,14 +184,26 @@ impl FloatingSessionPanel {
                 titlebar: None,
                 is_resizable: false,
                 is_minimizable: false,
+                // Fondo transparente: las esquinas redondeadas no dejan cuadrados oscuros.
+                window_background: WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             },
             cx,
             |window, cx| {
                 let hwnd = extract_hwnd(window);
                 let scale = window.scale_factor();
-                dock_hwnd_bottom_right(hwnd, PANEL_W, PANEL_H, false, scale);
-                cx.new(|cx| Self::new(launch, hwnd, scale, window, cx))
+                // Demo (`--panel-demo`): AGENTDESK_PANEL_DEMO_COMPACT abre la pestaña colapsada.
+                let compact = std::env::var_os("AGENTDESK_PANEL_DEMO_COMPACT").is_some();
+                if compact {
+                    dock_hwnd_bottom_right(hwnd, TAB_W, TAB_H, true, scale);
+                } else {
+                    dock_hwnd_bottom_right(hwnd, PANEL_W, PANEL_H, false, scale);
+                }
+                cx.new(|cx| {
+                    let mut panel = Self::new(launch, hwnd, scale, window, cx);
+                    panel.compact = compact;
+                    panel
+                })
             },
         );
     }
@@ -237,6 +253,7 @@ impl FloatingSessionPanel {
             remote_voice: false,
             drawing: false,
             control_paused: false,
+            show_pointer: false,
             ticks: 0,
         }
     }
@@ -252,14 +269,25 @@ impl FloatingSessionPanel {
         input
     }
 
-    fn sync_window_size(&self) {
-        if self.compact {
-            dock_hwnd_bottom_right(self.hwnd, TAB_W, TAB_H, true, self.scale);
+    /// Ajusta tamaño y posición de la ventana al estado (pestaña, panel o panel con chat).
+    ///
+    /// El `SetWindowPos` va diferido: llamado dentro de un clic (con la ventana de gpui en
+    /// uso) el `WM_SIZE` llega reentrante y gpui no se entera del tamaño nuevo, así que
+    /// dibujaba con el tamaño viejo (la tira oscura al minimizar, el chat cortado al abrir).
+    fn sync_window_size(&self, cx: &mut Context<Self>) {
+        let (w, h, flush) = if self.compact {
+            (TAB_W, TAB_H, true)
         } else if self.chat_open {
-            dock_hwnd_bottom_right(self.hwnd, PANEL_W, PANEL_H_CHAT, false, self.scale);
+            (PANEL_W, PANEL_H_CHAT, false)
         } else {
-            dock_hwnd_bottom_right(self.hwnd, PANEL_W, PANEL_H, false, self.scale);
-        }
+            (PANEL_W, PANEL_H, false)
+        };
+        let (hwnd, scale) = (self.hwnd, self.scale);
+        cx.spawn(async move |this, cx| {
+            dock_hwnd_bottom_right(hwnd, w, h, flush, scale);
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
     }
 
     fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -302,12 +330,24 @@ impl FloatingSessionPanel {
         if secs != self.last_second {
             self.last_second = secs;
             dirty = true;
+            // Demo: AGENTDESK_PANEL_DEMO_CYCLE alterna pestaña → panel con chat → panel cada 3 s.
+            if std::env::var_os("AGENTDESK_PANEL_DEMO_CYCLE").is_some() && secs % 3 == 0 {
+                match (secs / 3) % 3 {
+                    1 => self.compact = true,
+                    2 => {
+                        self.compact = false;
+                        self.chat_open = true;
+                    }
+                    _ => self.chat_open = false,
+                }
+                self.sync_window_size(cx);
+            }
         }
         // Mientras se dibuja, la capa de la pizarra cubre la pantalla: el panel se re-sube
         // cada ~1 s para seguir siendo clickeable.
         self.ticks = self.ticks.wrapping_add(1);
         if self.drawing && self.ticks % 12 == 0 {
-            self.sync_window_size();
+            self.sync_window_size(cx);
         }
         if dirty {
             cx.notify();
@@ -390,49 +430,102 @@ fn panel_tip(text: &'static str) -> impl Fn(&mut Window, &mut App) -> AnyView + 
 
 impl Render for FloatingSessionPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = if self.dark { PANEL_DARK } else { PANEL_LIGHT };
+        // Sigue el tema del cliente en vivo (si se cambia durante la sesión, también).
+        let dark = cx
+            .try_global::<gpui_kit::component::Theme>()
+            .map(|t| t.is_dark())
+            .unwrap_or(self.dark);
+        let p = if dark { PANEL_DARK } else { PANEL_LIGHT };
+        let elapsed = self.started.elapsed().as_secs();
+        let clock = if elapsed >= 3600 {
+            format!("{}:{:02}:{:02}", elapsed / 3600, elapsed / 60 % 60, elapsed % 60)
+        } else {
+            format!("{:02}:{:02}", elapsed / 60, elapsed % 60)
+        };
 
         if self.compact {
+            // Pestaña bien visible (azul de la marca en ambos temas): el usuario tiene que
+            // notar que hay alguien conectado aunque el panel esté minimizado.
+            let pulse = elapsed % 2 == 0;
             return div()
                 .id("panel-compact-tab")
                 .size_full()
                 .flex()
-                .flex_col()
                 .items_center()
-                .justify_center()
-                .gap_2()
-                .rounded_l(px(12.))
+                .gap(px(9.))
+                .pl(px(10.))
+                .pr(px(8.))
+                .rounded_l(px(16.))
                 .border_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.bg))
-                .text_color(rgb(p.text))
+                .border_r_0()
+                .border_color(rgba(0xFFFFFF40))
+                .bg(linear_gradient(
+                    135.,
+                    linear_color_stop(rgb(0x3B7BFF), 0.),
+                    linear_color_stop(rgb(0x2457D6), 1.),
+                ))
+                .text_color(rgb(0xFFFFFF))
                 .cursor_pointer()
+                .hover(|s| s.opacity(0.94))
+                .tooltip(panel_tip("Sesión remota activa · abrir el panel"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.compact = false;
-                    this.sync_window_size();
+                    this.sync_window_size(cx);
                     cx.notify();
                 }))
-                .child(img(ImageSource::Render(self.logo.clone())).size(px(20.)).rounded(px(5.)))
-                .child(div().size(px(8.)).rounded_full().bg(rgb(p.success)))
-                .when(self.mic_on, |b| {
-                    b.child(Icon::new(IconName::Mic).size(px(14.)).text_color(rgb(p.success)))
-                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .size(px(34.))
+                        .rounded(px(9.))
+                        .bg(rgb(0xFFFFFF))
+                        .child(img(ImageSource::Render(self.logo.clone())).size(px(24.)).rounded(px(5.))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_sm().font_semibold().whitespace_nowrap().child("AgentDesk"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(rgb(0x2BE07A))
+                                        .opacity(if pulse { 1.0 } else { 0.35 }),
+                                )
+                                .child(div().font_family("Consolas").child(clock.clone())),
+                        ),
+                )
+                .when(self.mic_on, |b| b.child(Icon::new(IconName::Mic).size(px(15.)).text_color(rgb(0xFFFFFF))))
                 .when(self.unread > 0, |b| {
                     b.child(
                         div()
                             .min_w(px(18.))
+                            .h(px(18.))
                             .px(px(4.))
                             .rounded_full()
                             .bg(rgb(p.danger))
                             .text_color(rgb(0xFFFFFF))
-                            .text_xs()
+                            .text_size(px(11.))
                             .font_semibold()
                             .flex()
+                            .items_center()
                             .justify_center()
                             .child(self.unread.to_string()),
                     )
                 })
-                .child(Icon::new(IconName::ChevronLeft).size(px(16.)).text_color(rgb(p.muted)));
+                .child(Icon::new(IconName::ChevronLeft).size(px(16.)).text_color(rgb(0xFFFFFF)));
         }
 
         // Botón de acción redondo (icono + tooltip), estilo de la barra de la sesión.
@@ -454,13 +547,6 @@ impl Render for FloatingSessionPanel {
                 .hover(move |s| s.border_color(rgb(on_color)))
                 .child(Icon::new(icon).size(px(18.)))
                 .tooltip(panel_tip(label))
-        };
-
-        let elapsed = self.started.elapsed().as_secs();
-        let clock = if elapsed >= 3600 {
-            format!("{}:{:02}:{:02}", elapsed / 3600, elapsed / 60 % 60, elapsed % 60)
-        } else {
-            format!("{:02}:{:02}", elapsed / 60, elapsed % 60)
         };
 
         let header = div()
@@ -504,7 +590,7 @@ impl Render for FloatingSessionPanel {
                     .tooltip(panel_tip("Minimizar al costado"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.compact = true;
-                        this.sync_window_size();
+                        this.sync_window_size(cx);
                         cx.notify();
                     })),
             );
@@ -575,7 +661,7 @@ impl Render for FloatingSessionPanel {
         let actions = div()
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(6.))
             .px(px(12.))
             .py(px(12.))
             .child(
@@ -605,7 +691,7 @@ impl Render for FloatingSessionPanel {
                         if this.chat_open {
                             this.unread = 0;
                         }
-                        this.sync_window_size();
+                        this.sync_window_size(cx);
                         cx.notify();
                     })),
             )
@@ -634,7 +720,7 @@ impl Render for FloatingSessionPanel {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.drawing = !this.drawing;
                     let _ = this.cmd_tx.send(PanelCommand::Draw(this.drawing));
-                    this.sync_window_size();
+                    this.sync_window_size(cx);
                     cx.notify();
                 })),
             )
@@ -645,6 +731,20 @@ impl Render for FloatingSessionPanel {
                         cx.notify();
                     }),
                 ),
+            )
+            .child(
+                action(
+                    "panel-pointer",
+                    IconName::MousePointer2,
+                    if self.show_pointer { "Ocultar el puntero del técnico" } else { "Ver el puntero del técnico" },
+                    self.show_pointer,
+                    p.accent,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_pointer = !this.show_pointer;
+                    let _ = this.cmd_tx.send(PanelCommand::ShowPointer(this.show_pointer));
+                    cx.notify();
+                })),
             )
             .when(self.allow_control, |d| {
                 d.child(

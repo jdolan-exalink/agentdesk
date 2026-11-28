@@ -2,6 +2,7 @@ pub mod audio;
 pub mod h264;
 pub mod hostdiag;
 pub mod printing;
+pub mod remote_pointer;
 pub mod stream;
 pub mod whiteboard;
 
@@ -13,6 +14,7 @@ pub use stream::{
     spawn_capture_worker, AbrController, HostStreamEncoder, StreamConfig, ViewerFrameCanvas,
 };
 pub use whiteboard::WhiteboardOverlay;
+pub use remote_pointer::RemotePointer;
 
 use agentdesk_protocol::{CursorShape, FrameEncoding, InputEvent, MonitorInfo, MouseBtn};
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};

@@ -220,6 +220,7 @@ impl Client {
                             if this.auth.is_some() {
                                 this.load_ai_settings(cx);
                                 this.load_ai_chat_sessions(cx);
+                                this.load_ai_usage(cx);
                             }
                         }
                         cx.notify();
@@ -1152,6 +1153,7 @@ impl Client {
             .child(div().text_xs().text_color(rgb(p.faint)).child(self.local_access_status.clone()));
 
         // --- Tarjeta "Conectar a otro equipo" ---
+        let quick_menu = self.render_quick_menu(p, cx);
         let connect_card = card(p)
             .flex_1()
             .min_w_0()
@@ -1168,16 +1170,32 @@ impl Client {
             .child(label_row(IconName::Cast, "Conectar a otro equipo", p))
             .child(
                 div()
+                    .id("quick-id-row")
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .h(px(64.))
+                    // Clic en el cuadro: abre las últimas conexiones; flechas/Esc/Enter las manejan.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.quick_menu_open = true;
+                            cx.notify();
+                        }),
+                    )
+                    .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if this.quick_menu_key(ev.keystroke.key.as_str(), window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
                     .pl(px(18.))
                     .pr(px(8.))
                     .rounded(px(12.))
                     .border_1()
                     .border_color(rgb(p.line2))
                     .bg(rgb(p.canvas))
+                    .relative()
+                    .child(div().absolute().top(px(64.)).left(px(0.)).children(quick_menu))
                     .child(
                         Input::new(&self.quick_id)
                             .appearance(false)
