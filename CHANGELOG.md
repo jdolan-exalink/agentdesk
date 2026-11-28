@@ -4,6 +4,15 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.20 — 2026-11-28
+- Agregar servidor Linux: la ventana avisa en cuanto el servidor se conecta (con su ID) y tiene botón "Listo".
+- Agente Linux: contraseña de acceso al instalarlo (la pregunta, o con --password); si está puesta, SSH la pide.
+- En el servidor: "agentdesk-agent id" muestra el ID, "password" cambia la contraseña, "update" actualiza y "uninstall" lo desinstala. Además el agente se actualiza solo cuando sale una versión nueva.
+- La documentación de la web explica cómo instalar el agente Linux y sus comandos.
+- Seguridad: conectar a un equipo de la agenda pide su contraseña (verificada en el servidor); después hay reconexión rápida por una hora.
+- Monitoreo: Rendimiento con tarjetas y procesos, Software instalado con buscador y todos los Servicios con filtros; la terminal se abre en una ventana aparte.
+- Visor: se ve cuándo escribe el usuario remoto. El panel del equipo controlado queda pegado a la esquina, sobre la barra de tareas.
+
 ## 0.1.19 — 2026-11-28
 - Información de sesión (Ajustes › AgentDesk AI): sesiones, minutos de soporte, equipos más atendidos y principales tipos de problemas de los últimos 7, 30 o 90 días, con el uso de ChatGPT a la vista.
 - "Resumir" con IA: te dice qué problemas dominan, qué equipos piden más atención y qué conviene hacer.
