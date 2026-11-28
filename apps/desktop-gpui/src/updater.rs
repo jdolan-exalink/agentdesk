@@ -319,6 +319,8 @@ impl Client {
                         "Popup de actualización con la versión y las novedades".into(),
                         "Versión instalada visible abajo a la derecha".into(),
                         "QuickSupport con tema claro y el mismo estilo que el cliente".into(),
+                        "Scripts y automatizaciones (en Monitoreo › Automatización): biblioteca de scripts, ejecución en un equipo, un servidor Linux o un grupo entero, con resultados por equipo".into(),
+                        "Al hacer clic en el cuadro del ID aparecen tus últimas conexiones; al escribir se filtran por nombre o por ID".into(),
                     ],
                 }],
             });
