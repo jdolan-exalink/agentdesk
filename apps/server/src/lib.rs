@@ -3,6 +3,7 @@ pub mod api;
 pub mod auth;
 pub mod config;
 pub mod dist;
+pub mod insights;
 pub mod relay;
 pub mod rmm_ai_api;
 pub mod scripts;
@@ -107,6 +108,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/ai/settings", get(rmm_ai_api::get_ai_settings).put(rmm_ai_api::update_ai_settings))
         .route("/api/v1/ai/models", get(rmm_ai_api::list_ai_models))
         .route("/api/v1/ai/usage", get(rmm_ai_api::get_ai_usage))
+        .route("/api/v1/ai/insights", get(insights::get_insights))
+        .route("/api/v1/ai/insights/summary", post(insights::insights_summary))
+        .route("/api/v1/ai/health-check", post(insights::health_check))
         .route("/api/v1/scripts", get(scripts::list_scripts).post(scripts::create_script))
         .route("/api/v1/scripts/generate", post(scripts::generate_script))
         .route("/api/v1/scripts/run", post(scripts::run_script))

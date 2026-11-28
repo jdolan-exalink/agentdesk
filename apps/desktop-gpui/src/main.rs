@@ -4,6 +4,7 @@ mod ai_config;
 mod config;
 mod file_browser;
 mod host;
+mod insights_ui;
 mod pages;
 mod session_panel;
 mod scripts_ui;
@@ -536,6 +537,14 @@ pub struct Client {
     /// Desplegable abierto en el panel de chat IA ("model" | "device").
     pub ai_chat_drop: Option<&'static str>,
     pub ai_usage: Option<crate::ai_config::AiUsageInfo>,
+    pub ai_insights: Option<serde_json::Value>,
+    pub ai_insights_days: i64,
+    pub ai_insights_summary: String,
+    pub ai_insights_busy: bool,
+    pub health_group: Option<Uuid>,
+    pub health_drop: bool,
+    pub health_report: String,
+    pub health_busy: bool,
     // Scripts y automatizaciones
     pub scripts: Vec<agentdesk_protocol::ScriptDto>,
     pub script_runs: Vec<agentdesk_protocol::ScriptRunDto>,
@@ -770,6 +779,14 @@ impl Client {
             ai_cfg_drop: None,
             ai_chat_drop: None,
             ai_usage: None,
+            ai_insights: None,
+            ai_insights_days: 30,
+            ai_insights_summary: String::new(),
+            ai_insights_busy: false,
+            health_group: None,
+            health_drop: false,
+            health_report: String::new(),
+            health_busy: false,
             scripts: Vec::new(),
             script_runs: Vec::new(),
             script_schedules: Vec::new(),
@@ -6550,6 +6567,25 @@ impl Client {
                     reconnect_expires_unix: None,
                 })
                 .collect();
+        }
+        // AGENTDESK_DEMO_PAGE=insights: Información de sesión con datos de ejemplo.
+        if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "insights") {
+            self.page = Page::Settings;
+            self.settings_section = "ai";
+            self.ai_subtab = "insights";
+            self.ai_insights = Some(serde_json::json!({
+                "days": 30, "sessions": 47, "session_minutes": 612, "devices_attended": 18, "ai_queries": 33,
+                "script_runs": 9, "script_ok": 41, "script_failed": 3,
+                "problem_types": [{"category": "Impresoras", "count": 12}, {"category": "Rendimiento", "count": 9}, {"category": "Correo", "count": 6}, {"category": "Actualizaciones", "count": 4}, {"category": "Red e internet", "count": 3}],
+                "top_devices": [{"hostname": "ADM1", "os_name": "Windows 11 Pro", "sessions": 9, "minutes": 140.0}, {"hostname": "SERVER01", "os_name": "Ubuntu 24.04 LTS", "sessions": 5, "minutes": 61.0}, {"hostname": "NOCHERO", "os_name": "macOS 15", "sessions": 4, "minutes": 33.0}],
+                "recent_ai": [{"prompt": "La impresora de ADM1 queda en cola y no imprime", "category": "Impresoras", "hostname": "ADM1"}, {"prompt": "Analizá los logs de este equipo", "category": "Errores del sistema", "hostname": "SERVER01"}]
+            }));
+            self.ai_usage = serde_json::from_value(serde_json::json!({
+                "provider": "chat_gpt_o_auth", "requests_5h": 4, "requests_7d": 33,
+                "usage": {"primary": {"used_percent": 23.0, "window_minutes": 300, "resets_in_seconds": 7200}, "secondary": {"used_percent": 8.0, "window_minutes": 10080, "resets_in_seconds": 400000}}
+            })).ok();
+            self.ai_insights_summary = "Las impresoras explican 1 de cada 4 pedidos: conviene programar un script semanal que reinicie la cola de impresión en el grupo AXION.".into();
+            self.health_group = self.groups.first().map(|g| g.id);
         }
         // AGENTDESK_DEMO_PAGE=scripts: Automatización con scripts y ejecuciones de ejemplo.
         if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "scripts") {

@@ -2,7 +2,6 @@
 //! generación con IA, ejecución en un equipo o un grupo y programaciones.
 
 use crate::ai_config::{drop_btn, drop_item, drop_list, field_label};
-use crate::theme::Palette;
 use crate::ui::*;
 use crate::Client;
 use agentdesk_protocol::{

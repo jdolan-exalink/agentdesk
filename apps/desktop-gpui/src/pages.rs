@@ -3848,6 +3848,7 @@ impl Client {
                             .when(subtab == "insights", |b| b.bg(rgb(p.active)).border_color(rgb(p.accent)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.ai_subtab = "insights";
+                                this.load_ai_insights(cx);
                                 cx.notify();
                             })),
                     ),
@@ -3857,102 +3858,7 @@ impl Client {
         }
 
         if subtab == "insights" {
-            let total_sess = self.sessions.len();
-            let resolved_tickets = self.tickets.iter().filter(|t| t.status == "resolved" || t.status == "closed").count();
-            return root
-                .child(
-                    div()
-                        .flex()
-                        .gap_4()
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .p_4()
-                                .rounded_xl()
-                                .border_1()
-                                .border_color(rgb(p.border))
-                                .bg(rgb(p.panel))
-                                .child(div().text_sm().font_semibold().child("Principales tipos de problemas"))
-                                .child(div().text_xs().text_color(rgb(p.muted)).child("Resumen de categorías en tus sesiones de soporte."))
-                                .child(
-                                    div()
-                                        .py_4()
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(Icon::new(IconName::Sparkles).size(px(28.)).text_color(rgb(p.accent)))
-                                        .child(div().text_xs().text_color(rgb(p.muted)).child(
-                                            if self.tickets.is_empty() {
-                                                "Aún no hay categorías registradas.".to_string()
-                                            } else {
-                                                format!("{} tickets totales · {} resueltos", self.tickets.len(), resolved_tickets)
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .p_4()
-                                .rounded_xl()
-                                .border_1()
-                                .border_color(rgb(p.border))
-                                .bg(rgb(p.panel))
-                                .child(div().text_sm().font_semibold().child("Aplicaciones y equipos atendidos"))
-                                .child(div().text_xs().text_color(rgb(p.muted)).child("Actividad reciente durante sesiones remotas."))
-                                .child(
-                                    div()
-                                        .py_4()
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(Icon::new(IconName::Cpu).size(px(28.)).text_color(rgb(p.accent)))
-                                        .child(div().text_xs().text_color(rgb(p.muted)).child(
-                                            if total_sess == 0 {
-                                                "Aún no hay datos de sesiones.".to_string()
-                                            } else {
-                                                format!("{total_sess} sesiones remotas auditadas")
-                                            },
-                                        )),
-                                ),
-                        ),
-                )
-                .child(
-                    workspace_panel("Resúmenes de sesión", p).child(
-                        if self.sessions.is_empty() {
-                            div()
-                                .py_4()
-                                .text_xs()
-                                .text_color(rgb(p.muted))
-                                .child("Todavía no hay resúmenes generados. Iniciá una sesión remota o abrí el resumen IA desde la barra superior del visor.")
-                        } else {
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .children(self.sessions.iter().take(6).map(|s| {
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .py_2()
-                                        .border_b_1()
-                                        .border_color(rgb(p.border))
-                                        .text_xs()
-                                        .child(format!("Sesión {} · {}", s.id, s.status))
-                                        .child(div().text_color(rgb(p.muted)).child(s.created_at.to_string()))
-                                }))
-                        },
-                    ),
-                );
+            return root.child(self.render_ai_insights(cx));
         }
 
         root = root.child(self.render_ai_summary_card(cx));
