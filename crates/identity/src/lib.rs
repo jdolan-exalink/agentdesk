@@ -146,6 +146,25 @@ impl DeviceIdentity {
     }
 }
 
+/// Cifra un secreto para guardarlo en disco en esta PC y para este usuario de Windows
+/// (DPAPI). Fuera de Windows devuelve `None`: no se guarda nada en claro.
+pub fn protect_local_secret(plain: &[u8]) -> Option<Vec<u8>> {
+    if cfg!(windows) {
+        dpapi_protect(plain).ok()
+    } else {
+        None
+    }
+}
+
+/// Descifra lo que guardó [`protect_local_secret`].
+pub fn unprotect_local_secret(cipher: &[u8]) -> Option<Vec<u8>> {
+    if cfg!(windows) {
+        dpapi_unprotect(cipher).ok()
+    } else {
+        None
+    }
+}
+
 #[cfg(windows)]
 fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, IdentityError> {
     use windows::Win32::Foundation::{LocalFree, HLOCAL};

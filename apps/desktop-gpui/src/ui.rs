@@ -375,3 +375,13 @@ pub fn group_id(raw: &str) -> String {
         raw.to_string()
     }
 }
+
+/// Colores identificadores de equipos ("" = automático).
+pub const DEVICE_COLORS: [&str; 9] =
+    ["", "#3B82F6", "#10B981", "#8B5CF6", "#F59E0B", "#EF4444", "#06B6D4", "#EC4899", "#64748B"];
+
+/// "#RRGGBB" → 0xRRGGBB.
+pub fn hex_color(hex: &str) -> Option<u32> {
+    let clean = hex.trim().strip_prefix('#')?;
+    (clean.len() == 6).then(|| u32::from_str_radix(clean, 16).ok()).flatten()
+}

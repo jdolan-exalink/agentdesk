@@ -66,6 +66,9 @@ pub struct DesktopConfig {
     /// Libreta en vista árbol (carpetas con sus equipos).
     #[serde(default)]
     pub devices_tree: bool,
+    /// Contraseña fija de cada equipo (id → base64 cifrado con DPAPI de este usuario).
+    #[serde(default)]
+    pub device_passwords: std::collections::HashMap<String, String>,
     /// Color de cada carpeta (id del grupo → "#RRGGBB"). Es preferencia de este equipo.
     #[serde(default)]
     pub group_colors: std::collections::HashMap<String, String>,
@@ -93,6 +96,7 @@ impl Default for DesktopConfig {
             saved_auth_token: None,
             saved_auth_server_url: None,
             devices_tree: false,
+            device_passwords: Default::default(),
             group_colors: Default::default(),
             tree_collapsed: Vec::new(),
             ssh_users: Default::default(),
@@ -383,6 +387,18 @@ pub fn install_host_service_elevated(_server_url: &str, _enroll_token: &str) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn device_password_roundtrip_is_encrypted() {
+        let mut c = super::DesktopConfig::default();
+        let id = uuid::Uuid::new_v4();
+        c.set_device_password(id, Some("clave-fija-123"));
+        let stored = c.device_passwords.get(&id.to_string()).cloned().unwrap();
+        assert!(!stored.contains("clave-fija-123"));
+        assert_eq!(c.device_password(id).as_deref(), Some("clave-fija-123"));
+        c.set_device_password(id, None);
+        assert!(c.device_password(id).is_none());
+    }
+
     use super::DesktopConfig;
 
     #[test]
@@ -412,5 +428,32 @@ mod tests {
         assert_eq!(cfg.last_email, "juan@dolan.com.ar");
         assert!(cfg.saved_auth_token.is_none());
         assert!(cfg.saved_auth_server_url.is_none());
+    }
+}
+
+impl DesktopConfig {
+    /// Contraseña guardada para un equipo (descifrada), si hay.
+    pub fn device_password(&self, device_id: uuid::Uuid) -> Option<String> {
+        use base64::Engine as _;
+        let b = self.device_passwords.get(&device_id.to_string())?;
+        let raw = base64::engine::general_purpose::STANDARD.decode(b).ok()?;
+        let plain = agentdesk_identity::unprotect_local_secret(&raw)?;
+        String::from_utf8(plain).ok().filter(|s| !s.is_empty())
+    }
+
+    /// Guarda (cifrada) o borra (`None`/vacía) la contraseña de un equipo.
+    pub fn set_device_password(&mut self, device_id: uuid::Uuid, pw: Option<&str>) {
+        use base64::Engine as _;
+        let key = device_id.to_string();
+        match pw.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pw) => {
+                if let Some(enc) = agentdesk_identity::protect_local_secret(pw.as_bytes()) {
+                    self.device_passwords.insert(key, base64::engine::general_purpose::STANDARD.encode(enc));
+                }
+            }
+            None => {
+                self.device_passwords.remove(&key);
+            }
+        }
     }
 }

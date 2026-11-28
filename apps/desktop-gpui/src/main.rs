@@ -426,6 +426,9 @@ pub struct Client {
     pub editing_device: Option<(Option<Uuid>, Option<Uuid>, String)>,
     pub edit_icon_kind: String,
     pub edit_accent_color: String,
+    /// Contraseña fija del equipo en Propiedades (se guarda cifrada en esta PC).
+    pub edit_password_in: Entity<InputState>,
+    pub edit_pw_clear: bool,
     pub group_modal: Option<GroupModalMode>,
     pub sharing_group_id: Option<Uuid>,
     pub add_computer_modal_group: Option<Option<Uuid>>,
@@ -704,6 +707,8 @@ impl Client {
             editing_device: None,
             edit_icon_kind: "desktop".into(),
             edit_accent_color: String::new(),
+            edit_password_in: mk(window, cx, "Contraseña fija del equipo (opcional)", "", true),
+            edit_pw_clear: false,
             group_modal: None,
             sharing_group_id: None,
             add_computer_modal_group: None,
@@ -1833,6 +1838,9 @@ impl Client {
         self.managed_grants.retain(|_, (_, exp)| *exp > now + 30);
         if let Some((tok, _)) = self.managed_grants.get(&device_id).cloned() {
             self.create_managed_session(m, allow_control, None, Some(tok), cx);
+        } else if let Some(pw) = self.cfg.device_password(device_id) {
+            // Contraseña fija guardada en Propiedades.
+            self.create_managed_session(m, allow_control, Some(pw), None, cx);
         } else {
             self.ask_managed_password(m, allow_control, None, cx);
         }
@@ -1955,6 +1963,12 @@ impl Client {
                             pop.busy = false;
                             pop.error = err.or(Some("Contraseña incorrecta.".into()));
                         } else {
+                            // Sin popup abierto con contraseña = era la guardada en Propiedades.
+                            let err = if err.is_some() && this.cfg.device_password(device_id).is_some() {
+                                Some("La contraseña guardada ya no sirve: ingresala de nuevo.".to_string())
+                            } else {
+                                err
+                            };
                             this.ask_managed_password(m, allow_control, err, cx);
                         }
                     }
@@ -2668,6 +2682,10 @@ impl Client {
         self.agenda_company_in = cx.new(|cx| InputState::new(window, cx).placeholder("Empresa").default_value(company));
         self.agenda_contact_in = cx.new(|cx| InputState::new(window, cx).placeholder("Contacto / Teléfono / Email").default_value(contact));
         self.agenda_notes_in = cx.new(|cx| InputState::new(window, cx).placeholder("Notas / Descripción").default_value(notes));
+        let has_pw = device_id.is_some_and(|did| self.cfg.device_passwords.contains_key(&did.to_string()));
+        let ph = if has_pw { "Guardada · escribí otra para cambiarla" } else { "Contraseña fija del equipo (opcional)" };
+        self.edit_password_in = cx.new(|cx| InputState::new(window, cx).placeholder(ph).masked(true));
+        self.edit_pw_clear = false;
         self.editing_device = Some((device_id, existing.map(|a| a.id).or(agenda_id), label));
         cx.notify();
     }
@@ -2789,6 +2807,20 @@ impl Client {
             self.edit_icon_kind.clone()
         };
         let accent_color = self.edit_accent_color.clone();
+        if let Some(did) = device_id {
+            let new_pw = self.edit_password_in.read(cx).value().trim().to_string();
+            if !new_pw.is_empty() {
+                self.cfg.set_device_password(did, Some(&new_pw));
+            } else if self.edit_pw_clear {
+                self.cfg.set_device_password(did, None);
+            }
+            let _ = self.cfg.save(&self.config_path);
+            // Se ve al instante, sin esperar la recarga del servidor.
+            if let Some(d) = self.devices.iter_mut().find(|d| d.id == did) {
+                d.icon_kind = icon_kind.clone();
+                d.accent_color = accent_color.clone();
+            }
+        }
         let group_id = self
             .new_agenda_group_idx
             .checked_sub(1)
@@ -5761,16 +5793,250 @@ impl Client {
     }
 
     fn render_edit_device_dialog(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        use crate::ui::{hex_color, icon_btn, icon_btn_sm, tip, DEVICE_COLORS, MONO};
         let (did_opt, _, label) = self.editing_device.clone()?;
-        let grp_label = self
-            .new_agenda_group_idx
-            .checked_sub(1)
-            .and_then(|i| self.groups.get(i))
-            .map(|g| format!("Grupo: {}", g.name))
-            .unwrap_or_else(|| "Grupo: Sin grupo (General)".into());
+        let dev = did_opt.and_then(|did| self.devices.iter().find(|d| d.id == did).cloned());
         let cur_icon = self.edit_icon_kind.clone();
         let cur_color = self.edit_accent_color.clone();
+        let cur_group = self.new_agenda_group_idx;
+        let has_pw = did_opt.is_some_and(|did| self.cfg.device_passwords.contains_key(&did.to_string())) && !self.edit_pw_clear;
+        let tint = hex_color(&cur_color).unwrap_or(p.accent);
+        let os_name = dev.as_ref().map(|d| d.os_name.clone()).unwrap_or_default();
+        let kind = dev.as_ref().map(|d| d.kind.clone()).unwrap_or_default();
+        let online = dev.as_ref().is_some_and(|d| d.status.to_lowercase().contains("online"));
 
+        let section = |icon: IconName, title: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_xs()
+                .font_semibold()
+                .text_color(rgb(p.muted))
+                .child(Icon::new(icon).size(px(14.)))
+                .child(title)
+        };
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(48.))
+                    .rounded(px(13.))
+                    .bg(rgba((tint << 8) | 0x2E))
+                    .text_color(rgb(tint))
+                    .child(crate::os_icons::device_os_icon(&cur_icon, &os_name, &kind).size(px(24.))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(div().text_base().font_semibold().truncate().child(label.clone()))
+                    .when_some(dev.clone(), |d, dev| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child(div().size(px(7.)).rounded_full().bg(rgb(if online { p.success } else { p.faint })))
+                                .child(div().font_family(MONO).child(dev.public_code.clone()))
+                                .child("·")
+                                .child(div().truncate().child(format!("{} ({})", dev.os_name, dev.os_arch))),
+                        )
+                    }),
+            )
+            .child(icon_btn_sm("ed-close", IconName::X, "Cerrar", false, p).on_click(cx.listener(|this, _, _, cx| {
+                this.editing_device = None;
+                cx.notify();
+            })));
+
+        let data = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(section(IconName::IdCard, "DATOS"))
+            .child(Input::new(&self.agenda_alias_in).prefix(Icon::new(IconName::Tag).size(px(15.))))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(div().flex_1().child(Input::new(&self.agenda_company_in).prefix(Icon::new(IconName::Building2).size(px(15.)))))
+                    .child(div().flex_1().child(Input::new(&self.agenda_contact_in).prefix(Icon::new(IconName::Phone).size(px(15.))))),
+            )
+            .child(Input::new(&self.agenda_notes_in).prefix(Icon::new(IconName::StickyNote).size(px(15.))));
+
+        let password = did_opt.map(|_| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section(IconName::KeyRound, "CONTRASEÑA FIJA"))
+                        .when(has_pw, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_xs()
+                                    .text_color(rgb(p.success))
+                                    .child(Icon::new(IconName::ShieldCheck).size(px(13.)))
+                                    .child("Guardada"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().child(Input::new(&self.edit_password_in).mask_toggle().prefix(Icon::new(IconName::Lock).size(px(15.)))))
+                        .when(has_pw, |d| {
+                            d.child(icon_btn("ed-pw-del", IconName::Trash, "Olvidar la contraseña guardada", false, p).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.edit_pw_clear = true;
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.faint))
+                        .child("Si el cliente tiene una contraseña fija, guardala acá: Conectar la usa sin preguntar. Se guarda cifrada solo en esta PC."),
+                )
+        });
+
+        let icons = [
+            ("desktop", IconName::Monitor, "PC"),
+            ("laptop", IconName::Laptop, "Portátil"),
+            ("server", IconName::Server, "Servidor"),
+            ("database", IconName::Database, "Base de datos"),
+            ("network", IconName::Network, "Red / Router"),
+            ("cloud", IconName::Globe, "Nube"),
+            ("camera", IconName::Camera, "Cámara"),
+        ];
+        let mut icon_row = div().flex().flex_wrap().gap(px(6.));
+        for (k, icon, name) in icons {
+            let on = cur_icon == k;
+            icon_row = icon_row.child(
+                div()
+                    .id(SharedString::from(format!("ed-ic-{k}")))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(40.))
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgb(if on { tint } else { p.border }))
+                    .bg(if on { rgba((tint << 8) | 0x26) } else { rgb(p.raised).into() })
+                    .text_color(rgb(if on { tint } else { p.muted }))
+                    .hover(|s| s.text_color(rgb(p.text)))
+                    .tooltip(tip(name))
+                    .child(Icon::new(icon).size(px(19.)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_icon_kind = k.to_string();
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut color_row = div().flex().flex_wrap().items_center().gap(px(10.));
+        for hex in DEVICE_COLORS {
+            let on = cur_color.eq_ignore_ascii_case(hex);
+            let col = hex_color(hex);
+            color_row = color_row.child(
+                div()
+                    .id(SharedString::from(format!("ed-col-{}", if hex.is_empty() { "auto" } else { hex })))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(30.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(rgb(if on { p.text } else { p.panel }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(22.))
+                            .rounded_full()
+                            .when_some(col, |d, c| d.bg(rgb(c)))
+                            .when(col.is_none(), |d| d.border_1().border_color(rgb(p.line2)).text_color(rgb(p.muted)))
+                            .text_color(rgb(0xFFFFFF))
+                            .when(on && col.is_some(), |d| d.child(Icon::new(IconName::Check).size(px(13.))))
+                            .when(col.is_none(), |d| d.text_color(rgb(p.muted)).child(Icon::new(IconName::Ban).size(px(13.)))),
+                    )
+                    .tooltip(tip(if hex.is_empty() { "Sin color (automático)" } else { hex }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_accent_color = hex.to_string();
+                        cx.notify();
+                    })),
+            );
+        }
+        let appearance = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(section(IconName::Palette, "APARIENCIA"))
+            .child(icon_row)
+            .child(color_row);
+
+        let mut group_row = div().flex().flex_wrap().gap(px(6.));
+        let names: Vec<(usize, String)> = std::iter::once((0usize, "Sin grupo".to_string()))
+            .chain(self.groups.iter().enumerate().map(|(i, g)| (i + 1, g.name.clone())))
+            .collect();
+        for (idx, name) in names {
+            let on = cur_group == idx;
+            group_row = group_row.child(
+                div()
+                    .id(SharedString::from(format!("ed-grp-{idx}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_xs()
+                    .border_1()
+                    .border_color(rgb(if on { p.accent } else { p.border }))
+                    .bg(rgb(if on { p.active } else { p.raised }))
+                    .text_color(rgb(if on { p.text } else { p.muted }))
+                    .child(Icon::new(if idx == 0 { IconName::FolderX } else { IconName::Folder }).size(px(13.)))
+                    .child(name)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.new_agenda_group_idx = idx;
+                        cx.notify();
+                    })),
+            );
+        }
+        let folder = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(section(IconName::FolderOpen, "CARPETA"))
+            .child(group_row);
+
+        let sep = || div().h(px(1.)).w_full().bg(rgb(p.border));
         Some(
             div()
                 .absolute()
@@ -5778,122 +6044,46 @@ impl Client {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgba(0x00000088))
+                .bg(rgba(0x0000009A))
                 .child(
                     div()
+                        .id("edit-device-dialog")
                         .flex()
                         .flex_col()
-                        .gap_3()
-                        .w(px(480.))
-                        .p_5()
-                        .rounded_lg()
+                        .w(px(540.))
+                        .max_h(relative(0.92))
+                        .rounded(px(16.))
                         .border_1()
-                        .border_color(rgb(p.border))
+                        .border_color(rgb(p.line2))
                         .bg(rgb(p.panel))
-                        .child(div().font_semibold().child(format!("Propiedades: {label}")))
-                        .when_some(did_opt.and_then(|did| self.devices.iter().find(|d| d.id == did).cloned()), |this, dev| {
-                            this.child(
-                                div()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgb(p.raised))
-                                    .text_xs()
-                                    .text_color(rgb(p.muted))
-                                    .child(format!("ID: {} · {} ({}) · {}", dev.public_code, dev.os_name, dev.os_arch, dev.status)),
-                            )
-                        })
-                        .child(Input::new(&self.agenda_alias_in))
-                        .child(Input::new(&self.agenda_company_in))
-                        .child(Input::new(&self.agenda_contact_in))
-                        .child(Input::new(&self.agenda_notes_in))
-                        .child(div().text_xs().font_semibold().text_color(rgb(p.muted)).child("ICONO DEL EQUIPO"))
+                        .shadow_2xl()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(div().px(px(22.)).pt(px(20.)).pb(px(16.)).child(header))
+                        .child(sep())
                         .child(
                             div()
+                                .id("edit-device-body")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
                                 .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .children([
-                                    ("desktop", "PC"),
-                                    ("server", "Servidor"),
-                                    ("laptop", "Portátil"),
-                                    ("database", "Base de datos"),
-                                    ("network", "Red / Router"),
-                                    ("cloud", "Nube"),
-                                    ("camera", "Cámara"),
-                                ].into_iter().map(|(k, lbl)| {
-                                    let ks = k.to_string();
-                                    subtle_button(lbl, SharedString::from(format!("ed-ic-{k}")), p)
-                                        .id(SharedString::from(format!("ed-ic-{k}")))
-                                        .when(cur_icon == k, |b| b.bg(rgb(p.active)).border_color(rgb(p.accent)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.edit_icon_kind = ks.clone();
-                                            cx.notify();
-                                        }))
-                                })),
+                                .flex_col()
+                                .gap(px(18.))
+                                .px(px(22.))
+                                .py(px(18.))
+                                .child(data)
+                                .when_some(password, |d, pw| d.child(pw))
+                                .child(appearance)
+                                .child(folder),
                         )
-                        .child(div().text_xs().font_semibold().text_color(rgb(p.muted)).child("COLOR IDENTIFICADOR"))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .children([
-                                    ("", 0x3B82F6_u32, "Auto"),
-                                    ("#3B82F6", 0x3B82F6_u32, "Azul"),
-                                    ("#10B981", 0x10B981_u32, "Verde"),
-                                    ("#8B5CF6", 0x8B5CF6_u32, "Violeta"),
-                                    ("#F59E0B", 0xF59E0B_u32, "Ámbar"),
-                                    ("#EF4444", 0xEF4444_u32, "Rojo"),
-                                    ("#06B6D4", 0x06B6D4_u32, "Cian"),
-                                    ("#EC4899", 0xEC4899_u32, "Rosa"),
-                                ].into_iter().map(|(hex, preview_rgb, lbl)| {
-                                    let hs = hex.to_string();
-                                    let active = cur_color.eq_ignore_ascii_case(hex);
-                                    div()
-                                        .id(SharedString::from(format!("ed-col-{lbl}")))
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(rgb(if active { p.accent } else { p.border }))
-                                        .bg(rgb(if active { p.active } else { p.raised }))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .when(!hex.is_empty(), |el| {
-                                            el.child(div().size(px(10.)).rounded_full().bg(rgb(preview_rgb)))
-                                        })
-                                        .child(lbl)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.edit_accent_color = hs.clone();
-                                            cx.notify();
-                                        }))
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    subtle_button(grp_label, "edit-dev-pick-grp", p)
-                                        .id("edit-dev-pick-grp")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let n = this.groups.len() + 1;
-                                            this.new_agenda_group_idx = (this.new_agenda_group_idx + 1) % n;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
+                        .child(sep())
                         .child(
                             div()
                                 .flex()
                                 .justify_end()
                                 .gap_2()
+                                .px(px(22.))
+                                .py(px(14.))
                                 .child(
                                     subtle_button("Cancelar", "cancel-edit-dev", p)
                                         .id("cancel-edit-dev")
@@ -6831,6 +7021,14 @@ impl Client {
 Running  Spooler            Cola de impresión".into(), exit: Some(0), ms: 412 },
                         rmm_views::TermEntry { shell: "powershell".into(), cmd: "ipconfig /flushdns".into(), out: String::new(), exit: None, ms: 0 },
                     ];
+                } else if pg == "props" {
+                    if let Some(dd) = self.devices.iter_mut().find(|x| x.id == d.id) {
+                        dd.accent_color = "#10B981".into();
+                    }
+                    self.edit_accent_color = "#10B981".into();
+                    self.edit_icon_kind = "desktop".into();
+                    self.new_agenda_group_idx = 2;
+                    self.editing_device = Some((Some(d.id), None, d.hostname.clone()));
                 } else if pg == "auth" {
                     self.connect_auth_popup = Some(ConnectAuthPopup {
                         connection_id: d.public_code.clone(),

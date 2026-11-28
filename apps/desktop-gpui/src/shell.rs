@@ -65,6 +65,23 @@ fn device_icon(kind: &str) -> IconName {
     }
 }
 
+/// Igual que `os_tile` pero con el color identificador del equipo, si tiene.
+fn os_tile_c(icon: impl Into<Icon>, size: f32, accent: bool, color: &str, p: Palette) -> Div {
+    match hex_color(color) {
+        Some(c) => div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(size))
+            .rounded(px(size * 0.26))
+            .bg(rgba((c << 8) | 0x2E))
+            .text_color(rgb(c))
+            .child(Icon::new(icon).size(px(size * 0.46))),
+        None => os_tile(icon, size, accent, p),
+    }
+}
+
 fn os_tile(icon: impl Into<Icon>, size: f32, accent: bool, p: Palette) -> Div {
     div()
         .flex()
@@ -2243,7 +2260,7 @@ impl Client {
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(os_tile(crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind), 30., false, p))
+                            .child(os_tile_c(crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind), 30., false, &d.accent_color, p))
                             .child(
                                 div()
                                     .flex()
@@ -2699,7 +2716,7 @@ impl Client {
                         .px(px(18.))
                         .pt(px(16.))
                         .pb(px(12.))
-                        .child(os_tile(crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind), 42., true, p))
+                        .child(os_tile_c(crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind), 42., true, &d.accent_color, p))
                         .child(
                             div()
                                 .flex_1()
@@ -3089,7 +3106,11 @@ impl Client {
                         .when(is_sel, |s| s.bg(rgb(p.active)))
                         .when(!is_sel, |s| s.hover(|s| s.bg(rgb(p.raised))))
                         .child(dot(if online { p.success } else { p.faint }))
-                        .child(crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind).size(px(16.)).text_color(rgb(p.muted)))
+                        .child(
+                            crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind)
+                                .size(px(16.))
+                                .text_color(rgb(hex_color(&d.accent_color).unwrap_or(p.muted))),
+                        )
                         .child(div().text_sm().truncate().text_color(rgb(if online { p.text } else { p.muted })).child(label))
                         .child(div().flex_1())
                         .child(
