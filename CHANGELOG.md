@@ -4,6 +4,13 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.11 — 2026-11-28
+- Explorador de archivos nuevo (botón de carpeta en la barra de la sesión): este equipo a la izquierda y el remoto a la derecha, con unidades, accesos a Escritorio/Documentos/Descargas, selección múltiple y arrastrar y soltar en los dos sentidos.
+- Copias sin límite de tamaño, de carpetas completas, con barra de progreso, velocidad, tiempo restante y botón para cancelar. Si un archivo ya existe, elegís reemplazar, mantener ambos u omitir.
+- Crear carpetas, renombrar y eliminar en los dos equipos. Atajos: F5 copiar, F7 carpeta nueva, F2 renombrar, Supr eliminar, Tab cambiar de panel.
+- Al copiar archivos con Ctrl+C entre los dos equipos aparece un aviso con el progreso ("Recibiendo portapapeles · 58%") y se puede cancelar.
+- El equipo remoto necesita esta versión (cliente, host o QuickSupport) para el explorador nuevo; con versiones anteriores se sigue pudiendo enviar archivos a su Escritorio.
+
 ## 0.1.10 — 2026-11-28
 - Mucho menos delay: el visor mostraba cada imagen con varios segundos de atraso cuando la pantalla remota cambiaba poco. Ahora se ve al instante.
 - Ctrl+C, Ctrl+V y los demás atajos de teclado funcionan en el equipo remoto.

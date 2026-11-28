@@ -253,6 +253,107 @@ pub enum ControlMessage {
         ok: bool,
         message: String,
     },
+    // --- Explorador de archivos v2 (ver `FS_PROTOCOL_VERSION`). ---
+    // Solo se envían después del saludo: el visor manda `SessionAction { action: "fs2" }`
+    // (que un host viejo ignora) y el host responde `FsHello`. Un par que no conoce estas
+    // variantes corta la sesión al no poder decodificarlas, así que nunca van sin saludo.
+    FsHello {
+        version: u32,
+    },
+    FsRequest {
+        req_id: u64,
+        op: FsOp,
+    },
+    FsResponse {
+        req_id: u64,
+        result: Result<FsReply, String>,
+    },
+    /// Inicio de un trabajo de copia (lo manda quien envía los archivos).
+    FsJobStart {
+        job: Uuid,
+        dest: FsDest,
+        conflict: FsConflict,
+        total_bytes: u64,
+        total_files: u32,
+    },
+    /// Comienzo de un elemento del trabajo; los datos de un archivo siguen en `FsData`.
+    FsItem {
+        job: Uuid,
+        rel_path: String,
+        size: u64,
+        is_dir: bool,
+        mtime_ms: i64,
+    },
+    FsData {
+        job: Uuid,
+        data: Vec<u8>,
+    },
+    /// Fin (o aborto) del envío, de parte de quien envía.
+    FsJobEnd {
+        job: Uuid,
+        ok: bool,
+        message: String,
+    },
+    /// Veredicto de quien recibe (también sirve para cancelar desde el receptor).
+    FsJobResult {
+        job: Uuid,
+        ok: bool,
+        message: String,
+    },
+}
+
+pub const FS_PROTOCOL_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FsOp {
+    Drives,
+    List { path: String },
+    Mkdir { path: String },
+    Delete { paths: Vec<String> },
+    Rename { from: String, to: String },
+    /// Pide al otro lado que envíe `paths` como el trabajo `job` hacia `dest`.
+    Get { job: Uuid, paths: Vec<String>, dest: FsDest, conflict: FsConflict },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum FsReply {
+    Drives { drives: Vec<FsDrive>, places: Vec<FsDrive> },
+    Listing { path: String, entries: Vec<FsEntry> },
+    Done,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FsDrive {
+    pub path: String,
+    pub label: String,
+    pub total_bytes: u64,
+    pub free_bytes: u64,
+    /// "fixed", "removable", "network", "cdrom", "place".
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FsDest {
+    /// Carpeta absoluta del receptor.
+    Dir(String),
+    /// Carpeta temporal del receptor; al terminar se pone en su portapapeles.
+    Clipboard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FsConflict {
+    Overwrite,
+    KeepBoth,
+    Skip,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

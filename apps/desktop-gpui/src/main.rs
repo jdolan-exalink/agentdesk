@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod config;
+mod file_browser;
 mod host;
 mod pages;
 mod session_panel;
@@ -6218,6 +6219,11 @@ fn main() {
         startup_log(&format!("panic: {info}"));
         previous_panic_hook(info);
     }));
+
+    if std::env::args().any(|a| a == "--fs-demo") {
+        file_browser::run_demo(|cx| apply_theme(cx, ThemeMode::Dark));
+        return;
+    }
 
     #[cfg(windows)]
     let _instance_guard = match acquire_single_instance() {

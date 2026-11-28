@@ -951,6 +951,9 @@ async fn run_host_session(
     let mut clip_tick = tokio::time::interval(Duration::from_millis(250));
     let mut last_clip_seq = clipboard_sequence_number();
     let mut last_clip_text = read_clipboard_text().unwrap_or_default();
+    // Explorador de archivos v2: solo se activa si el visor saluda con "fs2".
+    let (mut fs, mut fs_out, mut fs_ev) =
+        agentdesk_transport::fs::FsEngine::new(agentdesk_transport::fs::FsRole::Host { allow: allow_control });
 
     loop {
         tokio::select! {
@@ -968,7 +971,10 @@ async fn run_host_session(
                 if seq != last_clip_seq {
                     last_clip_seq = seq;
                     let files = read_clipboard_files();
-                    if !files.is_empty() {
+                    if !files.is_empty() && fs.peer_ready && allow_control {
+                        // Copia en streaming con progreso en el visor, sin límite de 64 MB.
+                        fs.push(Uuid::new_v4(), files, agentdesk_protocol::FsDest::Clipboard, agentdesk_protocol::FsConflict::Overwrite);
+                    } else if !files.is_empty() {
                         let _ = tunnel.send_files_to_target(&files, FileDropTarget::Clipboard).await;
                     } else if let Some(txt) = read_clipboard_text() {
                         if !txt.is_empty() && txt != last_clip_text {
@@ -1191,6 +1197,12 @@ async fn run_host_session(
                             });
                         }
                     }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == "fs2" => {
+                        fs.accept_hello();
+                    }
+                    Ok(DataPacket::Control(m)) if agentdesk_transport::fs::FsEngine::is_fs_message(&m) => {
+                        fs.handle(m);
+                    }
                     Ok(DataPacket::Control(ControlMessage::SessionAction { action, target_user, delay_secs })) => {
                         if allow_control {
                             match action.as_str() {
@@ -1299,6 +1311,18 @@ async fn run_host_session(
                         break;
                     }
                     _ => {}
+                }
+            }
+            Some(ev) = fs_ev.recv() => {
+                if let agentdesk_transport::fs::FsEvent::Finished { incoming: true, ok: true, dest: agentdesk_protocol::FsDest::Clipboard, top_level, .. } = ev {
+                    let _ = write_clipboard_files(&top_level);
+                    last_clip_seq = clipboard_sequence_number();
+                }
+            }
+            // Último: los bloques de archivo solo usan el hueco que dejan video y entrada.
+            Some(fs_pkt) = fs_out.recv() => {
+                if !matches!(tokio::time::timeout(Duration::from_secs(15), tunnel.send_packet(&fs_pkt)).await, Ok(Ok(()))) {
+                    break;
                 }
             }
         }

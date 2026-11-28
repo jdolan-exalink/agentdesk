@@ -1,4 +1,6 @@
+use crate::file_browser::{progress_bar, FileBrowser, FsCmd, TransferBook, TransferState};
 use crate::host::{now_ms, runtime};
+use agentdesk_transport::fs::{FsEngine, FsEvent, FsRole};
 use crate::theme::{render_hardware_resources, Palette, DARK, LIGHT};
 use agentdesk_capture::win::{
     clipboard_sequence_number, read_clipboard_files, read_clipboard_text, write_clipboard_files,
@@ -97,6 +99,8 @@ enum TunnelEvent {
     VideoCodecActive(String, bool),
     Printers(Vec<PrinterInfo>),
     PrintResult(bool, String),
+    /// Explorador de archivos v2 (saludo, respuestas, progreso de copias).
+    Fs(FsEvent),
     /// Connection progress while the status line still says "Negociando…".
     Stage(String),
     Ended(String),
@@ -123,6 +127,12 @@ pub struct RemoteSession {
 
     out_tx: tokio_mpsc::UnboundedSender<DataPacket>,
     file_tx: tokio_mpsc::UnboundedSender<(Vec<PathBuf>, FileDropTarget)>,
+    fs_cmd_tx: tokio_mpsc::UnboundedSender<FsCmd>,
+    /// None = esperando saludo del host; Some(true) = explorador v2 disponible.
+    fs_ready: Option<bool>,
+    fs_book: TransferBook,
+    files_win: Option<WindowHandle<FileBrowser>>,
+    files_view: Option<WeakEntity<FileBrowser>>,
     rx: Receiver<TunnelEvent>,
     on_ended: Sender<ViewerEndedNotice>,
 
@@ -185,6 +195,8 @@ pub struct RemoteSession {
     /// Terminate already sent to host + server (idempotent session teardown).
     terminate_sent: bool,
     notified_end: bool,
+    /// Cerrar la ventana del explorador en el próximo render (al terminar la sesión).
+    close_file_browser: bool,
     /// Estado de la barra flotante (solo presentación).
     ui: ToolbarUi,
 }
@@ -208,6 +220,8 @@ impl RemoteSession {
     pub fn new(launch: ViewerLaunch, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<DataPacket>();
         let (file_tx, mut file_rx) = tokio_mpsc::unbounded_channel::<(Vec<PathBuf>, FileDropTarget)>();
+        let (fs_cmd_tx, mut fs_cmd_rx) = tokio_mpsc::unbounded_channel::<FsCmd>();
+        let file_tx_legacy = file_tx.clone();
         let (ev_tx, ev_rx) = mpsc::channel::<TunnelEvent>();
         let ws_url = launch.ws_url.clone();
         let audio_mute_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -383,6 +397,16 @@ impl RemoteSession {
             let mut last_clip_text = read_clipboard_text().unwrap_or_default();
             let mut incoming_uploads: std::collections::HashMap<Uuid, (String, String, FileDropTarget, Vec<u8>)> =
                 std::collections::HashMap::new();
+            // Explorador v2: saludo con una acción que los hosts viejos ignoran; el host nuevo
+            // responde FsHello y recién ahí se usan los mensajes Fs*.
+            let (mut fs, mut fs_out, mut fs_ev) = FsEngine::new(FsRole::Viewer);
+            let _ = tunnel
+                .send_packet(&DataPacket::Control(ControlMessage::SessionAction {
+                    action: "fs2".into(),
+                    target_user: None,
+                    delay_secs: None,
+                }))
+                .await;
             let mut tick_n = 0u32;
             let mut last_vf_seq = 0u64;
             let mut last_kf_req = Instant::now() - Duration::from_secs(2);
@@ -423,7 +447,9 @@ impl RemoteSession {
                         if seq != last_clip_seq {
                             last_clip_seq = seq;
                             let files = read_clipboard_files();
-                            if !files.is_empty() {
+                            if !files.is_empty() && fs.peer_ready {
+                                fs.push(Uuid::new_v4(), files, agentdesk_protocol::FsDest::Clipboard, agentdesk_protocol::FsConflict::Overwrite);
+                            } else if !files.is_empty() {
                                 if let Ok(n) = tunnel.send_files_to_target(&files, FileDropTarget::Clipboard).await {
                                     if n > 0 {
                                         let _ = ev_tx.send(TunnelEvent::Clipboard(format!("{n} archivo(s) listos para pegar")));
@@ -436,6 +462,26 @@ impl RemoteSession {
                                 }
                             }
                         }
+                    }
+                    Some(cmd) = fs_cmd_rx.recv() => {
+                        match cmd {
+                            FsCmd::Request(op) => {
+                                fs.request(op);
+                            }
+                            FsCmd::Push { job, paths, dest, conflict } => fs.push(job, paths, dest, conflict),
+                            FsCmd::Pull { job, paths, local_dest, conflict } => fs.pull(job, paths, local_dest, conflict),
+                            FsCmd::Cancel(job) => fs.cancel(job),
+                            FsCmd::LegacyPush(paths) => {
+                                let _ = file_tx_legacy.send((paths, FileDropTarget::Desktop));
+                            }
+                        }
+                    }
+                    Some(ev) = fs_ev.recv() => {
+                        if let FsEvent::Finished { incoming: true, ok: true, dest: agentdesk_protocol::FsDest::Clipboard, top_level, .. } = &ev {
+                            let _ = write_clipboard_files(top_level);
+                            last_clip_seq = clipboard_sequence_number();
+                        }
+                        let _ = ev_tx.send(TunnelEvent::Fs(ev));
                     }
                     p2p_res = async {
                         match p2p_ep_rx.as_mut() {
@@ -636,6 +682,9 @@ impl RemoteSession {
                             Ok(DataPacket::Control(ControlMessage::RebootPending { delay_secs, reason })) => {
                                 let _ = ev_tx.send(TunnelEvent::RebootPending(delay_secs, reason));
                             }
+                            Ok(DataPacket::Control(m)) if FsEngine::is_fs_message(&m) => {
+                                fs.handle(m);
+                            }
                             Ok(DataPacket::Control(ControlMessage::Terminate { reason })) => {
                                 let _ = ev_tx.send(TunnelEvent::Ended(reason));
                                 break;
@@ -645,6 +694,13 @@ impl RemoteSession {
                                 break;
                             }
                             _ => {}
+                        }
+                    }
+                    // Último: los bloques de archivo usan solo el hueco que dejan video y entrada.
+                    Some(fs_pkt) = fs_out.recv() => {
+                        if tunnel.send_packet(&fs_pkt).await.is_err() {
+                            let _ = ev_tx.send(TunnelEvent::Ended("Conexión cerrada".into()));
+                            break;
                         }
                     }
                 }
@@ -707,6 +763,11 @@ impl RemoteSession {
             dark: launch.dark,
             out_tx,
             file_tx,
+            fs_cmd_tx,
+            fs_ready: None,
+            fs_book: TransferBook::default(),
+            files_win: None,
+            files_view: None,
             rx: ev_rx,
             on_ended: launch.on_ended,
             current_frame: None,
@@ -763,6 +824,7 @@ impl RemoteSession {
             manual_disconnect: false,
             terminate_sent: false,
             notified_end: false,
+            close_file_browser: false,
             ui: ToolbarUi::new(launch.allow_control),
         }
     }
@@ -806,6 +868,15 @@ impl RemoteSession {
                 }
                 TunnelEvent::Clipboard(txt) => {
                     self.status_line = format!("Portapapeles recibido ({} chars)", txt.len());
+                }
+                TunnelEvent::Fs(ev) => {
+                    if matches!(ev, FsEvent::Hello(_)) {
+                        self.fs_ready = Some(true);
+                    }
+                    self.fs_book.apply(&ev);
+                    if let Some(view) = self.files_view.as_ref().and_then(|w| w.upgrade()) {
+                        view.update(cx, |b, cx| b.on_fs_event(&ev, cx));
+                    }
                 }
                 TunnelEvent::FileAck(msg) => {
                     self.file_status = msg.clone();
@@ -900,6 +971,7 @@ impl RemoteSession {
     /// streaming and the session listed as connected.
     pub fn finish_session(&mut self, reboot_arm: bool) {
         self.manual_disconnect = true;
+        self.close_file_browser = true;
         if !self.notified_end {
             self.notified_end = true;
             let _ = self.on_ended.send(ViewerEndedNotice {
@@ -1272,6 +1344,13 @@ impl Render for RemoteSession {
         let toolbar = self.render_floating_toolbar(p, cx);
         let popover = self.render_toolbar_popover(p, cx);
         let toast = self.render_status_toast(p);
+        let transfer_toast = self.render_transfer_toast(p, cx);
+        if self.close_file_browser {
+            self.close_file_browser = false;
+            if let Some(h) = self.files_win.take() {
+                let _ = h.update(cx, |_, window, _| window.remove_window());
+            }
+        }
 
         div()
             .flex()
@@ -1674,6 +1753,7 @@ impl Render for RemoteSession {
                 )
             })
             .when_some(toast, |this, t| this.child(t))
+            .when_some(transfer_toast, |this, t| this.child(t))
             .when(popover.is_some(), |this| {
                 this.child(
                     div()
@@ -2796,9 +2876,9 @@ impl RemoteSession {
             )
             .child(vsep(p))
             .child(
-                side_btn("tb-files", IconName::FolderUp, "Archivos", SidePanel::Files).on_click(cx.listener(
+                side_btn("tb-files", IconName::FolderUp, "Explorador de archivos", SidePanel::Files).on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.toggle_side(SidePanel::Files);
+                        this.open_file_browser(cx);
                         cx.notify();
                     },
                 )),
@@ -2896,6 +2976,143 @@ impl RemoteSession {
             .flex()
             .justify_center()
             .child(bar)
+    }
+
+    /// Abre (o trae al frente) la ventana del explorador de dos paneles.
+    fn open_file_browser(&mut self, cx: &mut Context<Self>) {
+        if let Some(h) = self.files_win.as_ref() {
+            if h.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                return;
+            }
+        }
+        let (dark, label, cmd, ready, book) = (
+            self.dark,
+            self.label.to_string(),
+            self.fs_cmd_tx.clone(),
+            self.fs_ready,
+            self.fs_book.clone(),
+        );
+        let title = format!("Archivos · {label} — AgentDesk");
+        let handle = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(160.), px(110.)),
+                    size: size(px(1180.), px(720.)),
+                })),
+                titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
+                ..Default::default()
+            },
+            move |window, cx| cx.new(|cx| FileBrowser::new(dark, label, cmd, ready, book, window, cx)),
+        );
+        if let Ok(h) = handle {
+            self.files_view = h.update(cx, |_, _, cx| cx.entity().downgrade()).ok();
+            self.files_win = Some(h);
+        }
+    }
+
+    /// Ventana del explorador abierta (las copias se ven ahí y no hace falta el aviso).
+    fn file_browser_open(&self, cx: &mut App) -> bool {
+        self.files_view.as_ref().is_some_and(|w| w.upgrade().is_some())
+            && self.files_win.as_ref().is_some_and(|h| h.update(cx, |_, _, _| ()).is_ok())
+    }
+
+    /// Aviso de progreso abajo a la derecha (junto a la bandeja cuando el visor está maximizado),
+    /// como el "Recibiendo portapapeles - 58%": copias del portapapeles siempre, y las del
+    /// explorador cuando su ventana está cerrada.
+    fn render_transfer_toast(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::Icon;
+        let browser_open = self.file_browser_open(cx);
+        let items: Vec<_> = self
+            .fs_book
+            .items
+            .iter()
+            .filter(|t| t.clipboard || !browser_open)
+            .filter(|t| t.finished_at.map_or(true, |at| at.elapsed() < Duration::from_secs(4)))
+            .take(3)
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .right(px(14.))
+                .bottom(px(16.))
+                .w(px(320.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(items.into_iter().enumerate().map(|(i, t)| {
+                    let running = t.state == TransferState::Running;
+                    let pct = t.pct();
+                    let verb = if t.incoming { "Recibiendo" } else { "Enviando" };
+                    let title = match (&t.state, t.clipboard) {
+                        (TransferState::Running, true) => format!("{verb} portapapeles · {pct:.0}%"),
+                        (TransferState::Running, false) => format!("{verb} {} · {pct:.0}%", t.label),
+                        (TransferState::Done(_), true) => "Portapapeles listo para pegar".to_string(),
+                        (TransferState::Done(_), false) => format!("{} copiado", t.label),
+                        (TransferState::Failed(_), _) => "No se pudo copiar".to_string(),
+                    };
+                    let (icon, color) = match &t.state {
+                        TransferState::Running => (IconName::ClipboardCopy, p.accent),
+                        TransferState::Done(_) => (IconName::CircleCheck, p.success),
+                        TransferState::Failed(_) => (IconName::CircleX, p.danger),
+                    };
+                    let icon = if running && !t.clipboard {
+                        if t.incoming { IconName::Download } else { IconName::Upload }
+                    } else {
+                        icon
+                    };
+                    let sub = if running && !t.current.is_empty() { format!("{} · {}", t.current, t.detail()) } else { t.detail() };
+                    let job = t.job;
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgba((p.panel << 8) | 0xF2))
+                        .shadow_lg()
+                        .child(Icon::new(icon).size(px(18.)).text_color(rgb(color)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(5.))
+                                .child(div().text_xs().font_semibold().text_color(rgb(p.text)).truncate().child(title))
+                                .when(running, |d| d.child(progress_bar(pct, p.accent, p)))
+                                .child(div().text_xs().text_color(rgb(p.muted)).truncate().child(sub)),
+                        )
+                        .when(running, |d| {
+                            d.child(
+                                div()
+                                    .id(("tt-cancel", i))
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(24.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .text_color(rgb(p.muted))
+                                    .hover(|s| s.bg(rgb(p.raised)).text_color(rgb(p.text)))
+                                    .child(Icon::new(IconName::X).size(px(14.)))
+                                    .tooltip(crate::ui::tip("Cancelar"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.fs_cmd_tx.send(FsCmd::Cancel(job));
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                })),
+        )
     }
 
     /// Aviso pequeño abajo a la izquierda (transferencias y estado).
