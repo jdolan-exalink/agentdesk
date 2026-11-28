@@ -806,6 +806,15 @@ impl Client {
         if std::env::var("AGENTDESK_TREE_DEMO").is_ok_and(|v| v == "1") {
             client.apply_tree_demo();
         }
+        // AGENTDESK_QUICK_MENU_DEMO=1 (o =texto, que se escribe en el cuadro): Inicio con el
+        // desplegable de recientes abierto.
+        if let Ok(q) = std::env::var("AGENTDESK_QUICK_MENU_DEMO") {
+            client.page = Page::Home;
+            if q != "1" {
+                client.quick_menu_skip_change = true;
+                client.quick_id.update(cx, |st, cx| st.set_value(q, window, cx));
+            }
+        }
         client.check_server(cx);
         client.schedule_update_checks(cx);
         client.restart_host(cx);
