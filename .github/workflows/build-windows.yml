@@ -1,0 +1,56 @@
+# Compila los exes de Windows del cliente desde el código público.
+# SignPath Foundation firma solo binarios compilados por CI desde el repo
+# público: este workflow sube los exes como artefacto, que es lo que SignPath
+# toma para firmar. Cuando SignPath apruebe el proyecto, se agrega el paso de
+# firma (signpath/github-action-submit-signing-request) con sus secrets.
+name: build-windows
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths: ['apps/**', 'crates/**', 'vendor/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/build-windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust (x86_64-pc-windows-gnu, igual que la PC de release)
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: windows-gnu-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-gnu-
+
+      - name: Build
+        run: cargo build --release --locked -p agentdesk-desktop-gpui -p agentdesk-host -p agentdesk-quicksupport --bin agentdesk-desktop-gpui --bin agentdesk-host --bin agentdesk-quicksupport
+
+      - name: Exes con versión
+        shell: pwsh
+        run: |
+          $V = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target\release\agentdesk-desktop-gpui.exe "dist\agentdesk-desktop-v$V-x64.exe"
+          Copy-Item target\release\agentdesk-desktop-gpui.exe "dist\agentdesk-setup-v$V-x64.exe"
+          Copy-Item target\release\agentdesk-host.exe "dist\agentdesk-host-v$V-x64.exe"
+          Copy-Item target\release\agentdesk-quicksupport.exe "dist\agentdesk-quicksupport-v$V-x64.exe"
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentdesk-windows-x64
+          path: dist/*.exe
+          if-no-files-found: error
