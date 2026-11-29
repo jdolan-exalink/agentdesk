@@ -87,6 +87,7 @@ fn template_icon(icon: &str) -> IconName {
         "rotate" => IconName::RotateCcw,
         "printer" => IconName::Printer,
         "power" => IconName::Power,
+        "shield" => IconName::ShieldCheck,
         _ => IconName::Zap,
     }
 }
@@ -113,6 +114,7 @@ fn task_icon(s: &ScriptDto) -> IconName {
         "service" => IconName::RotateCcw,
         "spooler" => IconName::Printer,
         "reboot" => IconName::Power,
+        "security" => IconName::ShieldCheck,
         _ => IconName::Zap,
     }
 }
@@ -169,6 +171,8 @@ pub struct AutoState {
     pub busy: bool,
     pub brief: Option<DailyBriefDto>,
     pub brief_busy: bool,
+    pub security: Option<agentdesk_protocol::SecurityOverviewDto>,
+    pub security_busy: bool,
 }
 
 pub fn new_auto_state(window: &mut Window, cx: &mut Context<Client>) -> AutoState {
@@ -199,6 +203,8 @@ pub fn new_auto_state(window: &mut Window, cx: &mut Context<Client>) -> AutoStat
         busy: false,
         brief: None,
         brief_busy: false,
+        security: None,
+        security_busy: false,
     }
 }
 
@@ -317,11 +323,15 @@ impl Client {
                     let tpl: Vec<TaskTemplateDto> =
                         if need_templates { get_json(&base, &tok, "/api/v1/task-templates").unwrap_or_default() } else { Vec::new() };
                     let me = signing_identity(false).map(|i| pubkey_b64(&i));
-                    Some((scripts, runs, sch, signers, tpl, me))
+                    let sec: Option<agentdesk_protocol::SecurityOverviewDto> = get_json(&base, &tok, "/api/v1/automation/security").ok();
+                    Some((scripts, runs, sch, signers, tpl, me, sec))
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if let Some((s, r, sch, signers, tpl, me)) = res {
+                if let Some((s, r, sch, signers, tpl, me, sec)) = res {
+                    if sec.is_some() {
+                        this.auto.security = sec;
+                    }
                     let pending = r.iter().any(|x| x.pending > 0);
                     this.scripts = s;
                     this.script_runs = r;
@@ -636,6 +646,7 @@ impl Client {
             remediation_script_id: self.auto.remediation.filter(|_| self.auto.kind == "check"),
             auto_remediate: self.auto.auto_fix && self.auto.kind == "check",
             queue_hours: Some(if self.auto.queue { 48 } else { 0 }),
+            all_devices: false,
         };
         self.script_status = if schedule_at.is_some() { "Programando…".into() } else { "Ejecutando…".into() };
         cx.notify();
@@ -1608,7 +1619,168 @@ impl Client {
             .when_some(fix_list, |d, l| d.child(l))
     }
 
+
+    /// Crea las tareas de "Actualizaciones de seguridad" (Windows y Linux), las firma y las
+    /// programa todos los días a las 07:00 en todos los equipos.
+    fn enable_daily_security(&mut self, cx: &mut Context<Self>) {
+        let Some((base, tok, org, me)) = self.api_ctx(cx) else { return };
+        let Some(tpl) = self.auto.templates.iter().find(|t| t.id == "security").cloned() else {
+            self.script_status = "El servidor todavía no tiene la plantilla de seguridad (actualizalo a 0.2.1).".into();
+            cx.notify();
+            return;
+        };
+        let existing: Vec<ScriptDto> = self.scripts.iter().filter(|s| s.template == "security").cloned().collect();
+        let Some(at) = next_local_time("07:00") else { return };
+        self.auto.security_busy = true;
+        self.script_status = "Activando el chequeo diario de seguridad…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res: Result<usize, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut n = 0;
+                    for v in &tpl.variants {
+                        let task = match existing.iter().find(|s| s.shell == v.shell) {
+                            Some(s) => s.clone(),
+                            None => post_json::<_, ScriptDto>(&base, &tok, "/api/v1/scripts", v)?,
+                        };
+                        let task = if task.signature.is_none() { sign_task_blocking(&base, &tok, org, &me, &task)? } else { task };
+                        let req = RunScriptRequest {
+                            script_id: Some(task.id),
+                            schedule_at: Some(at),
+                            every_minutes: Some(1440),
+                            queue_hours: Some(24),
+                            all_devices: true,
+                            ..Default::default()
+                        };
+                        let _: serde_json::Value = post_json(&base, &tok, "/api/v1/scripts/run", &req)?;
+                        // Y una primera pasada ahora, para no esperar a mañana.
+                        let now = RunScriptRequest { script_id: Some(task.id), queue_hours: Some(24), all_devices: true, ..Default::default() };
+                        let _: serde_json::Value = post_json(&base, &tok, "/api/v1/scripts/run", &now)?;
+                        n += 1;
+                    }
+                    Ok(n)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.auto.security_busy = false;
+                this.script_status = match res {
+                    Ok(_) => "Chequeo de seguridad activo: corre ahora y todos los días a las 07:00 en todos los equipos.".into(),
+                    Err(e) => format!("No se pudo activar: {e}"),
+                };
+                this.load_scripts(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn render_security_card(&mut self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let active = self.script_schedules.iter().any(|s| s.template == "security" && s.enabled);
+        let admin = self.is_admin();
+        let busy = self.auto.security_busy;
+        let sec = self.auto.security.clone().unwrap_or_default();
+        let at_risk: Vec<agentdesk_protocol::DeviceSecurityDto> =
+            sec.devices.iter().filter(|d| !d.kev.is_empty() || d.critical > 0 || d.important > 0).cloned().collect();
+        let exploited = sec.devices.iter().filter(|d| !d.kev.is_empty()).count();
+        let critical = sec.devices.iter().filter(|d| d.critical > 0).count();
+        let checked = sec.devices.len();
+        let mut c = card(p).flex().flex_col().gap(px(8.)).p(px(14.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(Icon::new(IconName::ShieldCheck).size(px(18.)).text_color(rgb(if exploited > 0 { p.danger } else if active { p.success } else { p.muted })))
+                .child(div().text_sm().font_semibold().child("Actualizaciones de seguridad"))
+                .child(div().text_xs().text_color(rgb(p.muted)).child(if active {
+                    "todos los días a las 07:00 en todos los equipos".to_string()
+                } else {
+                    "qué parches críticos faltan, cruzado con las vulnerabilidades que se están explotando".to_string()
+                }))
+                .child(div().flex_1())
+                .when(checked > 0, |d| {
+                    d.child(status_pill(format!("{exploited} explotadas"), p.danger, p.bad_soft))
+                        .child(status_pill(format!("{critical} con críticas"), p.warning, p.warn_soft))
+                        .child(status_pill(format!("{checked} revisados"), p.success, p.badge_ok_bg))
+                })
+                .when(!active && admin, |d| {
+                    d.child(
+                        primary_btn("sec-enable", Some(IconName::ShieldCheck), if busy { "Activando…" } else { "Activar chequeo diario" }, p)
+                            .on_click(cx.listener(|this, _, _, cx| this.enable_daily_security(cx))),
+                    )
+                }),
+        );
+        if sec.kev_entries > 0 {
+            c = c.child(div().text_xs().text_color(rgb(p.faint)).child(format!(
+                "Catálogo de vulnerabilidades explotadas de CISA (KEV): {} entradas, actualizado {}",
+                sec.kev_entries,
+                sec.kev_updated_at.map(|t| t.with_timezone(&Local).format("%d/%m %H:%M").to_string()).unwrap_or_default()
+            )));
+        }
+        for d in at_risk.into_iter().take(12) {
+            let did = d.device_id;
+            let kev = d.kev.iter().map(|k| if k.name.is_empty() { k.cve.clone() } else { format!("{} ({})", k.cve, k.name) }).collect::<Vec<_>>();
+            let top: Vec<String> = d
+                .updates
+                .iter()
+                .filter(|u| u.severity == "Critical" || !u.cves.is_empty())
+                .take(3)
+                .map(|u| if u.kb.is_empty() { u.title.clone() } else { format!("{} {}", u.kb, u.title) })
+                .collect();
+            let fix = self
+                .scripts
+                .iter()
+                .find(|s| s.template == "updates" && ((s.shell == "bash") == (crate::os_icons::os_family(&d.os_name) != crate::os_icons::OsFamily::Windows)))
+                .map(|s| s.id);
+            c = c.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .py(px(6.))
+                    .border_t_1()
+                    .border_color(rgb(p.border))
+                    .child(crate::os_icons::device_os_icon("", &d.os_name, "desktop").size(px(15.)).text_color(rgb(p.muted)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().text_sm().font_medium().child(d.hostname.clone()))
+                                    .when(!d.kev.is_empty(), |x| x.child(status_pill("explotada", p.danger, p.bad_soft)))
+                                    .child(div().text_xs().text_color(rgb(p.muted)).child(format!(
+                                        "{} críticas · {} importantes · {} otras",
+                                        d.critical, d.important, d.other
+                                    ))),
+                            )
+                            .when(!kev.is_empty(), |x| x.child(div().text_xs().text_color(rgb(p.danger)).truncate().child(kev.join(" · "))))
+                            .when(kev.is_empty() && !top.is_empty(), |x| {
+                                x.child(div().text_xs().text_color(rgb(p.muted)).truncate().child(top.join(" · ")))
+                            }),
+                    )
+                    .when_some(fix, |x, sid| {
+                        x.child(
+                            ghost_btn(SharedString::from(format!("sec-fix-{did}")), Some(IconName::Download), "Instalar", p)
+                                .on_click(cx.listener(move |this, _, _, cx| this.run_fix(sid, vec![did], cx))),
+                        )
+                    }),
+            );
+        }
+        c
+    }
     fn render_policies(&mut self, cx: &mut Context<Self>) -> Div {
+        let sec_card = self.render_security_card(cx);
+        div().flex().flex_col().gap_3().child(sec_card).child(self.render_policy_list(cx))
+    }
+
+    fn render_policy_list(&mut self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
         let mut c = card(p).flex().flex_col().p(px(8.));
         if self.script_schedules.is_empty() {
@@ -2005,6 +2177,8 @@ impl Client {
                         (_, "disk") => (IconName::HardDrive, if it.level == "critical" { p.danger } else { p.warning }),
                         (_, "offline") => (IconName::Unlink, p.warning),
                         (_, "queued") => (IconName::Inbox, p.accent),
+                        ("critical", "security") => (IconName::ShieldCheck, p.danger),
+                        (_, "security") => (IconName::ShieldCheck, p.warning),
                         ("ok", _) => (IconName::CircleCheck, p.success),
                         ("critical", _) => (IconName::CircleAlert, p.danger),
                         _ => (IconName::TriangleAlert, p.warning),
@@ -2111,6 +2285,31 @@ impl Client {
             {"id": Uuid::from_u128(33), "script_id": Uuid::from_u128(15), "script_name": "Actualizar paquetes (Linux)", "target_label": "SERVER01", "next_run_at": now, "every_minutes": 1440, "enabled": false, "kind": "action", "queue_hours": 48}
         ]))
         .unwrap_or_default();
+        self.auto.security = serde_json::from_value(serde_json::json!({
+            "kev_updated_at": now, "kev_entries": 1808,
+            "devices": [
+                {"device_id": d(0), "hostname": "ADM1", "os_name": "Windows 11 Pro", "checked_at": now, "critical": 2, "important": 3, "other": 1,
+                 "kev": [{"cve": "CVE-2024-38063", "name": "Microsoft Windows TCP/IP Remote Code Execution"}],
+                 "updates": [{"severity": "Critical", "kb": "KB5044284", "cves": ["CVE-2024-38063"], "title": "Actualización acumulativa 2024-10 para Windows 11"}]},
+                {"device_id": d(3), "hostname": "ISLA2", "os_name": "Windows 11 Pro", "checked_at": now, "critical": 1, "important": 0, "other": 2, "kev": [],
+                 "updates": [{"severity": "Critical", "kb": "KB5043080", "cves": [], "title": "Actualización de seguridad de .NET"}]},
+                {"device_id": d(6), "hostname": "SHOP", "os_name": "Debian GNU/Linux 12", "checked_at": now, "critical": 0, "important": 5, "other": 0, "kev": [],
+                 "updates": [{"severity": "Important", "kb": "libssl3", "cves": [], "title": "libssl3"}]}
+            ]
+        }))
+        .ok();
+        self.script_schedules.insert(
+            0,
+            serde_json::from_value(serde_json::json!({"id": Uuid::from_u128(34), "script_id": Uuid::from_u128(16), "script_name": "Actualizaciones de seguridad",
+                "target_label": "todos los equipos", "next_run_at": now, "every_minutes": 1440, "enabled": true, "kind": "check", "template": "security",
+                "all_devices": true, "queue_hours": 24, "counts": {"ok": 52, "warning": 9, "critical": 3}}))
+            .unwrap(),
+        );
+        self.scripts.push(
+            serde_json::from_value(serde_json::json!({"id": Uuid::from_u128(17), "name": "Instalar actualizaciones de Windows", "description": "", "shell": "powershell",
+                "body": "...", "timeout_secs": 3600, "updated_at": now, "kind": "action", "template": "updates", "version": 1, "signature": sig, "signer_name": "Juan", "params": []}))
+            .unwrap(),
+        );
         self.auto.chat = vec![ChatTurn {
             ask: "Instalá 7-Zip en todo ALBA, pero no en servidores".into(),
             reply: "Encontré 212 equipos en ALBA; 2 son servidores Linux y los dejo afuera. Te propongo esto:".into(),

@@ -1523,6 +1523,10 @@ pub struct RunScriptRequest {
     /// Equipos apagados: horas que la tarea espera en cola (0 = no espera; por defecto 48).
     #[serde(default)]
     pub queue_hours: Option<i32>,
+    /// Todos los equipos de la organización (las políticas lo resuelven en cada corrida,
+    /// así los equipos nuevos entran solos).
+    #[serde(default)]
+    pub all_devices: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -1633,6 +1637,58 @@ pub struct ScriptScheduleDto {
     /// Cumplimiento según la última ejecución: estado → cantidad de equipos.
     #[serde(default)]
     pub counts: std::collections::BTreeMap<String, i64>,
+    #[serde(default)]
+    pub all_devices: bool,
+    #[serde(default)]
+    pub template: String,
+}
+
+/// Una actualización que le falta a un equipo (del chequeo de seguridad diario).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct MissingUpdateDto {
+    /// Critical | Important | Moderate | Low | Unspecified
+    pub severity: String,
+    #[serde(default)]
+    pub kb: String,
+    #[serde(default)]
+    pub cves: Vec<String>,
+    pub title: String,
+}
+
+/// Vulnerabilidad que se está explotando activamente (catálogo KEV de CISA).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct KevHitDto {
+    pub cve: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Estado de actualizaciones de seguridad de un equipo.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeviceSecurityDto {
+    pub device_id: Uuid,
+    pub hostname: String,
+    #[serde(default)]
+    pub os_name: String,
+    pub checked_at: Option<DateTime<Utc>>,
+    pub critical: i32,
+    pub important: i32,
+    pub other: i32,
+    #[serde(default)]
+    pub kev: Vec<KevHitDto>,
+    #[serde(default)]
+    pub updates: Vec<MissingUpdateDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SecurityOverviewDto {
+    #[serde(default)]
+    pub devices: Vec<DeviceSecurityDto>,
+    /// Cuándo se bajó el catálogo KEV y cuántas entradas tiene (0 = no se pudo bajar).
+    #[serde(default)]
+    pub kev_updated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub kev_entries: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

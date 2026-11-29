@@ -394,6 +394,57 @@ shutdown -r +"$min" "${AD_MENSAJE:-AgentDesk: reinicio por mantenimiento}"
 echo "AGENTDESK_RESULT: reinicio en $min minutos"
 "##;
 
+const SECURITY_PS: &str = r##"
+$session = New-Object -ComObject Microsoft.Update.Session
+$searcher = $session.CreateUpdateSearcher()
+$searcher.Online = $true
+$found = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'").Updates
+$crit = 0; $imp = 0; $oth = 0
+foreach ($u in $found) {
+  $sev = "$($u.MsrcSeverity)"
+  if (-not $sev) { $sev = 'Unspecified' }
+  $kb = (@($u.KBArticleIDs) | ForEach-Object { "KB$_" }) -join ','
+  $cves = (@($u.CveIDs) | ForEach-Object { "$_" }) -join ','
+  $title = ("$($u.Title)" -replace '\|', '/')
+  Write-Output "AGENTDESK_UPDATE: $sev|$kb|$cves|$title"
+  switch ($sev) { 'Critical' { $crit++ } 'Important' { $imp++ } default { $oth++ } }
+}
+Write-Output "AGENTDESK_UPDATES_SCANNED: $($found.Count)"
+Write-Output "AGENTDESK_VALUE: $crit"
+$lvl = if ($crit -gt 0) { 'critical' } elseif ($imp -gt 0) { 'warning' } else { 'ok' }
+Write-Output "AGENTDESK_CHECK: $lvl faltan $crit críticas, $imp importantes y $oth otras actualizaciones"
+"##;
+
+const SECURITY_SH: &str = r##"
+tmp=$(mktemp)
+if command -v apt-get >/dev/null 2>&1; then
+  apt-get update -qq >/dev/null 2>&1
+  apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | awk '/^Inst /{
+    pkg=$2; sev="Low"; if (tolower($0) ~ /security/) sev="Important";
+    print "AGENTDESK_UPDATE: " sev "|" pkg "||" pkg }' > "$tmp"
+elif command -v dnf >/dev/null 2>&1; then
+  dnf -q updateinfo list --updates 2>/dev/null | awk 'NF>=3{
+    split($2,a,"/"); sev=a[1]; if (sev=="" || index($2,"/")==0) sev="Low";
+    print "AGENTDESK_UPDATE: " sev "|" $1 "||" $3 }' > "$tmp"
+  # CVE de cada aviso de seguridad (para cruzar con el catálogo de vulnerabilidades explotadas).
+  dnf -q updateinfo list --security --with-cve 2>/dev/null | awk '$1 ~ /^CVE-/{ print "AGENTDESK_UPDATE: Info||" $1 "|" $3 }' >> "$tmp"
+elif command -v zypper >/dev/null 2>&1; then
+  zypper -q --non-interactive list-patches --category security 2>/dev/null | awk -F'|' 'NR>2 && NF>4{
+    gsub(/ /,"",$4); sev=$4; s="Low"; if (sev=="critical") s="Critical"; else if (sev=="important") s="Important"; else if (sev=="moderate") s="Moderate";
+    print "AGENTDESK_UPDATE: " s "|" $2 "||" $2 }' > "$tmp"
+fi
+cat "$tmp"
+crit=$(grep -c '^AGENTDESK_UPDATE: Critical' "$tmp")
+imp=$(grep -c '^AGENTDESK_UPDATE: Important' "$tmp")
+all=$(grep '^AGENTDESK_UPDATE:' "$tmp" | grep -vc '^AGENTDESK_UPDATE: Info')
+rm -f "$tmp"
+oth=$((all - crit - imp))
+echo "AGENTDESK_UPDATES_SCANNED: $all"
+echo "AGENTDESK_VALUE: $crit"
+lvl=ok; [ "$imp" -gt 0 ] && lvl=warning; [ "$crit" -gt 0 ] && lvl=critical
+echo "AGENTDESK_CHECK: $lvl faltan $crit críticas, $imp importantes y $oth otras actualizaciones"
+"##;
+
 /// Las plantillas, en el orden en que se muestran.
 pub fn templates() -> Vec<TaskTemplateDto> {
     let prog = || p("programa", "Programa", "package", true, "", "ID de winget (ej. 7zip.7zip) o paquete de apt/dnf");
@@ -496,6 +547,17 @@ pub fn templates() -> Vec<TaskTemplateDto> {
             ],
         },
         TaskTemplateDto {
+            id: "security".into(),
+            name: "Actualizaciones de seguridad".into(),
+            description: "Qué parches críticos le faltan a cada equipo, cruzado con las vulnerabilidades que se están explotando (CISA KEV)".into(),
+            icon: "shield".into(),
+            kind: "check".into(),
+            variants: vec![
+                variant("Actualizaciones de seguridad", "", "powershell", SECURITY_PS, "check", vec![], 900, false, "security"),
+                variant("Actualizaciones de seguridad (Linux)", "", "bash", SECURITY_SH, "check", vec![], 600, false, "security"),
+            ],
+        },
+        TaskTemplateDto {
             id: "updates".into(),
             name: "Instalar actualizaciones".into(),
             description: "Windows Update o apt/dnf upgrade; reinicia solo si lo pedís".into(),
@@ -556,7 +618,7 @@ mod tests {
     #[test]
     fn templates_are_well_formed() {
         let t = super::templates();
-        assert!(t.len() >= 10);
+        assert!(t.len() >= 12);
         for tpl in &t {
             assert!(!tpl.variants.is_empty(), "{}", tpl.id);
             for v in &tpl.variants {

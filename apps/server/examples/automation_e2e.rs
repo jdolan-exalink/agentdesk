@@ -391,6 +391,40 @@ async fn main() {
     let rt = api.post(&format!("/api/v1/script-runs/{r}/retry"), json!({})).await;
     assert!(rt["run_id"].is_string());
     ok("reintentar crea una ejecución nueva con los que fallaron");
+    // 14. Actualizaciones de seguridad cruzadas con el catálogo KEV de CISA (0.2.1).
+    let mut sec_task = serde_json::from_value::<ScriptDto>(
+        api.post(
+            "/api/v1/scripts",
+            json!({ "name": "Seguridad e2e", "shell": "bash", "kind": "check", "template": "security",
+                    "body": "echo 'AGENTDESK_UPDATE: Critical|KB500|CVE-2021-44228|Log4j'\necho 'AGENTDESK_UPDATE: Important|KB501||Otra'\necho 'AGENTDESK_UPDATES_SCANNED: 2'\necho 'AGENTDESK_CHECK: critical faltan 1 críticas, 1 importantes y 0 otras actualizaciones'" }),
+        )
+        .await,
+    )
+    .unwrap();
+    sec_task = sign(&api, org, &root, &sec_task).await;
+    let r = run(&api, json!({ "script_id": sec_task.id, "all_devices": true })).await;
+    let w = wait_run(&api, &r, 60).await;
+    let on: Vec<&ScriptRunResultDto> = w.results.iter().filter(|x| ids.contains(&x.device_id)).collect();
+    assert_eq!(on.len(), 3, "todos los equipos: {:?}", w.results);
+    assert!(on.iter().all(|x| x.status == "critical"), "{on:?}");
+    let sec: SecurityOverviewDto = serde_json::from_value(api.get("/api/v1/automation/security").await).unwrap();
+    let d0 = sec.devices.iter().find(|d| d.device_id == ids[0]).expect("estado de seguridad");
+    assert_eq!((d0.critical, d0.important), (1, 1));
+    if sec.kev_entries > 0 {
+        assert_eq!(d0.kev.first().map(|k| k.cve.as_str()), Some("CVE-2021-44228"));
+        assert!(on[0].summary.contains("explotada"), "{}", on[0].summary);
+        let b: DailyBriefDto = serde_json::from_value(api.get("/api/v1/automation/brief").await).unwrap();
+        assert!(b.items.iter().any(|i| i.kind == "security" && i.level == "critical"), "{:?}", b.items);
+        ok(&format!("seguridad: Log4Shell detectada como explotada (catálogo KEV con {} entradas) y en el resumen del día", sec.kev_entries));
+    } else {
+        ok("seguridad: guardada (sin internet para bajar el catálogo KEV)");
+    }
+    let v = api.post("/api/v1/scripts/run", json!({ "script_id": sec_task.id, "all_devices": true, "schedule_at": chrono::Utc::now(), "every_minutes": 1440 })).await;
+    assert_eq!(v["scheduled"], true);
+    let sch: Vec<ScriptScheduleDto> = serde_json::from_value(api.get("/api/v1/script-schedules").await).unwrap();
+    assert!(sch.iter().any(|s| s.all_devices && s.template == "security" && s.target_label == "todos los equipos"));
+    ok("política diaria para todos los equipos");
+
     for (mut c, d) in extra {
         let _ = c.kill();
         let _ = c.wait();

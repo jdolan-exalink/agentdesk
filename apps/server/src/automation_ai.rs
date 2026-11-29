@@ -387,6 +387,62 @@ async fn build_brief(state: &AppState, org: Uuid) -> Result<DailyBriefDto, ApiEr
         });
     }
 
+    // Actualizaciones de seguridad (chequeo diario + catálogo KEV de CISA).
+    let fix_updates: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM scripts WHERE organization_id = $1 AND template = 'updates' ORDER BY (shell = 'powershell') DESC, updated_at DESC LIMIT 1",
+    )
+    .bind(org)
+    .fetch_optional(&state.pool)
+    .await?;
+    let sec = sqlx::query(
+        "SELECT s.device_id, d.hostname, s.critical, s.important, jsonb_array_length(s.kev) AS kev_n, s.kev
+         FROM device_security s JOIN devices d ON d.id = s.device_id
+         WHERE s.organization_id = $1 AND (s.critical > 0 OR jsonb_array_length(s.kev) > 0)
+         ORDER BY jsonb_array_length(s.kev) DESC, s.critical DESC",
+    )
+    .bind(org)
+    .fetch_all(&state.pool)
+    .await?;
+    let exploited: Vec<&sqlx::postgres::PgRow> = sec.iter().filter(|r| r.get::<i32, _>("kev_n") > 0).collect();
+    if !exploited.is_empty() {
+        let mut cves: Vec<String> = exploited
+            .iter()
+            .flat_map(|r| {
+                serde_json::from_value::<Vec<agentdesk_protocol::KevHitDto>>(r.get("kev")).unwrap_or_default().into_iter().map(|k| k.cve)
+            })
+            .collect();
+        cves.sort();
+        cves.dedup();
+        items.push(BriefItem {
+            level: "critical".into(),
+            kind: "security".into(),
+            title: format!("{} equipos con vulnerabilidades que se están explotando", exploited.len()),
+            detail: format!(
+                "{} · {}",
+                exploited.iter().take(5).map(|r| r.get::<String, _>("hostname")).collect::<Vec<_>>().join(", "),
+                cves.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+            ),
+            device_ids: exploited.iter().map(|r| r.get("device_id")).collect(),
+            fix_script_id: fix_updates,
+            fix_label: if fix_updates.is_some() { "Instalar".into() } else { String::new() },
+            ..Default::default()
+        });
+    }
+    let crit: Vec<&sqlx::postgres::PgRow> = sec.iter().filter(|r| r.get::<i32, _>("kev_n") == 0 && r.get::<i32, _>("critical") > 0).collect();
+    if !crit.is_empty() {
+        let total: i32 = crit.iter().map(|r| r.get::<i32, _>("critical")).sum();
+        items.push(BriefItem {
+            level: "warning".into(),
+            kind: "security".into(),
+            title: format!("{} equipos sin parches críticos ({total} en total)", crit.len()),
+            detail: crit.iter().take(6).map(|r| r.get::<String, _>("hostname")).collect::<Vec<_>>().join(", "),
+            device_ids: crit.iter().map(|r| r.get("device_id")).collect(),
+            fix_script_id: fix_updates,
+            fix_label: if fix_updates.is_some() { "Instalar".into() } else { String::new() },
+            ..Default::default()
+        });
+    }
+
     // Equipos que no se conectan hace una semana.
     let stale: Vec<(Uuid, String)> = sqlx::query(
         "SELECT id, hostname FROM devices WHERE organization_id = $1 AND last_heartbeat_at < now() - interval '7 days' ORDER BY last_heartbeat_at",

@@ -8,6 +8,7 @@ pub mod insights;
 pub mod relay;
 pub mod rmm_ai_api;
 pub mod scripts;
+pub mod security;
 pub mod state;
 pub mod task_templates;
 pub mod stun;
@@ -132,6 +133,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/alerts/{id}/remediate", post(scripts::remediate_alert))
         .route("/api/v1/automation/assistant", post(automation_ai::assistant))
         .route("/api/v1/automation/brief", get(automation_ai::brief))
+        .route("/api/v1/automation/security", get(security::overview))
         .route("/api/v1/automation/brief/summary", post(automation_ai::brief_summary))
         .route("/api/v1/ai/oauth/start", get(rmm_ai_api::ai_oauth_start))
         .route("/api/v1/ai/oauth/device/start", post(rmm_ai_api::ai_oauth_device_start))

@@ -670,9 +670,18 @@ pub async fn resolve_targets(
     user_id: Option<(Uuid, String)>,
     device_ids: &[Uuid],
     group_id: Option<Uuid>,
+    all: bool,
 ) -> Result<(Vec<Target>, String), ApiError> {
     let mut ids: Vec<Uuid> = device_ids.to_vec();
     let mut label_parts = Vec::new();
+    if all {
+        label_parts.push("todos los equipos".to_string());
+        let every: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM devices WHERE organization_id = $1")
+            .bind(auth_org)
+            .fetch_all(&state.pool)
+            .await?;
+        ids.extend(every);
+    }
     if let Some(gid) = group_id {
         let name: Option<String> = sqlx::query_scalar("SELECT name FROM device_groups WHERE id = $1 AND organization_id = $2")
             .bind(gid)
@@ -710,7 +719,7 @@ pub async fn resolve_targets(
         .iter()
         .map(|r| Target { device_id: r.get("id"), hostname: r.get("hostname"), os_name: r.get("os_name") })
         .collect();
-    if label_parts.is_empty() || !device_ids.is_empty() {
+    if !all && (label_parts.is_empty() || !device_ids.is_empty()) {
         if targets.len() == 1 && label_parts.is_empty() {
             label_parts.push(targets[0].hostname.clone());
         } else if !device_ids.is_empty() {
@@ -933,7 +942,7 @@ pub async fn run_script(
         load_script(&state, org, rid).await?;
     }
     let (targets, label) =
-        resolve_targets(&state, org, Some((auth.user.id, auth.user.role.clone())), &req.device_ids, req.group_id).await?;
+        resolve_targets(&state, org, Some((auth.user.id, auth.user.role.clone())), &req.device_ids, req.group_id, req.all_devices).await?;
     let queue_hours = req.queue_hours.unwrap_or(DEFAULT_QUEUE_HOURS).clamp(0, 24 * 14);
 
     if let Some(at) = req.schedule_at {
@@ -944,8 +953,8 @@ pub async fn run_script(
         let id = Uuid::new_v4();
         sqlx::query(
             "INSERT INTO script_schedules (id, organization_id, script_id, device_ids, group_id, target_label, next_run_at, every_minutes,
-                    created_by, params, maint_window, rollout, remediation_script_id, auto_remediate, queue_hours)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
+                    created_by, params, maint_window, rollout, remediation_script_id, auto_remediate, queue_hours, all_devices)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
         )
         .bind(id)
         .bind(org)
@@ -962,6 +971,7 @@ pub async fn run_script(
         .bind(req.remediation_script_id)
         .bind(req.auto_remediate)
         .bind(queue_hours)
+        .bind(req.all_devices)
         .execute(&state.pool)
         .await?;
         record_audit(
@@ -1335,9 +1345,28 @@ async fn exec_item(state: &AppState, run_id: Uuid, device_id: Uuid) -> Result<()
             let ok = v.get("ok").and_then(|x| x.as_bool()).unwrap_or(code == 0);
             let out = v.get("stdout").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let err = v.get("stderr").and_then(|x| x.as_str()).unwrap_or("").to_string();
-            let (st, mut summary, value) = interpret(&kind, code, ok, &out);
+            let (mut st, mut summary, value) = interpret(&kind, code, ok, &out);
             if st == "blocked" {
                 summary = err.clone();
+            }
+            // Chequeo de actualizaciones: guardar lo que falta y cruzarlo con el catálogo KEV.
+            if out.contains("AGENTDESK_UPDATE") {
+                match crate::security::record(state, org, device_id, &out).await {
+                    Ok(kev) if !kev.is_empty() => {
+                        let ids: Vec<&str> = kev.iter().take(3).map(|k| k.cve.as_str()).collect();
+                        summary = format!(
+                            "{} vulnerabilidad(es) explotada(s) activamente ({}{}) · {summary}",
+                            kev.len(),
+                            ids.join(", "),
+                            if kev.len() > 3 { "…" } else { "" }
+                        );
+                        if matches!(st, "ok" | "warning") {
+                            st = "critical";
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(%device_id, error = %e.message, "estado de seguridad"),
+                }
             }
             (st, Some(code), out, err, v.get("duration_ms").and_then(|x| x.as_i64()), summary, value)
         }
@@ -1444,7 +1473,7 @@ async fn sync_check_alert(
 /// Corre una tarea de arreglo en un equipo (con los valores por defecto de sus campos).
 async fn remediate(state: &AppState, org: Uuid, by: Option<Uuid>, script_id: Uuid, device_id: Uuid, label: &str) -> Result<Uuid, ApiError> {
     let s = load_script(state, org, script_id).await?;
-    let (targets, _) = resolve_targets(state, org, None, &[device_id], None).await?;
+    let (targets, _) = resolve_targets(state, org, None, &[device_id], None, false).await?;
     start_run(
         state,
         org,
@@ -1631,7 +1660,7 @@ pub async fn retry_run(
     if payload.task_id.is_nil() {
         ensure_admin(&auth, "reintentar un script fuera de la biblioteca")?;
     }
-    let (targets, _) = resolve_targets(&state, org, Some((auth.user.id, auth.user.role.clone())), &failed, None).await?;
+    let (targets, _) = resolve_targets(&state, org, Some((auth.user.id, auth.user.role.clone())), &failed, None, false).await?;
     let name: String = r.get("script_name");
     let spec = TaskSpec {
         script_id: r.get("script_id"),
@@ -1770,7 +1799,7 @@ pub async fn list_schedules_for(state: &AppState, org: Uuid) -> Result<Vec<Scrip
     let rows = sqlx::query(
         "SELECT s.id, s.script_id, sc.name AS script_name, sc.kind, s.target_label, s.next_run_at, s.every_minutes, s.enabled,
                 s.group_id, s.params, s.maint_window, s.remediation_script_id, rs.name AS remediation_name, s.auto_remediate,
-                s.queue_hours, s.last_run_id
+                s.queue_hours, s.last_run_id, s.all_devices, sc.template
          FROM script_schedules s
          JOIN scripts sc ON sc.id = s.script_id
          LEFT JOIN scripts rs ON rs.id = s.remediation_script_id
@@ -1810,6 +1839,8 @@ pub async fn list_schedules_for(state: &AppState, org: Uuid) -> Result<Vec<Scrip
                 queue_hours: r.get("queue_hours"),
                 last_run_id: last,
                 counts: last.and_then(|id| counts.get(&id).cloned()).unwrap_or_default(),
+                all_devices: r.get("all_devices"),
+                template: r.get("template"),
             }
         })
         .collect())
@@ -1972,7 +2003,7 @@ async fn run_due(state: &AppState) -> Result<(), ApiError> {
     let now = Utc::now();
     let due = sqlx::query(
         "SELECT id, organization_id, script_id, device_ids, group_id, target_label, next_run_at, every_minutes, params,
-                maint_window, rollout, remediation_script_id, auto_remediate, queue_hours
+                maint_window, rollout, remediation_script_id, auto_remediate, queue_hours, all_devices
          FROM script_schedules WHERE enabled AND next_run_at <= $1",
     )
     .bind(now)
@@ -2013,7 +2044,7 @@ async fn run_due(state: &AppState) -> Result<(), ApiError> {
         };
         let device_ids: Vec<Uuid> = r.get("device_ids");
         let group_id: Option<Uuid> = r.get("group_id");
-        match resolve_targets(state, org, None, &device_ids, group_id).await {
+        match resolve_targets(state, org, None, &device_ids, group_id, r.get("all_devices")).await {
             Ok((targets, _)) => {
                 let run = start_run(
                     state,
