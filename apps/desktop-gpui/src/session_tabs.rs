@@ -103,6 +103,39 @@ impl SessionTabs {
         cx.notify();
     }
 
+    /// Pestaña de conexión remota activa que cumple `pred`, si hay.
+    pub fn find_remote(&self, cx: &App, pred: &dyn Fn(&RemoteSession) -> bool) -> Option<usize> {
+        self.tabs.iter().position(|t| match t {
+            Tab::Remote(r) => {
+                let s = r.read(cx);
+                s.is_active() && pred(s)
+            }
+            _ => false,
+        })
+    }
+
+    /// Cierra las pestañas remotas ya cortadas que cumplen `pred` (se reemplazan por la nueva).
+    pub fn drop_ended_remote(&mut self, cx: &mut Context<Self>, pred: &dyn Fn(&RemoteSession) -> bool) {
+        for t in &self.tabs {
+            if let Tab::Remote(r) = t {
+                let dead = {
+                    let s = r.read(cx);
+                    !s.is_active() && !s.is_closed() && pred(s)
+                };
+                if dead {
+                    r.update(cx, |s, _| s.finish_session(false));
+                }
+            }
+        }
+    }
+
+    pub fn select(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.tabs.len() {
+            self.active = idx;
+            cx.notify();
+        }
+    }
+
     pub fn tab_count(&self) -> usize {
         self.tabs.len()
     }

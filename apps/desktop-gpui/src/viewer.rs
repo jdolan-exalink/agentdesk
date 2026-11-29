@@ -1016,6 +1016,16 @@ impl RemoteSession {
     /// the view being dropped): tells the host and the server, and tells the main window so its
     /// "sesiones abiertas" count goes down. Before this, closing the window left the tunnel
     /// streaming and the session listed as connected.
+    /// A qué equipo está conectada esta sesión (para no abrir dos al mismo).
+    pub fn target_ref(&self) -> Option<&ReconnectTarget> {
+        self.target.as_ref()
+    }
+
+    /// Sigue abierta y sin cortarse (las que terminaron se pueden reemplazar).
+    pub fn is_active(&self) -> bool {
+        !self.closed && !self.notified_end
+    }
+
     pub fn is_closed(&self) -> bool {
         self.closed
     }

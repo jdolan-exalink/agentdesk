@@ -1557,6 +1557,10 @@ impl Client {
             cx.notify();
             return;
         }
+        let dev_id = self.devices.iter().find(|d| normalize_conn_code(&d.public_code) == norm).map(|d| d.id);
+        if self.focus_existing_connection(dev_id, &raw_id, &raw_id, cx) {
+            return;
+        }
         // Un servidor Linux no tiene pantalla: conectarse es abrir SSH.
         if let Some(d) = self
             .devices
@@ -1893,6 +1897,11 @@ impl Client {
             cx.notify();
             return;
         }
+        // Una sola conexión por equipo: si ya está abierta, se trae esa pestaña.
+        let code = self.devices.iter().find(|d| d.id == device_id).map(|d| d.public_code.clone()).unwrap_or_default();
+        if self.focus_existing_connection(Some(device_id), &code, &label, cx) {
+            return;
+        }
         let m = ManagedConnect { device_id, ticket_id, label, panel: initial_panel };
         // Con un token de reconexión vigente (se ingresó la contraseña hace < 1 h) no se
         // vuelve a pedir; si no, la contraseña del equipo es obligatoria.
@@ -2143,6 +2152,74 @@ impl Client {
                 vec![session_tabs::Tab::Ssh(cx.new(|cx| crate::ssh_term::SshTerm::new(launch, window, cx)))]
             });
         }
+    }
+
+    /// ¿La sesión está conectada a este equipo? (por id gestionado o por ID de conexión).
+    fn session_matches(&self, s: &RemoteSession, device_id: Option<Uuid>, conn: &str) -> bool {
+        let conn = normalize_conn_code(conn);
+        let code_of = |did: Uuid| {
+            self.devices.iter().find(|d| d.id == did).map(|d| normalize_conn_code(&d.public_code))
+        };
+        match s.target_ref() {
+            Some(ReconnectTarget::Managed { device_id: d, .. }) => {
+                Some(*d) == device_id || (!conn.is_empty() && code_of(*d).as_deref() == Some(conn.as_str()))
+            }
+            Some(ReconnectTarget::Direct { connection_id, .. }) => {
+                let c = normalize_conn_code(connection_id);
+                (!conn.is_empty() && c == conn) || device_id.and_then(code_of).is_some_and(|dc| dc == c)
+            }
+            None => false,
+        }
+    }
+
+    /// Si ya hay una conexión abierta a ese equipo, la trae al frente, avisa y devuelve true.
+    /// Las pestañas de ese equipo que ya se habían cortado se cierran (las reemplaza la nueva).
+    pub fn focus_existing_connection(&mut self, device_id: Option<Uuid>, conn: &str, label: &str, cx: &mut Context<Self>) -> bool {
+        let hosts: Vec<_> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<session_tabs::SessionTabs>())
+            .collect();
+        let me = &*self;
+        for h in &hosts {
+            let found = h
+                .read(cx)
+                .ok()
+                .and_then(|t| t.find_remote(cx, &|s| me.session_matches(s, device_id, conn)));
+            if let Some(idx) = found {
+                let _ = h.update(cx, |t, window, cx| {
+                    t.select(idx, cx);
+                    window.activate_window();
+                });
+                self.connect_status = format!("Ya tenés una conexión abierta con {label}.");
+                self.connect_auth_popup = None;
+                cx.notify();
+                return true;
+            }
+        }
+        let matcher = |s: &RemoteSession| me.session_matches(s, device_id, conn);
+        let _ = &matcher;
+        let devices = self.devices.clone();
+        let conn_n = normalize_conn_code(conn);
+        for h in hosts {
+            let devices = devices.clone();
+            let conn_n = conn_n.clone();
+            let _ = h.update(cx, |t, _, cx| {
+                t.drop_ended_remote(cx, &|s| match s.target_ref() {
+                    Some(ReconnectTarget::Managed { device_id: d, .. }) => {
+                        Some(*d) == device_id
+                            || devices.iter().any(|x| x.id == *d && normalize_conn_code(&x.public_code) == conn_n && !conn_n.is_empty())
+                    }
+                    Some(ReconnectTarget::Direct { connection_id, .. }) => {
+                        let c = normalize_conn_code(connection_id);
+                        (!conn_n.is_empty() && c == conn_n)
+                            || device_id.is_some_and(|did| devices.iter().any(|x| x.id == did && normalize_conn_code(&x.public_code) == c))
+                    }
+                    None => false,
+                });
+            });
+        }
+        false
     }
 
     /// Trae al frente las ventanas de conexiones abiertas.
