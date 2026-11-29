@@ -2315,11 +2315,24 @@ impl Client {
     ) {
         self.active_viewer_count += 1;
         let label_title = label.clone();
+        let os_name = match &target {
+            Some(ReconnectTarget::Managed { device_id, .. }) => {
+                self.devices.iter().find(|d| d.id == *device_id).map(|d| d.os_name.clone())
+            }
+            Some(ReconnectTarget::Direct { connection_id, .. }) => self
+                .devices
+                .iter()
+                .find(|d| d.public_code.eq_ignore_ascii_case(connection_id))
+                .map(|d| d.os_name.clone()),
+            None => None,
+        }
+        .unwrap_or_default();
         let launch = ViewerLaunch {
             session_id,
             ws_url,
             allow_control,
             label,
+            os_name,
             target,
             server_url: self.base_url(cx),
             auth_token: self.auth.as_ref().map(|a| a.token.clone()),

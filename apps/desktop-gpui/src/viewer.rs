@@ -70,6 +70,8 @@ pub struct ViewerLaunch {
     pub ws_url: String,
     pub allow_control: bool,
     pub label: String,
+    /// Sistema operativo del equipo (de la lista de equipos), para el icono de la pestaña.
+    pub os_name: String,
     pub target: Option<ReconnectTarget>,
     pub server_url: String,
     pub auth_token: Option<String>,
@@ -125,6 +127,7 @@ pub struct RemoteSession {
     closed: bool,
     session_id: Uuid,
     label: SharedString,
+    os_name: String,
     allow_control: bool,
     server_url: String,
     auth_token: Option<String>,
@@ -806,6 +809,7 @@ impl RemoteSession {
             session_id: launch.session_id,
             closed: false,
             label: launch.label.into(),
+            os_name: launch.os_name,
             allow_control: launch.allow_control,
             server_url: launch.server_url,
             auth_token: launch.auth_token,
@@ -1184,6 +1188,10 @@ impl RemoteSession {
 
     pub fn label(&self) -> SharedString {
         self.label.clone()
+    }
+
+    pub fn os_name(&self) -> &str {
+        &self.os_name
     }
 
     /// Con imagen y sin cortarse.
