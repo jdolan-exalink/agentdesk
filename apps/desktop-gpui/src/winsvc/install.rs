@@ -573,3 +573,52 @@ fn do_uninstall() -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Doble clic en `AgentDesk-Setup.exe` (o cualquier nombre con "setup"/"instal"): se comporta
+/// como un instalador clásico. Pregunta, instala (UAC) y abre la copia instalada. Devuelve
+/// `true` si este proceso ya terminó su trabajo; `false` para seguir como cliente portable.
+pub fn setup_double_click() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO};
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() > 1 || running_installed() {
+        return false;
+    }
+    let name = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .unwrap_or_default();
+    if !(name.contains("setup") || name.contains("instal")) {
+        return false;
+    }
+    let upgrade = service_installed();
+    let text = wide(if upgrade {
+        "AgentDesk ya está instalado en este equipo.\n\n¿Actualizarlo con esta versión? Se va a pedir permiso de administrador."
+    } else {
+        "¿Instalar AgentDesk en este equipo?\n\nQueda en Program Files con un servicio de Windows para el acceso desatendido: el técnico puede ver y aceptar el UAC, la pantalla de bloqueo y las ventanas de administrador.\nSe va a pedir permiso de administrador.\n\nCon «No» se abre AgentDesk sin instalar."
+    });
+    let caption = wide("Instalar AgentDesk");
+    let answer = unsafe {
+        MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(caption.as_ptr()), MB_YESNO | MB_ICONQUESTION)
+    };
+    if answer != IDYES {
+        return false;
+    }
+    // Un cliente portable abierto seguiría siendo host con el mismo ID (y retiene el mutex de
+    // instancia única): cerrarlo antes de instalar.
+    let me = std::process::id().to_string();
+    for image in ["agentdesk-desktop*", "AgentDesk.exe"] {
+        run_quiet("taskkill.exe", &["/F", "/IM", image, "/FI", &format!("PID ne {me}")]);
+    }
+    let (cfg, _) = crate::config::DesktopConfig::load();
+    let mut a = vec![args[0].clone(), "--install".into(), "--server".into(), cfg.server_url.clone()];
+    if !cfg.owner_email.trim().is_empty() {
+        a.push("--owner".into());
+        a.push(cfg.owner_email.trim().into());
+    }
+    if cli_install(&a) == 0 {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        let _ = std::process::Command::new(installed_exe()).creation_flags(DETACHED_PROCESS).spawn();
+    }
+    true
+}

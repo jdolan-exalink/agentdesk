@@ -6970,6 +6970,9 @@ fn main() {
         if args.iter().any(|a| a == "--uninstall") {
             std::process::exit(winsvc::install::cli_uninstall(&args));
         }
+        if winsvc::install::setup_double_click() {
+            return;
+        }
     }
     startup_log("process started");
     updater::after_update_startup();
