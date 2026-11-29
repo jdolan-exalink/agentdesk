@@ -385,3 +385,31 @@ pub fn hex_color(hex: &str) -> Option<u32> {
     let clean = hex.trim().strip_prefix('#')?;
     (clean.len() == 6).then(|| u32::from_str_radix(clean, 16).ok()).flatten()
 }
+
+/// Casilla de verificación con texto (clic en toda la fila).
+pub fn check_row(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool, p: Palette) -> Stateful<Div> {
+    let label: SharedString = label.into();
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .text_xs()
+        .text_color(rgb(p.text))
+        .child(
+            div()
+                .flex_none()
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(if on { p.accent } else { p.line2 }))
+                .bg(rgb(if on { p.accent } else { p.canvas }))
+                .when(on, |d| d.child(Icon::new(IconName::Check).size(px(12.)).text_color(rgb(0xFFFFFF)))),
+        )
+        .aria_label(label.clone())
+        .child(label)
+}

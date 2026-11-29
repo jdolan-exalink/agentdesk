@@ -10,6 +10,7 @@ pub mod relay;
 pub mod rmm_ai_api;
 pub mod scripts;
 pub mod security;
+pub mod ssh_vault;
 pub mod state;
 pub mod task_templates;
 pub mod stun;
@@ -46,6 +47,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/dist/agent/{filename}", get(agent_dist::agent_binary))
         .route("/api/v1/agent-install", post(agent_dist::agent_install))
         .route("/api/v1/devices/{id}/ssh", post(agent_dist::device_ssh_tunnel))
+        .route(
+            "/api/v1/devices/{id}/ssh-credentials",
+            get(ssh_vault::list_credentials).put(ssh_vault::save_credential),
+        )
+        .route("/api/v1/devices/{id}/ssh-credentials/reveal", post(ssh_vault::reveal_credential))
+        .route("/api/v1/devices/{id}/ssh-credentials/{username}", axum::routing::delete(ssh_vault::delete_credential))
         // Setup & Auth
         .route("/api/v1/setup/status", get(auth::setup_status))
         .route("/api/v1/setup/bootstrap", post(auth::bootstrap))

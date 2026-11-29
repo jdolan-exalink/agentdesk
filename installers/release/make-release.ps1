@@ -1,4 +1,4 @@
-# Arma un release de AgentDesk en target\release-X.Y.Z:
+﻿# Arma un release de AgentDesk en target\release-X.Y.Z:
 #   exes versionados + servidor Linux + manifiesto firmado del actualizador
 #   + deploy.ps1 / deploy-remote.sh listos para subir a 192.168.99.8.
 #
@@ -86,6 +86,9 @@ BK=/root/agentdesk-backups/$(date +%Y%m%d-%H%M%S)-pre-$V
 echo "== Respaldo en $BK"
 mkdir -p "$BK"
 cp -a /usr/local/bin/agentdesk-server "$BK/"
+# Clave que cifra las contraseñas SSH guardadas (no está en la base): se respalda aparte.
+KEYF=/etc/agentdesk-secrets.key
+[ -f "$KEYF" ] && cp -a "$KEYF" "$BK/"
 cp -a /etc/systemd/system/agentdesk-server.service "$BK/" 2>/dev/null || true
 for f in agentdesk-desktop.exe agentdesk-host.exe agentdesk-quicksupport.exe agentdesk-desktop-update.json; do
   [ -f "$ART/$f" ] && cp -a "$ART/$f" "$BK/" || true
@@ -108,6 +111,13 @@ install -m 0644 "$STG/agentdesk-server-v$V-windows-x64.zip" "$ART/agentdesk-serv
 install -m 0644 "$STG/agentdesk-server" "$ART/agentdesk-server-v$V-linux-x64"
 # Agente para servidores Linux (lo descarga install-agent.sh).
 [ -f "$STG/agentdesk-agent-v$V-linux-x64" ] && install -m 0644 "$STG/agentdesk-agent-v$V-linux-x64" "$ART/agentdesk-agent-v$V-linux-x64"
+# El servicio no puede escribir en /etc: la clave se crea acá la primera vez.
+if [ ! -f "$KEYF" ]; then
+  umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$KEYF"; umask 022
+  chown root:agentdesk "$KEYF" 2>/dev/null || true
+  chmod 0640 "$KEYF"
+  echo "clave de secretos SSH creada en $KEYF (respaldala junto con la base)"
+fi
 install -m 0755 "$STG/agentdesk-server" /usr/local/bin/agentdesk-server.new
 mv -f /usr/local/bin/agentdesk-server.new /usr/local/bin/agentdesk-server
 systemctl restart agentdesk-server

@@ -144,6 +144,14 @@ fn open_terminal(port: u16, user: &str, code: &str, title: &str) -> anyhow::Resu
     }
 }
 
+/// Usuario SSH guardado en el servidor (la contraseña nunca viaja en la lista).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SshCred {
+    pub username: String,
+    #[serde(default)]
+    pub has_password: bool,
+}
+
 impl Client {
     pub fn open_ssh_prompt(&mut self, device_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.devices.iter().find(|d| d.id == device_id).cloned() else { return };
@@ -155,9 +163,73 @@ impl Client {
         });
         self.ssh_status.clear();
         self.ssh_prompt = Some((device_id, d.hostname));
+        self.load_ssh_creds(device_id, cx);
         cx.notify();
     }
 
+    /// Trae los usuarios guardados de este servidor (de este técnico).
+    pub fn load_ssh_creds(&mut self, device_id: Uuid, cx: &mut Context<Self>) {
+        self.ssh_creds.clear();
+        let Some(tok) = self.auth.as_ref().map(|a| a.token.clone()) else { return };
+        let base = self.base_url(cx);
+        cx.spawn(async move |this, cx| {
+            let list = cx
+                .background_executor()
+                .spawn(async move {
+                    reqwest::blocking::Client::builder()
+                        .timeout(Duration::from_secs(10))
+                        .build()
+                        .ok()?
+                        .get(format!("{base}/api/v1/devices/{device_id}/ssh-credentials"))
+                        .bearer_auth(tok)
+                        .send()
+                        .ok()
+                        .filter(|r| r.status().is_success())?
+                        .json::<Vec<SshCred>>()
+                        .ok()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.ssh_prompt.as_ref().is_some_and(|(id, _)| *id == device_id) {
+                    this.ssh_creds = list.unwrap_or_default();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn ssh_cred(&self, user: &str) -> Option<&SshCred> {
+        self.ssh_creds.iter().find(|c| c.username == user)
+    }
+
+    fn forget_ssh_cred(&mut self, user: String, cx: &mut Context<Self>) {
+        let Some((device_id, _)) = self.ssh_prompt.clone() else { return };
+        let Some(tok) = self.auth.as_ref().map(|a| a.token.clone()) else { return };
+        let base = self.base_url(cx);
+        self.ssh_creds.retain(|c| c.username != user);
+        cx.notify();
+        std::thread::spawn(move || {
+            let _ = reqwest::blocking::Client::new()
+                .delete(format!("{base}/api/v1/devices/{device_id}/ssh-credentials/{user}"))
+                .bearer_auth(tok)
+                .send();
+        });
+    }
+}
+
+/// Guarda (o actualiza) un usuario SSH en el servidor; con contraseña, cifrada.
+fn save_ssh_cred(base: &str, tok: &str, device_id: Uuid, user: &str, password: Option<&str>) {
+    let _ = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .and_then(|c| {
+            c.put(format!("{base}/api/v1/devices/{device_id}/ssh-credentials"))
+                .bearer_auth(tok)
+                .json(&serde_json::json!({ "username": user, "password": password }))
+                .send()
+        });
 }
 
 /// Huellas SSH conocidas (código del equipo → SHA256), en su propio archivo.
@@ -185,9 +257,10 @@ pub fn remember_fingerprint(code: &str, fp: &str) {
 
 impl Client {
     /// Abre la terminal SSH integrada como pestaña (la opción por defecto).
-    fn start_ssh_tab(&mut self, cx: &mut Context<Self>) {
+    fn start_ssh_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((device_id, hostname)) = self.ssh_prompt.clone() else { return };
         let Some(auth) = &self.auth else { return };
+        let token = auth.token.clone();
         let user = self.ssh_user_in.read(cx).value().trim().to_string();
         if !valid_ssh_user(&user) {
             self.ssh_status = "Usuario inválido (solo letras, números, punto, guion y guion bajo).".into();
@@ -196,21 +269,81 @@ impl Client {
         }
         self.cfg.ssh_users.insert(device_id.to_string(), user.clone());
         let _ = self.cfg.save(&self.config_path);
+        let base = self.base_url(cx);
         let code = self.devices.iter().find(|d| d.id == device_id).map(|d| d.public_code.clone()).unwrap_or_default();
-        let launch = crate::ssh_term::SshLaunch {
+        let typed = self.ssh_linux_pw_in.read(cx).value().to_string();
+        let saved = self.ssh_cred(&user).is_some_and(|c| c.has_password);
+        let remember = self.ssh_remember;
+        let (b2, t2) = (base.clone(), token.clone());
+        let on_ok: std::sync::Arc<dyn Fn(String, String) + Send + Sync> = std::sync::Arc::new(move |u: String, pw: String| {
+            let (b, t) = (b2.clone(), t2.clone());
+            std::thread::spawn(move || save_ssh_cred(&b, &t, device_id, &u, Some(&pw)));
+        });
+        let mut launch = crate::ssh_term::SshLaunch {
             device_id,
             hostname,
             public_code: code.clone(),
-            user,
+            user: user.clone(),
             device_password: Some(self.ssh_pw_in.read(cx).value().trim().to_string()).filter(|p| !p.is_empty()),
-            server_url: self.base_url(cx),
-            auth_token: auth.token.clone(),
+            server_url: base.clone(),
+            auth_token: token.clone(),
             dark: self.dark,
             known_fingerprint: known_fingerprint(&code),
             on_fingerprint: std::sync::Arc::new(|code: String, fp: String| remember_fingerprint(&code, &fp)),
+            password: None,
+            remember,
+            on_password_ok: Some(on_ok),
         };
+        // El diálogo se cierra ya y la contraseña de la cuenta no queda en memoria del formulario.
         self.ssh_prompt = None;
-        self.open_ssh_tab(launch, cx);
+        self.ssh_status.clear();
+        self.ssh_linux_pw_in.update(cx, |st, cx| st.set_value("", window, cx));
+        // El usuario queda en la lista del servidor aunque no se guarde la contraseña.
+        if self.ssh_cred(&user).is_none() {
+            let (b, t, u) = (base.clone(), token.clone(), user.clone());
+            std::thread::spawn(move || save_ssh_cred(&b, &t, device_id, &u, None));
+        }
+        if !typed.is_empty() {
+            launch.password = Some(typed);
+            self.open_ssh_tab(launch, cx);
+        } else if saved {
+            // Contraseña guardada: se pide al servidor y se abre la pestaña con ella.
+            self.connect_status = format!("Abriendo SSH como {user}…");
+            cx.spawn(async move |this, cx| {
+                let pw = cx
+                    .background_executor()
+                    .spawn(async move {
+                        reqwest::blocking::Client::builder()
+                            .timeout(Duration::from_secs(15))
+                            .build()
+                            .ok()?
+                            .post(format!("{base}/api/v1/devices/{device_id}/ssh-credentials/reveal"))
+                            .bearer_auth(token)
+                            .json(&serde_json::json!({ "username": user }))
+                            .send()
+                            .ok()
+                            .filter(|r| r.status().is_success())?
+                            .json::<serde_json::Value>()
+                            .ok()?
+                            .get("password")?
+                            .as_str()
+                            .map(str::to_string)
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    // La guardada no se vuelve a guardar; si no se pudo leer, la pestaña la pide.
+                    launch.remember = pw.is_none();
+                    launch.password = pw;
+                    this.connect_status.clear();
+                    this.open_ssh_tab(launch, cx);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        } else {
+            self.open_ssh_tab(launch, cx);
+        }
         cx.notify();
     }
 }
@@ -287,8 +420,67 @@ impl Client {
         .detach();
     }
 
+    /// Usuarios guardados de este servidor: clic para elegirlo, × para olvidarlo.
+    fn render_ssh_user_chips(&self, cur: &str, p: Palette, cx: &mut Context<Self>) -> Div {
+        let mut row = div().flex().flex_wrap().gap(px(6.));
+        for (i, c) in self.ssh_creds.iter().enumerate() {
+            let on = c.username == cur;
+            let (u1, u2) = (c.username.clone(), c.username.clone());
+            row = row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .pl(px(9.))
+                    .pr(px(3.))
+                    .h(px(26.))
+                    .rounded(px(13.))
+                    .border_1()
+                    .border_color(rgb(if on { p.accent } else { p.border }))
+                    .bg(rgb(if on { p.active } else { p.canvas }))
+                    .text_xs()
+                    .child(
+                        div()
+                            .id(("ssh-u", i))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .cursor_pointer()
+                            .text_color(rgb(if on { p.accent } else { p.text }))
+                            .when(c.has_password, |d| d.child(Icon::new(IconName::KeyRound).size(px(12.))))
+                            .child(c.username.clone())
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let u = u1.clone();
+                                this.ssh_user_in.update(cx, |st, cx| st.set_value(u, window, cx));
+                                this.ssh_linux_pw_in.update(cx, |st, cx| st.set_value("", window, cx));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("ssh-ux", i))
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(9.))
+                            .cursor_pointer()
+                            .text_color(rgb(p.faint))
+                            .hover(|s| s.bg(rgb(p.raised)).text_color(rgb(p.danger)))
+                            .child(Icon::new(IconName::X).size(px(11.)))
+                            .tooltip(tip("Olvidar este usuario y su contraseña"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.forget_ssh_cred(u2.clone(), cx))),
+                    ),
+            );
+        }
+        row
+    }
+
     pub fn render_ssh_popup(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
-        let (_, hostname) = self.ssh_prompt.clone()?;
+        let (device_id, hostname) = self.ssh_prompt.clone()?;
+        let cur_user = self.ssh_user_in.read(cx).value().trim().to_string();
+        let saved_pw = self.ssh_cred(&cur_user).is_some_and(|c| c.has_password);
+        let needs_device_pw = self.devices.iter().find(|d| d.id == device_id).is_none_or(|d| d.has_personal_password);
         Some(
             div()
                 .absolute()
@@ -331,14 +523,45 @@ impl Client {
                                 .child("Se abre una terminal conectada por el relay de AgentDesk; no hace falta abrir puertos."),
                         )
                         .child(div().flex().flex_col().gap(px(5.)).child(field_label("Usuario", p)).child(Input::new(&self.ssh_user_in).w_full()))
+                        .when(!self.ssh_creds.is_empty(), |d| d.child(self.render_ssh_user_chips(&cur_user, p, cx)))
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap(px(5.))
-                                .child(field_label("Contraseña del servidor (la que se fijó al instalar el agente)", p))
-                                .child(Input::new(&self.ssh_pw_in).w_full().mask_toggle()),
+                                .child(field_label(
+                                    if saved_pw { format!("Contraseña de {cur_user} · guardada") } else { format!("Contraseña de {cur_user} en el servidor") },
+                                    p,
+                                ))
+                                .child(Input::new(&self.ssh_linux_pw_in).w_full().mask_toggle())
+                                .when(saved_pw, |d| {
+                                    d.child(div().text_xs().text_color(rgb(p.faint)).child(
+                                        "Dejala vacía para usar la guardada, o escribí otra para reemplazarla.",
+                                    ))
+                                }),
                         )
+                        .child(
+                            check_row(
+                                "ssh-remember-dlg",
+                                "Recordar la contraseña (se guarda cifrada, solo para vos)",
+                                self.ssh_remember,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.ssh_remember = !this.ssh_remember;
+                                cx.notify();
+                            })),
+                        )
+                        .when(needs_device_pw, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .child(field_label("Contraseña de acceso de AgentDesk (la que se fijó al instalar el agente)", p))
+                                    .child(Input::new(&self.ssh_pw_in).w_full().mask_toggle()),
+                            )
+                        })
                         .when(!self.ssh_status.is_empty(), |d| {
                             d.child(div().text_xs().text_color(rgb(p.muted)).child(self.ssh_status.clone()))
                         })
@@ -358,7 +581,7 @@ impl Client {
                                 )
                                 .child(
                                     primary_btn("ssh-go", Some(IconName::SquareTerminal), "Abrir terminal", p)
-                                        .on_click(cx.listener(|this, _, _, cx| this.start_ssh_tab(cx))),
+                                        .on_click(cx.listener(|this, _, window, cx| this.start_ssh_tab(window, cx))),
                                 ),
                         ),
                 ),

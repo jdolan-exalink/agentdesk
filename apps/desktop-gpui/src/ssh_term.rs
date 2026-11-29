@@ -49,6 +49,12 @@ pub struct SshLaunch {
     pub known_fingerprint: Option<String>,
     /// Se guarda la huella la primera vez que se conecta.
     pub on_fingerprint: Arc<dyn Fn(String, String) + Send + Sync>,
+    /// Contraseña de la cuenta Linux ya conocida (guardada o escrita en el diálogo).
+    pub password: Option<String>,
+    /// La contraseña escrita viene marcada para recordarla.
+    pub remember: bool,
+    /// Se llama con (usuario, contraseña) cuando una contraseña para recordar entra bien.
+    pub on_password_ok: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
 }
 
 enum Cmd {
@@ -123,6 +129,10 @@ pub struct SshTerm {
     last_password: Option<String>,
     retries: u8,
     closed: bool,
+    /// Recordar la contraseña escrita en la pestaña.
+    remember: bool,
+    /// Contraseña para guardar cuando la sesión entre.
+    pending_save: Option<String>,
     copilot: Option<Entity<crate::ai_copilot::Copilot>>,
 }
 
@@ -159,10 +169,19 @@ impl SshTerm {
             last_password: None,
             retries: 0,
             closed: false,
+            remember: false,
+            pending_save: None,
             copilot: None,
         };
-        // Si hay una llave SSH en el equipo, probar directo sin pedir contraseña.
-        if default_key_path().is_some() {
+        s.remember = s.launch.remember;
+        if let Some(pw) = s.launch.password.take() {
+            // Contraseña guardada o escrita en el diálogo: conectar directo.
+            if s.launch.remember {
+                s.pending_save = Some(pw.clone());
+            }
+            s.start(Some(pw), cx);
+        } else if default_key_path().is_some() {
+            // Si hay una llave SSH en el equipo, probar directo sin pedir contraseña.
             s.start(None, cx);
         }
         s
@@ -195,6 +214,7 @@ impl SshTerm {
             return;
         }
         self.pw_in.update(cx, |st, cx| st.set_value("", window, cx));
+        self.pending_save = if self.remember { Some(pw.clone()) } else { None };
         self.start(Some(pw), cx);
         window.focus(&self.focus, cx);
     }
@@ -236,6 +256,9 @@ impl SshTerm {
                         match ev {
                             Ev::Status(s) => this.status = s,
                             Ev::Connected => {
+                                if let (Some(pw), Some(cb)) = (this.pending_save.take(), this.launch.on_password_ok.clone()) {
+                                    cb(this.launch.user.clone(), pw);
+                                }
                                 this.retries = 0;
                                 this.phase = Phase::Live;
                                 this.want_focus = true;
@@ -245,6 +268,7 @@ impl SshTerm {
                                 this.parser.advance(&mut this.term, &d);
                             }
                             Ev::AuthFailed(e) => {
+                                this.pending_save = None;
                                 this.phase = Phase::Login;
                                 this.live_tx = None;
                                 this.status = e;
@@ -800,10 +824,25 @@ impl Render for SshTerm {
                                     .child(div().text_base().font_semibold().child(format!("{}@{}", self.launch.user, self.launch.hostname))),
                             )
                             .when(!connecting, |d| {
-                                d.child(Input::new(&self.pw_in).w_full().mask_toggle()).child(
-                                    primary_btn("ssh-login", Some(IconName::LogIn), "Conectar", p)
-                                        .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
-                                )
+                                d.child(Input::new(&self.pw_in).w_full().mask_toggle())
+                                    .when(self.launch.on_password_ok.is_some(), |d| {
+                                        d.child(
+                                            crate::ui::check_row(
+                                                "ssh-remember",
+                                                "Recordar la contraseña (se guarda cifrada en el servidor, solo para vos)",
+                                                self.remember,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.remember = !this.remember;
+                                                cx.notify();
+                                            })),
+                                        )
+                                    })
+                                    .child(
+                                        primary_btn("ssh-login", Some(IconName::LogIn), "Conectar", p)
+                                            .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
+                                    )
                             })
                             .when(connecting, |d| {
                                 d.child(
@@ -837,8 +876,9 @@ impl Render for SshTerm {
                     |this, _, _, cx| {
                         this.phase = Phase::Login;
                         this.status.clear();
-                        if default_key_path().is_some() {
-                            this.start(None, cx);
+                        let pw = this.last_password.clone();
+                        if pw.is_some() || default_key_path().is_some() {
+                            this.start(pw, cx);
                         }
                         cx.notify();
                     },
@@ -1019,6 +1059,9 @@ mod tests {
                 dark: true,
                 known_fingerprint: None,
                 on_fingerprint: Arc::new(|_, fp| println!("huella {fp}")),
+                password: None,
+                remember: false,
+                on_password_ok: None,
             };
             let (tx, rx) = mpsc::unbounded_channel();
             let (etx, mut erx) = mpsc::unbounded_channel();

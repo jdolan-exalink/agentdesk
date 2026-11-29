@@ -117,6 +117,7 @@ async fn run_server(
     let artifacts_dir = cfg.resolve_artifacts_dir();
     tracing::info!(artifacts_dir = %artifacts_dir.display(), "Artifact downloads directory configured");
 
+    agentdesk_server::ssh_vault::init(loaded_from.as_deref(), &artifacts_dir);
     let bind_addr = cfg.bind_addr.clone();
     let state = AppState::new(pool, bootstrap_token, artifacts_dir).with_network_info(
         bind_addr.clone(),

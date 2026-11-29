@@ -615,6 +615,11 @@ pub struct Client {
     pub ssh_prompt: Option<(Uuid, String)>,
     pub ssh_user_in: Entity<InputState>,
     pub ssh_pw_in: Entity<InputState>,
+    /// Contraseña de la cuenta Linux (opcional) y si se recuerda.
+    pub ssh_linux_pw_in: Entity<InputState>,
+    pub ssh_remember: bool,
+    /// Usuarios SSH guardados en el servidor para el equipo del diálogo.
+    pub ssh_creds: Vec<crate::ssh::SshCred>,
     pub ssh_status: String,
     /// Comando curl de instalación del agente Linux (popup).
     pub agent_install_open: bool,
@@ -884,7 +889,10 @@ impl Client {
             auto: auto_state,
             ssh_prompt: None,
             ssh_user_in: mk(window, cx, "usuario (ej. root)", "root", false),
-            ssh_pw_in: mk(window, cx, "contraseña del servidor en AgentDesk (si tiene)", "", true),
+            ssh_pw_in: mk(window, cx, "contraseña del servidor en AgentDesk", "", true),
+            ssh_linux_pw_in: mk(window, cx, "contraseña de la cuenta (opcional)", "", true),
+            ssh_remember: true,
+            ssh_creds: Vec::new(),
             ssh_status: String::new(),
             agent_install_open: false,
             agent_install: None,
@@ -1284,7 +1292,10 @@ impl Client {
                 ReconnectTarget::Managed { device_id, .. } => (Some(*device_id), String::new()),
                 ReconnectTarget::Direct { connection_id, .. } => (None, connection_id.clone()),
             };
-            if self.has_open_connection(tdev, &tcode, cx) {
+            // Un servidor Linux no tiene pantalla: su pestaña SSH se reconecta sola, y
+            // "reconectar" acá solo volvería a abrir el diálogo de SSH una y otra vez.
+            let is_server = tdev.is_some_and(|id| self.devices.iter().any(|d| d.id == id && d.kind == "server"));
+            if is_server || self.has_open_connection(tdev, &tcode, cx) {
                 self.auto_reconnect = None;
                 self.connect_status.clear();
                 dirty = true;
@@ -7230,6 +7241,9 @@ fn main() {
                 dark: true,
                 known_fingerprint: None,
                 on_fingerprint: Arc::new(|_, _| {}),
+                password: std::env::var("AGENTDESK_SSH_DEMO_PW").ok(),
+                remember: false,
+                on_password_ok: None,
             };
             session_tabs::open_session_window(true, None, "SSH demo".into(), cx, move |window, cx| {
                 vec![session_tabs::Tab::Ssh(cx.new(|cx| crate::ssh_term::SshTerm::new(launch, window, cx)))]
@@ -7520,6 +7534,16 @@ impl Client {
                     reconnect_expires_unix: None,
                 })
                 .collect();
+        }
+        // AGENTDESK_DEMO_PAGE=sshprompt: diálogo SSH con dos usuarios guardados.
+        if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "sshprompt") {
+            if let Some(d) = self.devices.iter().find(|d| d.kind == "server").cloned() {
+                self.ssh_prompt = Some((d.id, d.hostname));
+                self.ssh_creds = vec![
+                    crate::ssh::SshCred { username: "root".into(), has_password: true },
+                    crate::ssh::SshCred { username: "deploy".into(), has_password: false },
+                ];
+            }
         }
         // AGENTDESK_DEMO_PAGE=insights: Información de sesión con datos de ejemplo.
         if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "insights") {

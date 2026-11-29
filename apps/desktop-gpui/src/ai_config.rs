@@ -113,8 +113,8 @@ pub(crate) fn drop_item(id: impl Into<ElementId>, text: impl Into<SharedString>,
         .when(on, |d| d.child(Icon::new(IconName::Check).size(px(14.))))
 }
 
-pub(crate) fn field_label(text: &'static str, p: Palette) -> Div {
-    div().text_xs().font_medium().text_color(rgb(p.muted)).child(text)
+pub(crate) fn field_label(text: impl Into<SharedString>, p: Palette) -> Div {
+    div().text_xs().font_medium().text_color(rgb(p.muted)).child(text.into())
 }
 
 impl Client {
