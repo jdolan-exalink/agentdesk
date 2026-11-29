@@ -24,6 +24,8 @@ pub enum DevFilter {
     All,
     Favorites,
     Recent,
+    /// «Mis Dispositivos»: equipos sin grupo.
+    Ungrouped,
     Group(Uuid),
 }
 
@@ -65,7 +67,24 @@ fn device_icon(kind: &str) -> IconName {
     }
 }
 
-fn os_tile(icon: IconName, size: f32, accent: bool, p: Palette) -> Div {
+/// Igual que `os_tile` pero con el color identificador del equipo, si tiene.
+fn os_tile_c(icon: impl Into<Icon>, size: f32, accent: bool, color: &str, p: Palette) -> Div {
+    match hex_color(color) {
+        Some(c) => div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(size))
+            .rounded(px(size * 0.26))
+            .bg(rgba((c << 8) | 0x2E))
+            .text_color(rgb(c))
+            .child(Icon::new(icon).size(px(size * 0.46))),
+        None => os_tile(icon, size, accent, p),
+    }
+}
+
+fn os_tile(icon: impl Into<Icon>, size: f32, accent: bool, p: Palette) -> Div {
     div()
         .flex()
         .flex_none()
@@ -116,7 +135,10 @@ impl Client {
             Page::Support if self.auth.is_some() => self.load_tickets(cx),
             Page::Sessions if self.auth.is_some() => self.load_sessions(cx),
             Page::Monitoring if self.auth.is_some() => self.load_device_alerts(cx),
-            Page::Automation if self.auth.is_some() => self.load_calendar_docs(cx),
+            Page::Automation if self.auth.is_some() => {
+                self.load_calendar_docs(cx);
+                self.load_scripts(cx);
+            }
             Page::Reports if self.auth.is_some() => self.load_audit(cx),
             Page::UsersMfa if self.auth.is_some() => self.load_users(cx),
             Page::Agenda if self.auth.is_some() => self.load_agenda_groups(cx),
@@ -135,7 +157,9 @@ impl Client {
     }
 
     pub fn on_close_overlays(&mut self, _: &CloseOverlays, _: &mut Window, cx: &mut Context<Self>) {
-        if self.palette_open || self.plus_menu_open || self.account_menu_open {
+        if self.palette_open || self.plus_menu_open || self.account_menu_open || self.ai_cfg_open || self.add_hub.is_some() {
+            self.add_hub = None;
+            self.ai_cfg_open = false;
             self.palette_open = false;
             self.plus_menu_open = false;
             self.account_menu_open = false;
@@ -210,21 +234,6 @@ impl Client {
                     .on_click(cx.listener(move |this, _, _, cx| this.go(page, cx)))
             }))
             .child(div().flex_1())
-            .child(
-                rail_btn("rail-ai", IconName::Sparkles, "AgentDesk AI", self.show_ai, p).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.show_ai = !this.show_ai;
-                        if this.show_ai {
-                            this.show_notifications = false;
-                            if this.auth.is_some() {
-                                this.load_ai_settings(cx);
-                                this.load_ai_chat_sessions(cx);
-                            }
-                        }
-                        cx.notify();
-                    },
-                )),
-            )
             .child(
                 rail_btn("rail-settings", IconName::Settings, "Ajustes", cur == Page::Settings, p)
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Settings, cx))),
@@ -389,6 +398,22 @@ impl Client {
             .when_some(tabs, |d, t| d.child(t))
             .when_some(update_badge, |d, b| d.child(b))
             .child(
+                icon_btn("topbar-ai", IconName::Bot, "AgentDesk AI", self.show_ai, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.show_ai = !this.show_ai;
+                        if this.show_ai {
+                            this.show_notifications = false;
+                            if this.auth.is_some() {
+                                this.load_ai_settings(cx);
+                                this.load_ai_chat_sessions(cx);
+                                this.load_ai_usage(cx);
+                            }
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
                 icon_btn("topbar-bell", IconName::Bell, "Notificaciones", show_notif, p)
                     .relative()
                     .when(has_unread, |d| {
@@ -470,6 +495,17 @@ impl Client {
                                     this.open_add_computer_modal(None, window, cx);
                                 }
                                 cx.notify();
+                            },
+                        )))
+                        .child(item("plus-linux", IconName::SquareTerminal, "Agregar servidor Linux").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.plus_menu_open = false;
+                                if this.auth.is_none() {
+                                    this.login_open = true;
+                                    cx.notify();
+                                } else {
+                                    this.open_agent_install(None, cx);
+                                }
                             },
                         )))
                         .child(item("plus-contact", IconName::UserPlus, "Agregar contacto").on_click(cx.listener(
@@ -849,8 +885,10 @@ impl Client {
         let easy = self.show_easy_access || self.cfg.personal_password_set;
         let owner_set = !self.cfg.owner_email.trim().is_empty();
         let mode = self.connect_mode;
+        // Con el panel IA o de avisos abierto queda menos ancho.
+        let narrow = self.show_ai || self.show_notifications;
 
-        let mut root = div().flex().flex_col().gap_4();
+        let mut root = div().flex().flex_col().gap_3();
 
         if let Some((target, _, attempts)) = &self.auto_reconnect {
             root = root.child(
@@ -884,20 +922,26 @@ impl Client {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .px(px(24.))
-            .py(px(22.))
+            .gap(px(12.))
+            .px(px(22.))
+            .py(px(18.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(label_row(IconName::MonitorSmartphone, format!("Este equipo · {host}"), p))
-                    .child(if registered {
-                        status_pill("Listo para recibir", p.success, p.badge_ok_bg)
-                    } else {
-                        status_pill("Registrando…", p.warning, p.warn_soft)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(label_row(IconName::MonitorSmartphone, format!("Este equipo · {host}"), p)),
+                    )
+                    .child(match (registered, narrow) {
+                        (true, false) => status_pill("Listo para recibir", p.success, p.badge_ok_bg),
+                        (false, false) => status_pill("Registrando…", p.warning, p.warn_soft),
+                        (r, true) => div().flex_none().child(dot(if r { p.success } else { p.warning })),
                     }),
             )
             .child(
@@ -908,7 +952,7 @@ impl Client {
                     .child(
                         div()
                             .font_family(MONO)
-                            .text_size(px(42.))
+                            .text_size(px(36.))
                             .font_medium()
                             .text_color(rgb(p.text))
                             .child(group_id(&self.local_connection_id)),
@@ -1132,14 +1176,15 @@ impl Client {
             .child(div().text_xs().text_color(rgb(p.faint)).child(self.local_access_status.clone()));
 
         // --- Tarjeta "Conectar a otro equipo" ---
+        let quick_menu = self.render_quick_menu(p, cx);
         let connect_card = card(p)
             .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .px(px(24.))
-            .py(px(22.))
+            .gap(px(12.))
+            .px(px(22.))
+            .py(px(18.))
             .bg(linear_gradient(
                 180.,
                 linear_color_stop(rgb(p.active), 0.),
@@ -1148,22 +1193,38 @@ impl Client {
             .child(label_row(IconName::Cast, "Conectar a otro equipo", p))
             .child(
                 div()
+                    .id("quick-id-row")
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .h(px(64.))
+                    // Clic en el cuadro: abre las últimas conexiones; flechas/Esc/Enter las manejan.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.quick_menu_open = true;
+                            cx.notify();
+                        }),
+                    )
+                    .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if this.quick_menu_key(ev.keystroke.key.as_str(), window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
                     .pl(px(18.))
                     .pr(px(8.))
                     .rounded(px(12.))
                     .border_1()
                     .border_color(rgb(p.line2))
                     .bg(rgb(p.canvas))
+                    .relative()
+                    .child(div().absolute().top(px(64.)).left(px(0.)).children(quick_menu))
                     .child(
                         Input::new(&self.quick_id)
                             .appearance(false)
                             .flex_1()
                             .font_family(MONO)
-                            .text_size(px(24.))
+                            .text_size(px(if narrow { 19. } else { 24. }))
                             .aria_label("ID del asociado"),
                     )
                     .child(
@@ -1261,27 +1322,34 @@ impl Client {
 
         root = root.child(div().mt_1().flex().gap_4().child(me_card).child(connect_card));
 
-        // --- Recientes ---
+        // --- Recientes y Sesiones activas, lado a lado para que entren en la
+        // ventana por defecto sin barra de desplazamiento ---
         let now = now_unix();
         let history: Vec<_> = self.cfg.connection_history.iter().take(4).cloned().collect();
-        root = root.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .mt_2()
-                .child(section_head(IconName::Clock, "Recientes", p))
-                .child(
-                    icon_btn_sm("recent-all", IconName::List, "Ver todo el historial", false, p).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.devices_filter = DevFilter::Recent;
-                            this.go(Page::Devices, cx);
-                        }),
+        let mut recent_col = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(28.))
+                    .child(section_head(IconName::Clock, "Recientes", p))
+                    .child(
+                        icon_btn_sm("recent-all", IconName::List, "Ver todo el historial", false, p).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.devices_filter = DevFilter::Recent;
+                                this.go(Page::Devices, cx);
+                            }),
+                        ),
                     ),
-                ),
-        );
+            );
         if history.is_empty() {
-            root = root.child(
+            recent_col = recent_col.child(
                 card(p)
                     .px_4()
                     .py_4()
@@ -1290,42 +1358,43 @@ impl Client {
                     .child("Todavía no te conectaste a otros equipos. Escribí un ID arriba para empezar."),
             );
         } else {
-            let mut tiles = div().flex().gap_3();
+            let mut list = card(p).flex().flex_col().p(px(4.));
             for (idx, h) in history.into_iter().enumerate() {
                 let norm = normalize_conn_code(&h.connection_id);
                 let dev = self.devices.iter().find(|d| normalize_conn_code(&d.public_code) == norm).cloned();
                 let online = dev.as_ref().is_some_and(|d| d.status.to_lowercase().contains("online"));
-                let icon = dev.as_ref().map(|d| device_icon(&d.icon_kind)).unwrap_or(IconName::Monitor);
+                let icon = dev
+                    .as_ref()
+                    .map(|d| crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind))
+                    .unwrap_or_else(|| crate::os_icons::device_os_icon("", "windows", "desktop"));
                 let trust = h.is_trust_valid(now);
                 let gname = SharedString::from(format!("tile-{idx}"));
                 let cid_v = h.connection_id.clone();
                 let cid_f = h.connection_id.clone();
-                tiles = tiles.child(
+                list = list.child(
                     div()
                         .id(SharedString::from(format!("recent-tile-{idx}")))
                         .group(gname.clone())
                         .relative()
-                        .flex_1()
-                        .min_w_0()
                         .flex()
-                        .flex_col()
-                        .gap(px(10.))
-                        .p(px(14.))
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .bg(rgb(p.panel))
+                        .items_center()
+                        .gap(px(12.))
+                        .h(px(48.))
+                        .px(px(10.))
+                        .rounded(px(10.))
                         .cursor_pointer()
-                        .hover(|s| s.border_color(rgb(p.line2)).shadow_sm())
+                        .hover(|s| s.bg(rgb(p.raised)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.reconnect_from_history(idx, Some(window), cx);
                         }))
-                        .child(os_tile(icon, 36., false, p))
+                        .child(os_tile(icon, 32., false, p))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.))
+                                .gap(px(1.))
                                 .child(div().text_sm().font_semibold().truncate().child(h.hostname.clone()))
                                 .child(
                                     div()
@@ -1336,7 +1405,7 @@ impl Client {
                                         .text_color(rgb(p.muted))
                                         .child(dot(if online { p.success } else { p.faint }))
                                         .child(div().font_family(MONO).child(group_id(&h.connection_id)))
-                                        .child(div().text_color(rgb(p.faint)).child(if trust {
+                                        .child(div().truncate().text_color(rgb(p.faint)).child(if trust {
                                             "· reconexión rápida".to_string()
                                         } else {
                                             format!("· {}", fmt_elapsed(now - h.last_connected_unix))
@@ -1344,12 +1413,15 @@ impl Client {
                                 ),
                         )
                         .child(
+                            // Acciones flotantes: no ocupan lugar cuando están ocultas.
                             div()
                                 .absolute()
+                                .right(px(8.))
                                 .top(px(10.))
-                                .right(px(10.))
                                 .flex()
                                 .gap(px(2.))
+                                .rounded(px(8.))
+                                .bg(rgb(p.raised))
                                 .opacity(0.)
                                 .group_hover(gname, |s| s.opacity(1.))
                                 .child(
@@ -1377,13 +1449,10 @@ impl Client {
                         ),
                 );
             }
-            for _ in self.cfg.connection_history.len().min(4)..4 {
-                tiles = tiles.child(div().flex_1());
-            }
-            root = root.child(tiles);
+            recent_col = recent_col.child(list);
         }
 
-        // --- Sesiones activas ---
+        // --- Sesiones activas (siempre visible, con estado vacío) ---
         let live_server: Vec<_> = self
             .sessions
             .iter()
@@ -1391,66 +1460,98 @@ impl Client {
             .take(4)
             .cloned()
             .collect();
-        if self.active_viewer_count > 0 || !live_server.is_empty() {
-            root = root.child(div().mt_2().child(section_head(IconName::Radio, "Sesiones activas", p)));
-            if self.active_viewer_count > 0 {
-                root = root.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(14.))
-                        .px(px(14.))
-                        .py(px(10.))
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .child(dot(p.success))
-                        .child(div().text_sm().font_semibold().child(format!(
-                            "{} {} abiert{} en este equipo",
-                            self.active_viewer_count,
-                            if self.active_viewer_count == 1 { "sesión" } else { "sesiones" },
-                            if self.active_viewer_count == 1 { "a" } else { "as" }
-                        )))
-                        .child(div().flex_1())
-                        .child(tag("Visor", p)),
-                );
-            }
-            for s in live_server {
-                let sid = s.id;
-                let dev_name = self
-                    .devices
-                    .iter()
-                    .find(|d| d.id == s.device_id)
-                    .map(|d| d.hostname.clone())
-                    .unwrap_or_else(|| format!("Sesión {}", &sid.to_string()[..8]));
-                root = root.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(14.))
-                        .px(px(14.))
-                        .py(px(10.))
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .child(dot(p.success))
-                        .child(div().text_sm().font_semibold().child(dev_name))
-                        .child(
-                            div()
-                                .font_family(MONO)
-                                .text_xs()
-                                .text_color(rgb(p.muted))
-                                .child(s.created_at.format("%H:%M").to_string()),
-                        )
-                        .child(tag(if s.allow_control { "Control" } else { "Solo ver" }, p))
-                        .child(div().flex_1())
-                        .child(
-                            icon_btn_sm(SharedString::from(format!("hs-term-{sid}")), IconName::Square, "Terminar sesión", false, p)
-                                .on_click(cx.listener(move |this, _, _, cx| this.terminate_server_session(sid, cx))),
-                        ),
-                );
-            }
+        let live_count = live_server.len() + usize::from(self.active_viewer_count > 0);
+        let mut sess_col = div()
+            .w(px(if narrow { 230. } else { 360. }))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.))
+                    .child(section_head(IconName::Radio, "Sesiones activas", p))
+                    .when(live_count > 0, |d| d.child(tag(live_count.to_string(), p))),
+            );
+        let mut sess_list = card(p).flex().flex_col().p(px(4.));
+        if live_count == 0 {
+            sess_list = sess_list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px(px(10.))
+                    .py(px(14.))
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .child(Icon::new(IconName::CircleDashed).size(px(18.)).text_color(rgb(p.faint)))
+                    .child("Sin sesiones en curso"),
+            );
         }
+        if self.active_viewer_count > 0 {
+            sess_list = sess_list.child(
+                div()
+                    .id("hs-open-viewers")
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(44.))
+                    .px(px(10.))
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.raised)))
+                    .tooltip(tip("Traer las conexiones al frente"))
+                    .on_click(cx.listener(|this, _, _, cx| this.focus_viewers(cx)))
+                    .child(dot(p.success))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().font_semibold().child(format!(
+                        "{} {} en este equipo",
+                        self.active_viewer_count,
+                        if self.active_viewer_count == 1 { "visor abierto" } else { "visores abiertos" },
+                    )))
+                    .child(Icon::new(IconName::AppWindow).size(px(15.)).text_color(rgb(p.muted))),
+            );
+        }
+        for s in live_server {
+            let sid = s.id;
+            let dev_name = self
+                .devices
+                .iter()
+                .find(|d| d.id == s.device_id)
+                .map(|d| d.hostname.clone())
+                .unwrap_or_else(|| format!("Sesión {}", &sid.to_string()[..8]));
+            sess_list = sess_list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(44.))
+                    .px(px(10.))
+                    .child(dot(p.success))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().font_semibold().child(dev_name))
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(s.created_at.format("%H:%M").to_string()),
+                    )
+                    .child(
+                        Icon::new(if s.allow_control { IconName::MousePointer2 } else { IconName::Eye })
+                            .size(px(14.))
+                            .text_color(rgb(p.muted)),
+                    )
+                    .child(
+                        icon_btn_sm(SharedString::from(format!("hs-term-{sid}")), IconName::Square, "Terminar sesión", false, p)
+                            .on_click(cx.listener(move |this, _, _, cx| this.terminate_server_session(sid, cx))),
+                    ),
+            );
+        }
+        sess_col = sess_col.child(sess_list);
+
+        root = root.child(div().mt_1().flex().items_start().gap_4().child(recent_col).child(sess_col));
         root
     }
 
@@ -1530,6 +1631,8 @@ impl Client {
                 .h(px(34.))
                 .px(px(10.))
                 .rounded(px(8.))
+                .border_1()
+                .border_color(transparent_black())
                 .cursor_pointer()
                 .text_sm()
                 .text_color(rgb(if on { p.text } else { p.muted }))
@@ -1553,18 +1656,79 @@ impl Client {
                 .when_some(btn, |d, b| d.child(b))
         };
 
+        // Barra de herramientas arriba de todos los grupos.
+        let ctx_group = match filter {
+            DevFilter::Group(g) => Some(g),
+            _ => None,
+        };
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .pb(px(8.))
+            .mb(px(6.))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .child(add_btn("grp-tb-add", p).on_click(cx.listener(move |this, _, _, cx| {
+                this.open_add_hub(ctx_group, cx);
+            })))
+            .child(
+                icon_btn_sm("grp-tb-folder", IconName::FolderPlus, "Nuevo grupo", false, p).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        if this.auth.is_none() {
+                            this.login_open = true;
+                            cx.notify();
+                        } else {
+                            this.open_create_group_modal(window, cx);
+                        }
+                    },
+                )),
+            )
+            .child(
+                icon_btn_sm("grp-tb-user", IconName::UserPlus, "Agregar usuario", false, p).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        if this.auth.is_none() {
+                            this.login_open = true;
+                            cx.notify();
+                        } else {
+                            this.open_add_contact_modal(ctx_group, window, cx);
+                        }
+                    },
+                )),
+            )
+            .child(div().flex_1())
+            .child(
+                icon_btn_sm("grp-tb-refresh", IconName::RefreshCw, "Actualizar", false, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.load_devices(cx);
+                        this.load_agenda_groups(cx);
+                    },
+                )),
+            )
+            .child(
+                icon_btn_sm("grp-tb-tree", IconName::FolderTree, "Vista árbol", false, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.cfg.devices_tree = true;
+                        this.devices_filter = DevFilter::All;
+                        let _ = this.cfg.save(&this.config_path);
+                        this.go(Page::Devices, cx);
+                    },
+                )),
+            );
+
         let mut col = div()
             .id("groups-col")
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(190.))
+            .w(px(210.))
             .h_full()
             .px(px(10.))
             .py(px(6.))
             .border_r_1()
             .border_color(rgb(p.border))
             .overflow_y_scrollbar()
+            .child(toolbar)
             .child(
                 row("grp-all".into(), IconName::Layers, "Todos".into(), self.devices.len().to_string(), !on_agenda && filter == DevFilter::All)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1593,18 +1757,45 @@ impl Client {
                 })),
             );
 
-        let (mine, shared): (Vec<_>, Vec<_>) = self
-            .groups
-            .clone()
-            .into_iter()
-            .partition(|g| g.my_permission == "owner" || g.my_permission.is_empty());
+        // Grupos: primero «Mis Dispositivos» (los que no tienen grupo), después los míos
+        // por nombre y al final los compartidos conmigo.
+        col = col.child(sec("Grupos", None));
+        let ungrouped = self.ungrouped_count();
+        let on_mine = !on_agenda && filter == DevFilter::Ungrouped;
+        col = col.child(
+            my_devices_row("grp-mine", ungrouped, on_mine, p)
+                .drag_over::<DevDrag>(move |s, _, _, _| s.bg(rgb(p.active)).border_color(rgb(MY_DEVICES_COLOR)))
+                .on_drop(cx.listener(|this, d: &DevDrag, _, cx| {
+                    this.move_device_to_group(d.device_id, None, cx);
+                }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.devices_filter = DevFilter::Ungrouped;
+                    this.go(Page::Devices, cx);
+                })),
+        );
+
+        let mut groups = self.groups.clone();
+        groups.sort_by_key(|g| g.name.to_lowercase());
+        let (mine, shared): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| self.group_is_mine(g));
         let group_row = |this: &mut Self, g: crate::DeviceGroupDto, icon: IconName, cx: &mut Context<Self>| {
             let gid = g.id;
             let gname = g.name.clone();
             let perm = g.my_permission.clone();
+            let writable = perm != "read_only";
             let on = !on_agenda && filter == DevFilter::Group(gid);
-            let _ = this;
-            row(SharedString::from(format!("grp-{gid}")), icon, g.name.clone(), g.device_count.to_string(), on)
+            let color = this.group_color(gid, p);
+            let shared = !g.shares.is_empty() || !this.group_is_mine(&g);
+            let count = this.devices.iter().filter(|d| d.group_id == Some(gid)).count();
+            row(SharedString::from(format!("grp-{gid}")), icon, g.name.clone(), count.to_string(), on)
+                .relative()
+                .child(div().absolute().left(px(10.)).top(px(8.)).size(px(16.)).text_color(rgb(color)).child(Icon::new(icon).size(px(16.))))
+                .when(shared, |d| d.child(div().absolute().right(px(28.)).top(px(9.)).text_color(rgb(p.accent)).child(Icon::new(IconName::Cloud).size(px(13.)))))
+                .when(writable, |d| {
+                    d.drag_over::<DevDrag>(move |s, _, _, _| s.bg(rgb(p.active)).border_color(rgb(p.accent)))
+                        .on_drop(cx.listener(move |this, dr: &DevDrag, _, cx| {
+                            this.move_device_to_group(dr.device_id, Some(gid), cx);
+                        }))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.devices_filter = DevFilter::Group(gid);
                     this.go(Page::Devices, cx);
@@ -1628,22 +1819,24 @@ impl Client {
             col = col.child(r);
         }
 
+        col = col.child(sec("Compartidos conmigo", None));
+        if shared.is_empty() {
+            col = col.child(
+                div()
+                    .px(px(10.))
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgb(p.faint))
+                    .child("Nadie compartió grupos con vos."),
+            );
+        }
+        for g in shared {
+            let r = group_row(self, g, IconName::Users, cx);
+            col = col.child(r);
+        }
+
         col = col
-            .child(sec(
-                "Contactos",
-                Some(
-                    icon_btn_sm("grp-add-contact", IconName::UserPlus, "Agregar contacto", false, p).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            if this.auth.is_none() {
-                                this.login_open = true;
-                                cx.notify();
-                            } else {
-                                this.open_add_contact_modal(None, window, cx);
-                            }
-                        },
-                    )),
-                ),
-            ))
+            .child(sec("Contactos", None))
             .child(
                 row(
                     "grp-agenda".into(),
@@ -1684,44 +1877,17 @@ impl Client {
                     })),
             );
         }
-
-        col = col.child(sec(
-            "Compartidos",
-            Some(
-                icon_btn_sm("grp-new", IconName::FolderPlus, "Nuevo grupo", false, p).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        if this.auth.is_none() {
-                            this.login_open = true;
-                            cx.notify();
-                        } else {
-                            this.open_create_group_modal(window, cx);
-                        }
-                    },
-                )),
-            ),
-        ));
-        if shared.is_empty() {
-            col = col.child(
-                div()
-                    .px(px(10.))
-                    .py_1()
-                    .text_xs()
-                    .text_color(rgb(p.faint))
-                    .child("Nadie compartió grupos con vos."),
-            );
-        }
-        for g in shared {
-            let r = group_row(self, g, IconName::Users, cx);
-            col = col.child(r);
-        }
         div().h_full().child(col)
     }
 
     pub fn render_devices_v2(&mut self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
-        let groups_col = self.render_groups_column(cx);
+        let tree_mode = self.cfg.devices_tree && self.page == Page::Devices && self.auth.is_some();
+        let groups_col = (!tree_mode).then(|| self.render_groups_column(cx));
 
-        let content: AnyElement = if self.page == Page::Agenda {
+        let content: AnyElement = if tree_mode {
+            self.render_device_tree(cx).into_any_element()
+        } else if self.page == Page::Agenda {
             div()
                 .id("agenda-scroll")
                 .flex_1()
@@ -1754,7 +1920,7 @@ impl Client {
             .flex()
             .size_full()
             .min_h_0()
-            .child(groups_col)
+            .children(groups_col)
             .child(content)
             .when_some(drawer, |d, dr| d.child(dr))
     }
@@ -1780,6 +1946,7 @@ impl Client {
                     DevFilter::All => "Todos los equipos".to_string(),
                     DevFilter::Favorites => "Favoritos".to_string(),
                     DevFilter::Recent => "Conexiones recientes".to_string(),
+                    DevFilter::Ungrouped => MY_DEVICES.to_string(),
                     DevFilter::Group(gid) => self
                         .groups
                         .iter()
@@ -1805,6 +1972,14 @@ impl Client {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.load_devices(cx);
                                 this.load_agenda_groups(cx);
+                            })),
+                    )
+                    .child(
+                        icon_btn_sm("dev-tree", IconName::FolderTree, "Vista árbol (carpetas y equipos)", false, p)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cfg.devices_tree = true;
+                                let _ = this.cfg.save(&this.config_path);
+                                cx.notify();
                             })),
                     )
                 }),
@@ -1843,7 +2018,7 @@ impl Client {
         if self.show_add_device_form && self.auth.is_some() {
             let group_idx = self.assign_group_idx;
             let gname = if group_idx == 0 {
-                "Sin grupo".to_string()
+                MY_DEVICES.to_string()
             } else {
                 self.groups.get(group_idx - 1).map(|g| g.name.clone()).unwrap_or_else(|| "?".into())
             };
@@ -2058,6 +2233,7 @@ impl Client {
             .filter(|d| match filter {
                 DevFilter::All | DevFilter::Recent => true,
                 DevFilter::Favorites => fav_ids.contains(&d.id),
+                DevFilter::Ungrouped => self.is_ungrouped(d),
                 DevFilter::Group(gid) => d.group_id == Some(gid),
             })
             .cloned()
@@ -2071,7 +2247,8 @@ impl Client {
                     .text_color(rgb(p.muted))
                     .child(match filter {
                         DevFilter::Favorites => "Marcá equipos como favoritos desde su menú para verlos acá.",
-                        DevFilter::Group(_) => "Este grupo todavía no tiene equipos.",
+                        DevFilter::Group(_) => "Este grupo todavía no tiene equipos. Arrastrá uno acá.",
+                        DevFilter::Ungrouped => "Acá aparecen los equipos que no están en ningún grupo.",
                         _ => "Todavía no hay equipos. Usá + para agregar uno o conectate por ID.",
                     }),
             );
@@ -2100,20 +2277,18 @@ impl Client {
                 .group_id
                 .and_then(|g| self.groups.iter().find(|x| x.id == g))
                 .map(|g| g.name.clone());
-            let seen = if online {
-                "En línea".to_string()
-            } else {
-                let secs = (chrono::Utc::now() - d.last_heartbeat_at).num_seconds();
-                fmt_elapsed(secs).replacen("hace", "Hace", 1)
-            };
+            let (seen_col, seen) = self.device_state(&d, p);
             let cpu = if rmm_dev == Some(did) && online { cpu_now } else { None };
+            let is_local = self.is_local_device(&d);
             let rowg = SharedString::from(format!("drow-{did}"));
             let (h1, h2, h3, h4, h5) = (label.clone(), label.clone(), label.clone(), label.clone(), label.clone());
             let code1 = d.public_code.clone();
             let code2 = d.public_code.clone();
+            let drag = DevDrag { device_id: did, label: label.clone(), online, p };
             table = table.child(
                 div()
                     .id(SharedString::from(format!("row-dev-{did}")))
+                    .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
                     .group(rowg.clone())
                     .flex()
                     .items_center()
@@ -2153,13 +2328,21 @@ impl Client {
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(os_tile(device_icon(&d.icon_kind), 30., false, p))
+                            .child(os_tile_c(crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind), 30., false, &d.accent_color, p))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
                                     .min_w_0()
-                                    .child(div().text_sm().font_semibold().truncate().child(label.clone()))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .min_w_0()
+                                            .child(div().text_sm().font_semibold().truncate().child(label.clone()))
+                                            .when(is_local, |d| d.child(local_badge(p))),
+                                    )
                                     .child(div().text_xs().text_color(rgb(p.muted)).truncate().child(owner)),
                             ),
                     )
@@ -2172,8 +2355,8 @@ impl Client {
                             .items_center()
                             .gap(px(6.))
                             .text_sm()
-                            .child(dot(if online { p.success } else { p.faint }))
-                            .child(seen),
+                            .child(dot(seen_col))
+                            .child(div().truncate().child(seen)),
                     )
                     .when(!compact, |r| r.child(
                         div()
@@ -2343,37 +2526,112 @@ impl Client {
             "hardware" | "metrics" | "inventory" | "services" => {
                 let kind = match tab {
                     "hardware" => "resources",
+                    "inventory" => "software",
+                    "services" => "services_full",
                     other => other,
                 };
+                let has_data = rmm_is_this
+                    && self.rmm_diag_device == Some(did)
+                    && self.rmm_diag_kind == kind
+                    && self.rmm_diag_value.is_some();
+                let loading = rmm_is_this
+                    && self.rmm_diag_device == Some(did)
+                    && self.rmm_diag_kind == kind
+                    && self.rmm_diag_value.is_none();
                 body = body.child(
-                    ghost_btn(
-                        SharedString::from(format!("drawer-run-{tab}")),
-                        Some(IconName::RefreshCw),
-                        if online { "Consultar ahora" } else { "Equipo desconectado" },
-                        p,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(idx) = this.devices.iter().position(|x| x.id == did) {
-                            this.rmm_device_idx = idx;
-                        }
-                        this.run_rmm_diagnostic(did, kind, cx);
-                    })),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child(if loading {
+                                    "Consultando el equipo…"
+                                } else if !online {
+                                    "Equipo desconectado"
+                                } else if has_data {
+                                    "Datos en vivo del equipo"
+                                } else {
+                                    "Consultá el equipo para ver los datos"
+                                }),
+                        )
+                        .child(
+                            icon_btn_sm(
+                                SharedString::from(format!("drawer-run-{tab}")),
+                                IconName::RefreshCw,
+                                "Consultar ahora",
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(idx) = this.devices.iter().position(|x| x.id == did) {
+                                    this.rmm_device_idx = idx;
+                                }
+                                this.run_rmm_diagnostic(did, kind, cx);
+                            })),
+                        ),
                 );
-                if rmm_is_this {
-                    if tab == "hardware" {
+                if tab == "hardware" {
+                    if rmm_is_this {
                         if let Some(hw) = self.rmm_hw_snapshot.clone() {
                             body = body.child(render_hardware_resources(&hw, p));
                         }
-                    } else if !self.rmm_diag_output.is_empty() {
-                        body = body.child(
-                            div()
-                                .p_2()
-                                .rounded(px(8.))
-                                .bg(rgb(p.raised))
-                                .font_family(MONO)
-                                .text_xs()
-                                .child(self.rmm_diag_output.clone()),
-                        );
+                    }
+                } else if has_data {
+                    let v = self.rmm_diag_value.clone().unwrap_or_default();
+                    let filter = self.rmm_list_filter.read(cx).value().to_string();
+                    if tab != "metrics" {
+                        body = body.child(Input::new(&self.rmm_list_filter).prefix(Icon::new(IconName::Search).size(px(14.))));
+                    }
+                    match tab {
+                        "metrics" => body = body.child(crate::rmm_views::render_metrics(&v, p)),
+                        "inventory" => body = body.child(crate::rmm_views::render_software(&v, &filter, p)),
+                        _ => {
+                            use crate::rmm_views::SvcFilter;
+                            let sf = self.rmm_svc_filter;
+                            let (list, counts) = crate::rmm_views::render_services(&v, &filter, sf, p);
+                            if !counts.is_empty() {
+                                let mut chips = div().flex().flex_wrap().gap(px(6.));
+                                for (f, n) in counts {
+                                    let (icon, name) = match f {
+                                        SvcFilter::All => (IconName::List, "Todos"),
+                                        SvcFilter::Running => (IconName::CirclePlay, "En ejecución"),
+                                        SvcFilter::Stopped => (IconName::CircleStop, "Detenidos"),
+                                        SvcFilter::Issues => (IconName::TriangleAlert, "Con problemas"),
+                                    };
+                                    let on = f == sf;
+                                    chips = chips.child(
+                                        div()
+                                            .id(SharedString::from(format!("svc-f-{name}")))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .px(px(8.))
+                                            .py(px(4.))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .border_1()
+                                            .border_color(rgb(if on { p.accent } else { p.border }))
+                                            .bg(rgb(if on { p.active } else { p.raised }))
+                                            .text_color(rgb(if on { p.text } else { p.muted }))
+                                            .tooltip(tip(name))
+                                            .child(Icon::new(icon).size(px(13.)))
+                                            .child(n.to_string())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.rmm_svc_filter = f;
+                                                cx.notify();
+                                            })),
+                                    );
+                                }
+                                body = body.child(chips);
+                            }
+                            body = body.child(list);
+                        }
                     }
                 }
             }
@@ -2401,7 +2659,11 @@ impl Client {
                                             })),
                                     ),
                             )
-                            .child(div().text_xs().text_color(rgb(p.muted)).child("Comandos auditados")),
+                            .child(div().flex_1().text_xs().text_color(rgb(p.muted)).child("Comandos auditados"))
+                            .child(
+                                icon_btn_sm("drawer-term-pop", IconName::Maximize2, "Abrir terminal en ventana", false, p)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.open_terminal_popup(did, cx))),
+                            ),
                     )
                     .child(
                         div()
@@ -2467,6 +2729,11 @@ impl Client {
                         },
                     )),
                 );
+                body = body.child(
+                    ghost_btn("drawer-ai-logs", Some(IconName::Sparkles), "Analizar logs con IA", p)
+                        .tooltip(tip("La IA lee errores, servicios caídos y eventos críticos y propone soluciones"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.analyze_logs_with_ai(did, cx))),
+                );
                 if rmm_is_this && !self.rmm_diag_output.is_empty() {
                     body = body.child(
                         div()
@@ -2525,7 +2792,7 @@ impl Client {
                         .px(px(18.))
                         .pt(px(16.))
                         .pb(px(12.))
-                        .child(os_tile(device_icon(&d.icon_kind), 42., true, p))
+                        .child(os_tile_c(crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind), 42., true, &d.accent_color, p))
                         .child(
                             div()
                                 .flex_1()
@@ -2544,6 +2811,17 @@ impl Client {
                                         .child(div().font_family(MONO).child(group_id(&d.public_code))),
                                 ),
                         )
+                        .child(
+                            icon_btn_sm("drawer-script", IconName::FileCode, "Ejecutar un script", false, p)
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_scripts_for_device(did, cx))),
+                        )
+                        .when(d.kind == "server", |row| {
+                            row.child(
+                                icon_btn_sm("drawer-ssh", IconName::SquareTerminal, "Abrir SSH", false, p).on_click(
+                                    cx.listener(move |this, _, window, cx| this.open_ssh_prompt(did, window, cx)),
+                                ),
+                            )
+                        })
                         .child(
                             icon_btn_sm("drawer-edit", IconName::Pencil, "Editar propiedades", false, p).on_click(cx.listener(
                                 move |this, _, window, cx| {
@@ -2631,4 +2909,1184 @@ impl Client {
                 ),
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// Vista árbol de la libreta: carpetas (grupos) con sus equipos adentro.
+// ---------------------------------------------------------------------------
+
+/// Colores para las carpetas (se eligen con clic derecho → color).
+pub const FOLDER_COLORS: [u32; 9] = [
+    0x8C95A8, 0x3B7BFF, 0x2BC46A, 0xF5A524, 0xF05252, 0xA855F7, 0x14B8A6, 0xEC4899, 0xF97316,
+];
+
+impl Client {
+    /// El grupo es mío (lo creé yo). Los compartidos conmigo llevan la nube.
+    pub fn group_is_mine(&self, g: &crate::DeviceGroupDto) -> bool {
+        match (&self.auth, g.owner_user_id) {
+            (Some(a), Some(owner)) => a.user.id == owner,
+            _ => true,
+        }
+    }
+
+    pub fn group_color(&self, gid: Uuid, p: Palette) -> u32 {
+        self.cfg
+            .group_colors
+            .get(&gid.to_string())
+            .and_then(|h| u32::from_str_radix(h.trim_start_matches('#'), 16).ok())
+            .unwrap_or(p.accent)
+    }
+
+    pub fn set_group_color(&mut self, gid: Uuid, color: u32) {
+        self.cfg.group_colors.insert(gid.to_string(), format!("#{color:06X}"));
+        let _ = self.cfg.save(&self.config_path);
+    }
+
+    /// Estado del equipo para mostrar: (color del punto, texto). «Inactivo» = en línea pero
+    /// sin teclado ni mouse hace 10 min o más (lo informa el propio equipo).
+    pub fn device_state(&self, d: &agentdesk_protocol::DeviceDto, p: Palette) -> (u32, String) {
+        if !d.status.to_lowercase().contains("online") {
+            let secs = (chrono::Utc::now() - d.last_heartbeat_at).num_seconds();
+            return (p.faint, fmt_elapsed(secs).replacen("hace", "Hace", 1));
+        }
+        match d.idle_secs {
+            Some(s) if s >= IDLE_AFTER_SECS => (p.warning, format!("Inactivo · {}", fmt_idle(s))),
+            _ => (p.success, "En línea".to_string()),
+        }
+    }
+
+    /// Refresca el estado de los equipos solo, cada 20 s (cada 5 s mientras se espera que
+    /// encienda uno por Wake-on-LAN).
+    pub fn tick_device_status(&mut self, cx: &mut Context<Self>) {
+        if self.dev_refresh_inflight || self.auth.as_ref().is_none_or(|a| a.token == "demo") {
+            return;
+        }
+        let every = if self.wol_watch.is_some() { 5 } else { 20 };
+        if self.last_dev_refresh.elapsed() < std::time::Duration::from_secs(every) {
+            return;
+        }
+        self.refresh_device_status(cx);
+    }
+
+    /// Pide la lista de equipos al servidor (sin alertas ni grupos) y actualiza estados.
+    pub fn refresh_device_status(&mut self, cx: &mut Context<Self>) {
+        let Some(auth) = &self.auth else { return };
+        let base = self.base_url(cx);
+        let tok = auth.token.clone();
+        self.dev_refresh_inflight = true;
+        self.last_dev_refresh = std::time::Instant::now();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { fetch_devices(&base, &tok) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.dev_refresh_inflight = false;
+                if let Ok(list) = res {
+                    this.apply_device_list(list, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reemplaza la lista y resuelve la espera de Wake-on-LAN si la hay.
+    pub fn apply_device_list(&mut self, list: Vec<agentdesk_protocol::DeviceDto>, cx: &mut Context<Self>) {
+        self.devices = list;
+        if let Some((did, name, since)) = self.wol_watch.clone() {
+            let on = self.devices.iter().any(|d| d.id == did && d.status.to_lowercase().contains("online"));
+            if on {
+                self.connect_status = format!("{name} encendió y está en línea.");
+                self.wol_watch = None;
+            } else if since.elapsed() > std::time::Duration::from_secs(180) {
+                self.connect_status = format!("{name} no respondió al Wake-on-LAN en 3 minutos.");
+                self.wol_watch = None;
+            }
+        }
+        // Contraseñas guardadas de equipos que ya no existen (borrados o vencidos): se olvidan.
+        if !self.devices.is_empty() {
+            let alive: std::collections::HashSet<String> = self.devices.iter().map(|d| d.id.to_string()).collect();
+            let before = self.cfg.device_passwords.len();
+            self.cfg.device_passwords.retain(|k, _| alive.contains(k));
+            if self.cfg.device_passwords.len() != before {
+                let _ = self.cfg.save(&self.config_path);
+            }
+        }
+        cx.notify();
+    }
+
+    /// «Eliminar» de un equipo: los desconectados se borran (con confirmación); los que
+    /// están en línea no, porque se volverían a registrar al instante.
+    pub fn ask_delete_device(&mut self, did: Uuid, cx: &mut Context<Self>) {
+        let Some(d) = self.devices.iter().find(|d| d.id == did) else { return };
+        if d.status.to_lowercase().contains("online") {
+            self.connect_status = format!("{} está en línea: solo se pueden eliminar equipos desconectados.", d.hostname);
+        } else {
+            self.delete_confirm = Some((did, d.hostname.clone()));
+        }
+        cx.notify();
+    }
+
+    pub fn delete_device(&mut self, did: Uuid, cx: &mut Context<Self>) {
+        let Some(auth) = &self.auth else { return };
+        let base = self.base_url(cx);
+        let tok = auth.token.clone();
+        let name = self.devices.iter().find(|d| d.id == did).map(|d| d.hostname.clone()).unwrap_or_default();
+        cx.spawn(async move |this, cx| {
+            let res: Result<(), String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = reqwest::blocking::Client::new()
+                        .delete(format!("{base}/api/v1/devices/{did}"))
+                        .bearer_auth(tok)
+                        .send()
+                        .map_err(|e| e.to_string())?;
+                    if r.status().is_success() {
+                        Ok(())
+                    } else {
+                        let txt = r.text().unwrap_or_default();
+                        Err(serde_json::from_str::<serde_json::Value>(&txt)
+                            .ok()
+                            .and_then(|v| v.get("error")?.as_str().map(str::to_string))
+                            .unwrap_or(txt))
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.devices.retain(|d| d.id != did);
+                        this.cfg.device_passwords.remove(&did.to_string());
+                        let _ = this.cfg.save(&this.config_path);
+                        if this.selected_device_id == Some(did) {
+                            this.selected_device_id = None;
+                        }
+                        this.connect_status = format!("{name} eliminado.");
+                        this.load_agenda_groups(cx);
+                    }
+                    Err(e) => this.connect_status = format!("No se pudo eliminar {name}: {e}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn render_delete_confirm(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let (did, name) = self.delete_confirm.clone()?;
+        Some(
+            div()
+                .id("del-dev-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000088))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.delete_confirm = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .w(px(420.))
+                        .p(px(20.))
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.panel))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(Icon::new(IconName::Trash).size(px(18.)).text_color(rgb(p.danger)))
+                                .child(div().text_base().font_semibold().child(format!("Eliminar {name}"))),
+                        )
+                        .child(div().text_sm().text_color(rgb(p.muted)).child(
+                            "Se borra de la libreta para todos, con su historial y alertas. Si ese equipo vuelve a abrir AgentDesk, se registra de nuevo con otro ID.",
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(ghost_btn("del-dev-cancel", None, "Cancelar", p).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.delete_confirm = None;
+                                        cx.notify();
+                                    },
+                                )))
+                                .child(
+                                    primary_btn("del-dev-go", Some(IconName::Trash), "Eliminar", p)
+                                        .bg(rgb(p.danger))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.delete_confirm = None;
+                                            this.delete_device(did, cx);
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+    }
+
+    /// Es el equipo donde corre este cliente.
+    pub fn is_local_device(&self, d: &agentdesk_protocol::DeviceDto) -> bool {
+        Some(d.id) == self.local_device_id
+            || (!self.local_connection_id.is_empty()
+                && normalize_conn_code(&d.public_code) == normalize_conn_code(&self.local_connection_id))
+    }
+
+    /// Este equipo ya está registrado (tiene ID) pero no figura en la cuenta: se ofrece guardarlo.
+    fn local_unsaved(&self) -> bool {
+        self.auth.is_some()
+            && self.local_device_id.is_some()
+            && self.local_connection_id.chars().any(|c| c.is_ascii_digit())
+            && !self.devices.iter().any(|d| self.is_local_device(d))
+    }
+
+    /// Abre «Agregar dispositivo» con el ID y el nombre de este equipo ya cargados.
+    pub fn save_local_device(&mut self, group: Option<Uuid>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_add_computer_modal(group, window, cx);
+        let (cid, host) = (self.local_connection_id.clone(), local_hostname());
+        self.assign_conn_id.update(cx, |st, cx| st.set_value(cid, window, cx));
+        self.assign_alias.update(cx, |st, cx| st.set_value(host, window, cx));
+    }
+
+    /// Diálogo «Contraseña fija de este equipo» (usa la contraseña personal del host).
+    pub fn render_local_pw_dialog(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !self.local_pw_dialog {
+            return None;
+        }
+        let has_pw = self.cfg.personal_password_set;
+        Some(
+            div()
+                .id("local-pw-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000088))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.local_pw_dialog = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .w(px(420.))
+                        .p(px(20.))
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.panel))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(Icon::new(IconName::KeyRound).size(px(18.)).text_color(rgb(p.accent)))
+                                .child(div().text_base().font_semibold().child("Contraseña fija de este equipo"))
+                                .child(div().flex_1())
+                                .child(icon_btn_sm("local-pw-close", IconName::X, "Cerrar", false, p).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.local_pw_dialog = false;
+                                        cx.notify();
+                                    },
+                                ))),
+                        )
+                        .child(div().text_xs().text_color(rgb(p.muted)).child(if has_pw {
+                            "Ya tiene una contraseña fija. Escribí otra para cambiarla o quitala."
+                        } else {
+                            "Con una contraseña fija podés conectarte a este equipo más tarde sin que alguien acepte."
+                        }))
+                        .child(Input::new(&self.personal_pw_input).mask_toggle())
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .when(has_pw, |d| {
+                                    d.child(ghost_btn("local-pw-clear", Some(IconName::Trash), "Quitar", p).on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.local_pw_dialog = false;
+                                            this.set_personal_password(false, Some(window), cx);
+                                        },
+                                    )))
+                                })
+                                .child(primary_btn("local-pw-save", Some(IconName::Check), "Guardar", p).on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        if this.personal_pw_input.read(cx).value().trim().len() < 4 {
+                                            this.connect_status = "La contraseña fija debe tener al menos 4 caracteres".into();
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.local_pw_dialog = false;
+                                        this.set_personal_password(true, Some(window), cx);
+                                    },
+                                ))),
+                        ),
+                ),
+        )
+    }
+
+    /// Fila de «Este equipo» cuando todavía no está guardado en la cuenta.
+    fn render_local_unsaved_row(&mut self, indent: f32, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let host = local_hostname();
+        div()
+            .id("tree-local-unsaved")
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(36.))
+            .pl(px(indent))
+            .pr(px(8.))
+            .rounded(px(8.))
+            .bg(rgba((p.accent << 8) | 0x10))
+            .child(dot(p.success))
+            .child(Icon::new(IconName::MonitorSmartphone).size(px(16.)).text_color(rgb(p.accent)))
+            .child(div().text_sm().truncate().child(host))
+            .child(local_badge(p))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .font_family(MONO)
+                    .text_xs()
+                    .text_color(rgb(p.faint))
+                    .child(group_id(&self.local_connection_id)),
+            )
+            .child(
+                icon_btn_sm("tree-local-save", IconName::BookmarkPlus, "Guardar en mi cuenta (elegís grupo y nombre)", false, p)
+                    .text_color(rgb(p.accent))
+                    .on_click(cx.listener(|this, _, window, cx| this.save_local_device(None, window, cx))),
+            )
+            .child(
+                icon_btn_sm("tree-local-pw", IconName::KeyRound, "Fijar contraseña", false, p)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.local_pw_dialog = true;
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// Equipos sin grupo (o con un grupo que ya no veo): van a «Mis Dispositivos».
+    pub fn is_ungrouped(&self, d: &agentdesk_protocol::DeviceDto) -> bool {
+        d.group_id.is_none_or(|g| !self.groups.iter().any(|x| x.id == g))
+    }
+
+    pub fn ungrouped_count(&self) -> usize {
+        self.devices.iter().filter(|d| self.is_ungrouped(d)).count()
+    }
+
+    /// Abre el diálogo «Agregar» (grupo, dispositivo o usuario).
+    pub fn open_add_hub(&mut self, group: Option<Uuid>, cx: &mut Context<Self>) {
+        self.dev_ctx_menu = None;
+        self.grp_ctx_menu = None;
+        self.plus_menu_open = false;
+        if self.auth.is_none() {
+            self.login_open = true;
+        } else {
+            self.add_hub = Some(group);
+        }
+        cx.notify();
+    }
+
+    pub fn render_add_hub(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let group = self.add_hub?;
+        let gname = group.and_then(|g| self.groups.iter().find(|x| x.id == g)).map(|g| g.name.clone());
+        let tile = |id: &'static str, icon: IconName, color: u32, title: &'static str, hint: &'static str| {
+            div()
+                .id(id)
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(18.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.canvas))
+                .cursor_pointer()
+                .hover(|s| s.border_color(rgb(color)).bg(rgb(p.raised)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(48.))
+                        .rounded_full()
+                        .bg(rgba((color << 8) | 0x26))
+                        .text_color(rgb(color))
+                        .child(Icon::new(icon).size(px(24.))),
+                )
+                .child(div().text_sm().font_semibold().child(title))
+                .child(div().text_xs().text_align(TextAlign::Center).text_color(rgb(p.muted)).child(hint))
+        };
+        let extra = |id: &'static str, icon: IconName, text: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .hover(|s| s.bg(rgb(p.raised)).text_color(rgb(p.text)))
+                .child(Icon::new(icon).size(px(14.)))
+                .child(text)
+        };
+        Some(
+            div()
+                .id("add-hub-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000088))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.add_hub = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .w(px(500.))
+                        .p(px(20.))
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.panel))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(Icon::new(IconName::Plus).size(px(18.)).text_color(rgb(p.accent)))
+                                .child(div().text_base().font_semibold().child("Agregar"))
+                                .when_some(gname.clone(), |d, g| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .text_xs()
+                                            .text_color(rgb(p.muted))
+                                            .child(Icon::new(IconName::Folder).size(px(13.)))
+                                            .child(g),
+                                    )
+                                })
+                                .child(div().flex_1())
+                                .child(icon_btn_sm("add-hub-close", IconName::X, "Cerrar", false, p).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.add_hub = None;
+                                        cx.notify();
+                                    },
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(10.))
+                                .child(
+                                    tile("add-hub-group", IconName::FolderPlus, 0xF5A524, "Grupo", "Carpeta para ordenar equipos")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.add_hub = None;
+                                            this.open_create_group_modal(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    tile("add-hub-device", IconName::Monitor, p.accent, "Dispositivo", "Registrar un equipo por ID o email")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.add_hub = None;
+                                            this.open_add_computer_modal(group, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    tile("add-hub-user", IconName::UserPlus, 0x2BC46A, "Usuario", "Contacto en la libreta")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.add_hub = None;
+                                            this.open_add_contact_modal(group, window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .pt(px(10.))
+                                .border_t_1()
+                                .border_color(rgb(p.border))
+                                .child(extra("add-hub-linux", IconName::SquareTerminal, "Servidor Linux").on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.add_hub = None;
+                                        this.open_agent_install(group, cx);
+                                    },
+                                )))
+                                .child(extra("add-hub-token", IconName::KeyRound, "Token de enrolamiento").on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.add_hub = None;
+                                        this.create_enrollment(cx);
+                                        this.go(Page::Devices, cx);
+                                    },
+                                ))),
+                        ),
+                ),
+        )
+    }
+
+    /// Acciones del equipo seleccionado, como la barra de TeamViewer (Conectar, Mostrar
+    /// detalles, Editar, Mover a, Enviar mensaje, Eliminar). `None` si no hay selección.
+    fn render_selected_actions(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let did = self.selected_device_id?;
+        let d = self.devices.iter().find(|d| d.id == did)?.clone();
+        let online = d.status.to_lowercase().contains("online");
+        let aid = self.agenda.iter().find(|a| a.device_id == Some(did)).map(|a| a.id);
+        let label = self
+            .agenda
+            .iter()
+            .find(|a| a.device_id == Some(did))
+            .map(|a| a.alias.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| d.hostname.clone());
+        let code = d.public_code.clone();
+        let menu_at = move |pos: Point<Pixels>, sub: Option<&'static str>, label: String, code: String| crate::DeviceContextMenu {
+            pos,
+            device_id: Some(did),
+            agenda_id: aid,
+            history_idx: None,
+            hostname: label,
+            connection_id: code,
+            submenu: sub,
+        };
+        let (l1, l2, l3, l4, l5) = (label.clone(), label.clone(), label.clone(), label.clone(), label.clone());
+        let (c1, c2) = (code.clone(), code.clone());
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(
+                    icon_btn_sm("sel-connect", IconName::Cable, format!("Conectar a {label}"), false, p).on_click(cx.listener(
+                        move |this, ev: &ClickEvent, _, cx| {
+                            if online {
+                                this.start_managed_session(did, None, true, l1.clone(), cx);
+                            } else {
+                                this.grp_ctx_menu = None;
+                                this.dev_ctx_menu = Some(menu_at(ev.position(), Some("connect"), l2.clone(), c1.clone()));
+                                cx.notify();
+                            }
+                        },
+                    )),
+                )
+                .child(
+                    icon_btn_sm("sel-details", IconName::Info, "Mostrar detalles", false, p).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.drawer_tab = "general";
+                            this.selected_device_id = Some(did);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    icon_btn_sm("sel-edit", IconName::Pencil, "Editar", false, p).on_click(cx.listener(
+                        move |this, _, window, cx| this.start_edit_device(Some(did), aid, l3.clone(), window, cx),
+                    )),
+                )
+                .child(
+                    icon_btn_sm("sel-move", IconName::FolderInput, "Mover a", false, p).on_click(cx.listener(
+                        move |this, ev: &ClickEvent, _, cx| {
+                            this.grp_ctx_menu = None;
+                            this.dev_ctx_menu = Some(menu_at(ev.position(), Some("move"), l4.clone(), c2.clone()));
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    icon_btn_sm("sel-msg", IconName::MessageSquare, "Enviar mensaje", false, p).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.start_managed_session_with_panel(did, None, true, l5.clone(), Some("chat"), cx);
+                        },
+                    )),
+                )
+                .child(
+                    icon_btn_sm("sel-delete", IconName::Trash, "Eliminar", false, p).on_click(cx.listener(
+                        move |this, _, _, cx| this.ask_delete_device(did, cx),
+                    )),
+                ),
+        )
+    }
+
+    fn render_device_tree(&mut self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let q = self.tree_filter_in.read(cx).value().trim().to_lowercase();
+        let sel_actions = self.render_selected_actions(p, cx);
+
+        // Barra de herramientas arriba de todos los grupos.
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(20.))
+            .pt_1()
+            .pb(px(10.))
+            .child(add_btn("tree-add", p).on_click(cx.listener(|this, _, _, cx| this.open_add_hub(None, cx))))
+            .child(
+                icon_btn_sm("tree-new-group", IconName::FolderPlus, "Nuevo grupo", false, p).on_click(cx.listener(
+                    |this, _, window, cx| this.open_create_group_modal(window, cx),
+                )),
+            )
+            .child(
+                icon_btn_sm("tree-add-user", IconName::UserPlus, "Agregar usuario", false, p).on_click(cx.listener(
+                    |this, _, window, cx| this.open_add_contact_modal(None, window, cx),
+                )),
+            )
+            .child(vsep(p))
+            .child(
+                icon_btn_sm("tree-expand-all", IconName::ChevronsUpDown, "Expandir todo", false, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.cfg.tree_collapsed.clear();
+                        let _ = this.cfg.save(&this.config_path);
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                icon_btn_sm("tree-collapse-all", IconName::ChevronsDownUp, "Contraer todo", false, p).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.cfg.tree_collapsed = this.groups.iter().map(|g| g.id.to_string()).collect();
+                        this.cfg.tree_collapsed.push("none".into());
+                        let _ = this.cfg.save(&this.config_path);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                icon_btn_sm("tree-refresh", IconName::RefreshCw, "Actualizar", false, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.load_devices(cx);
+                        this.load_agenda_groups(cx);
+                    },
+                )),
+            )
+            .when_some(sel_actions, |d, a| d.child(vsep(p)).child(a))
+            .child(div().flex_1())
+            .child(div().text_xs().text_color(rgb(p.faint)).child(format!(
+                "{} grupos · {} equipos",
+                self.groups.len() + 1,
+                self.devices.len()
+            )))
+            .child(
+                icon_btn_sm("tree-off", IconName::LayoutList, "Vista de lista", false, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.cfg.devices_tree = false;
+                        let _ = this.cfg.save(&this.config_path);
+                        cx.notify();
+                    },
+                )),
+            );
+
+        let mut tree = div()
+            .id("dev-tree")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .px(px(12.))
+            .pb_4()
+            .overflow_y_scrollbar();
+
+        // «Todos los grupos» encabeza el árbol, con su + (como en TeamViewer).
+        let all_collapsed = !self.cfg.tree_collapsed.is_empty();
+        tree = tree.child(
+            div()
+                .id("tree-all-groups")
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(36.))
+                .px(px(8.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(p.raised)))
+                .child(
+                    Icon::new(if all_collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
+                        .size(px(14.))
+                        .text_color(rgb(p.faint)),
+                )
+                .child(Icon::new(IconName::Folders).size(px(18.)).text_color(rgb(0xF5A524)))
+                .child(div().text_sm().font_semibold().child("Todos los grupos"))
+                .child(div().flex_1())
+                .child(
+                    icon_btn_sm("tree-all-add", IconName::Plus, "Agregar grupo, dispositivo o usuario", false, p)
+                        .text_color(rgb(p.success))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_add_hub(None, cx);
+                        })),
+                )
+                .child(div().text_xs().text_color(rgb(p.faint)).child(format!(
+                    "{}/{}",
+                    self.devices.iter().filter(|d| d.status.to_lowercase().contains("online")).count(),
+                    self.devices.len()
+                )))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if all_collapsed {
+                        this.cfg.tree_collapsed.clear();
+                    } else {
+                        this.cfg.tree_collapsed = this.groups.iter().map(|g| g.id.to_string()).collect();
+                        this.cfg.tree_collapsed.push("none".into());
+                    }
+                    let _ = this.cfg.save(&this.config_path);
+                    cx.notify();
+                })),
+        );
+
+        // Orden: «Mis Dispositivos» (sin grupo) siempre primero, después mis grupos por
+        // nombre y al final los compartidos conmigo.
+        let mut groups = self.groups.clone();
+        groups.sort_by_key(|g| (!self.group_is_mine(g), g.name.to_lowercase()));
+        let loose: Vec<_> = self.devices.iter().filter(|d| self.is_ungrouped(d)).cloned().collect();
+        let mut sections: Vec<(Option<crate::DeviceGroupDto>, Vec<agentdesk_protocol::DeviceDto>)> = vec![(None, loose)];
+        sections.extend(groups.into_iter().map(|g| {
+            let devs = self.devices.iter().filter(|d| d.group_id == Some(g.id)).cloned().collect();
+            (Some(g), devs)
+        }));
+
+        let local_unsaved = self.local_unsaved();
+        let mut local_row = local_unsaved.then(|| self.render_local_unsaved_row(62., p, cx));
+        for (g, mut devs) in sections {
+            let key = g.as_ref().map(|g| g.id.to_string()).unwrap_or_else(|| "none".into());
+            devs.sort_by_key(|d| (!self.is_local_device(d), !d.status.to_lowercase().contains("online"), d.hostname.to_lowercase()));
+            let label_of = |d: &agentdesk_protocol::DeviceDto| {
+                self.agenda
+                    .iter()
+                    .find(|a| a.device_id == Some(d.id))
+                    .map(|a| a.alias.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| d.hostname.clone())
+            };
+            if !q.is_empty() {
+                let gname = g.as_ref().map(|g| g.name.clone()).unwrap_or_else(|| MY_DEVICES.to_string());
+                if !gname.to_lowercase().contains(&q) {
+                    devs.retain(|d| {
+                        label_of(d).to_lowercase().contains(&q) || d.public_code.replace(' ', "").contains(&q.replace(' ', ""))
+                    });
+                    if devs.is_empty() {
+                        continue;
+                    }
+                }
+            }
+            let collapsed = q.is_empty() && self.cfg.tree_collapsed.contains(&key);
+            let online_n = devs.iter().filter(|d| d.status.to_lowercase().contains("online")).count();
+            let is_mine_default = g.is_none();
+            let (name, color, shared, owned_share) = match &g {
+                Some(g) => {
+                    let mine = self.group_is_mine(g);
+                    (g.name.clone(), self.group_color(g.id, p), !mine || !g.shares.is_empty(), mine && !g.shares.is_empty())
+                }
+                None => (MY_DEVICES.to_string(), MY_DEVICES_COLOR, false, false),
+            };
+            let writable = g.as_ref().is_none_or(|g| g.my_permission != "read_only");
+            let share_tip: SharedString = match &g {
+                Some(g) if owned_share => format!("Compartido con {} persona(s)", g.shares.len()).into(),
+                Some(g) if shared => format!("Compartido por {}", g.owner_email).into(),
+                _ => "".into(),
+            };
+            let gid_opt = g.as_ref().map(|g| g.id);
+            let key2 = key.clone();
+            let folder_icon = match (is_mine_default, collapsed) {
+                (true, _) => IconName::House,
+                (false, true) => IconName::Folder,
+                (false, false) => IconName::FolderOpen,
+            };
+            let mut row = div()
+                .id(SharedString::from(format!("tree-g-{key}")))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(36.))
+                .px(px(8.))
+                .ml(px(18.))
+                .mt(px(2.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(transparent_black())
+                .cursor_pointer()
+                .when(is_mine_default, |d| d.bg(rgba((MY_DEVICES_COLOR << 8) | 0x1A)))
+                .hover(move |s| {
+                    if is_mine_default {
+                        s.bg(rgba((MY_DEVICES_COLOR << 8) | 0x30))
+                    } else {
+                        s.bg(rgb(p.raised))
+                    }
+                })
+                .child(
+                    Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
+                        .size(px(14.))
+                        .text_color(rgb(p.faint)),
+                )
+                .child(Icon::new(folder_icon).size(px(18.)).text_color(rgb(color)))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .truncate()
+                        .when(is_mine_default, |d| d.text_color(rgb(MY_DEVICES_COLOR)))
+                        .child(name.clone()),
+                )
+                .when(shared, |d| {
+                    d.child(
+                        div()
+                            .id(SharedString::from(format!("tree-cloud-{key}")))
+                            .text_color(rgb(p.accent))
+                            .child(Icon::new(IconName::Cloud).size(px(14.)))
+                            .tooltip(tip(share_tip.clone())),
+                    )
+                })
+                .child(div().flex_1())
+                .when(writable, |d| {
+                    d.child(
+                        icon_btn_sm(SharedString::from(format!("tree-add-{key}")), IconName::Plus, "Agregar aquí", false, p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_add_hub(gid_opt, cx);
+                            })),
+                    )
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.faint))
+                        .child(format!("{online_n}/{}", devs.len())),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(i) = this.cfg.tree_collapsed.iter().position(|k| *k == key2) {
+                        this.cfg.tree_collapsed.remove(i);
+                    } else {
+                        this.cfg.tree_collapsed.push(key2.clone());
+                    }
+                    let _ = this.cfg.save(&this.config_path);
+                    cx.notify();
+                }));
+            // Soltar un equipo arrastrado sobre la carpeta lo mueve a ese grupo.
+            if writable {
+                let accent = if is_mine_default { MY_DEVICES_COLOR } else { p.accent };
+                row = row
+                    .drag_over::<DevDrag>(move |s, _, _, _| s.bg(rgb(p.active)).border_color(rgb(accent)))
+                    .on_drop(cx.listener(move |this, d: &DevDrag, _, cx| {
+                        this.move_device_to_group(d.device_id, gid_opt, cx);
+                    }));
+            }
+            if let Some(g) = &g {
+                let (gid, gname, perm) = (g.id, g.name.clone(), g.my_permission.clone());
+                row = row.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.dev_ctx_menu = None;
+                        this.grp_ctx_menu = Some(crate::GroupContextMenu {
+                            pos: ev.position,
+                            group_id: gid,
+                            group_name: gname.clone(),
+                            my_permission: perm.clone(),
+                        });
+                        cx.notify();
+                    }),
+                );
+            }
+            tree = tree.child(row);
+            if collapsed {
+                continue;
+            }
+            if is_mine_default {
+                if let Some(r) = local_row.take() {
+                    tree = tree.child(r);
+                }
+            }
+            if devs.is_empty() && !(is_mine_default && local_unsaved) {
+                tree = tree.child(
+                    div().pl(px(70.)).py(px(6.)).text_xs().text_color(rgb(p.faint)).child(if is_mine_default {
+                        "Arrastrá equipos acá para sacarlos de su grupo"
+                    } else {
+                        "Sin equipos · arrastrá uno acá"
+                    }),
+                );
+            }
+            for d in devs {
+                let did = d.id;
+                let online = d.status.to_lowercase().contains("online");
+                let is_sel = self.selected_device_id == Some(did);
+                let label = label_of(&d);
+                let aid = self.agenda.iter().find(|a| a.device_id == Some(did)).map(|a| a.id);
+                let (l1, l2, l3, l4) = (label.clone(), label.clone(), label.clone(), label.clone());
+                let code = d.public_code.clone();
+                let rowg = SharedString::from(format!("trow-{did}"));
+                let is_local = self.is_local_device(&d);
+                let (state_col, state_txt) = self.device_state(&d, p);
+                let drag = DevDrag { device_id: did, label: label.clone(), online, p };
+                tree = tree.child(
+                    div()
+                        .id(SharedString::from(format!("tree-d-{did}")))
+                        .group(rowg.clone())
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(36.))
+                        .pl(px(62.))
+                        .pr(px(8.))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .when(is_sel, |s| s.bg(rgb(p.active)))
+                        .when(!is_sel, |s| s.hover(|s| s.bg(rgb(p.raised))))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("tree-st-{did}")))
+                                .child(dot(state_col))
+                                .tooltip(tip(state_txt.clone())),
+                        )
+                        .child(
+                            crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind)
+                                .size(px(16.))
+                                .text_color(rgb(hex_color(&d.accent_color).unwrap_or(p.muted))),
+                        )
+                        .child(div().text_sm().truncate().text_color(rgb(if online { p.text } else { p.muted })).child(label))
+                        .when(is_local, |d| d.child(local_badge(p)))
+                        .when(state_col == p.warning, |d| {
+                            d.child(div().text_xs().text_color(rgb(p.warning)).child(state_txt.clone()))
+                        })
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .font_family(MONO)
+                                .text_xs()
+                                .text_color(rgb(p.faint))
+                                .child(group_id(&d.public_code)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(2.))
+                                .w(px(60.))
+                                .justify_end()
+                                .when(!is_sel, |x| x.opacity(0.).group_hover(rowg, |s| s.opacity(1.)))
+                                .when(online, |x| {
+                                    x.child(
+                                        icon_btn_sm(SharedString::from(format!("tree-ctrl-{did}")), IconName::MousePointer2, "Controlar", false, p)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.start_managed_session(did, None, true, l1.clone(), cx);
+                                            })),
+                                    )
+                                })
+                                .when(!online, |x| {
+                                    x.child(
+                                        icon_btn_sm(SharedString::from(format!("tree-wol-{did}")), IconName::Power, "Encender (Wake-on-LAN)", false, p)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.trigger_wol(did, l2.clone(), cx);
+                                            })),
+                                    )
+                                }),
+                        )
+                        .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                            this.selected_device_id = Some(did);
+                            // Doble clic conecta, como en la lista.
+                            if ev.click_count() >= 2 && online {
+                                this.start_managed_session(did, None, true, l3.clone(), cx);
+                            }
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                this.selected_device_id = Some(did);
+                                this.grp_ctx_menu = None;
+                                this.dev_ctx_menu = Some(crate::DeviceContextMenu {
+                                    pos: ev.position,
+                                    device_id: Some(did),
+                                    agenda_id: aid,
+                                    history_idx: None,
+                                    hostname: l4.clone(),
+                                    connection_id: code.clone(),
+                                    submenu: None,
+                                });
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(toolbar)
+            .child(div().px(px(20.)).pb_2().child(Input::new(&self.tree_filter_in)))
+            .child(tree)
+    }
+}
+
+/// Grupo por defecto con los equipos que no están en ningún grupo.
+pub const MY_DEVICES: &str = "Mis Dispositivos";
+/// Color propio de «Mis Dispositivos», distinto del de las carpetas.
+pub const MY_DEVICES_COLOR: u32 = 0x14B8A6;
+
+/// Equipo que se está arrastrando entre grupos. También es la vista que sigue al cursor.
+#[derive(Clone)]
+pub struct DevDrag {
+    pub device_id: Uuid,
+    pub label: String,
+    pub online: bool,
+    pub p: Palette,
+}
+
+impl Render for DevDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = self.p;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(p.accent))
+            .bg(rgb(p.panel))
+            .text_color(rgb(p.text))
+            .text_sm()
+            .font_medium()
+            .shadow_lg()
+            .child(dot(if self.online { p.success } else { p.faint }))
+            .child(Icon::new(IconName::Monitor).size(px(14.)).text_color(rgb(p.accent)))
+            .child(self.label.clone())
+    }
+}
+
+/// Botón «+» destacado de las barras de la libreta.
+fn add_btn(id: &'static str, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .mr(px(4.))
+        .rounded(px(8.))
+        .bg(rgb(p.accent))
+        .text_color(rgb(0xFFFFFF))
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.85))
+        .child(Icon::new(IconName::Plus).size(px(16.)))
+        .tooltip(tip("Agregar: grupo, dispositivo o usuario"))
+}
+
+/// Fila de «Mis Dispositivos» en la columna de grupos, con su color propio.
+fn my_devices_row(id: &'static str, count: usize, on: bool, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(9.))
+        .h(px(34.))
+        .px(px(10.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(transparent_black())
+        .cursor_pointer()
+        .text_sm()
+        .font_semibold()
+        .text_color(rgb(MY_DEVICES_COLOR))
+        .bg(rgba((MY_DEVICES_COLOR << 8) | if on { 0x38 } else { 0x1A }))
+        .hover(|s| s.bg(rgba((MY_DEVICES_COLOR << 8) | 0x30)))
+        .child(Icon::new(IconName::House).size(px(16.)))
+        .child(div().flex_1().min_w_0().truncate().child(MY_DEVICES))
+        .child(div().text_xs().font_normal().text_color(rgb(p.faint)).child(count.to_string()))
+}
+
+/// Nombre de este equipo (el mismo que muestra la tarjeta del inicio).
+pub fn local_hostname() -> String {
+    hostname::get().ok().and_then(|h| h.into_string().ok()).unwrap_or_else(|| "Este equipo".into())
+}
+
+/// Marca «Este equipo» junto al nombre del equipo local.
+fn local_badge(p: Palette) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(5.))
+        .bg(rgba((p.accent << 8) | 0x22))
+        .text_color(rgb(p.accent))
+        .text_xs()
+        .font_medium()
+        .child(Icon::new(IconName::MonitorSmartphone).size(px(11.)))
+        .child("Este equipo")
+}
+
+/// Desde cuántos segundos sin teclado ni mouse un equipo en línea se ve «Inactivo».
+pub const IDLE_AFTER_SECS: u64 = 600;
+
+/// "12 min", "3 h", "2 d".
+pub fn fmt_idle(secs: u64) -> String {
+    match secs {
+        s if s < 3600 => format!("{} min", s / 60),
+        s if s < 86_400 => format!("{} h", s / 3600),
+        s => format!("{} d", s / 86_400),
+    }
+}
+
+/// Lista de equipos del servidor (bloqueante; llamar desde el executor de fondo).
+pub fn fetch_devices(base: &str, tok: &str) -> Result<Vec<agentdesk_protocol::DeviceDto>, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(tok)
+        .send()
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?
+        .json::<Vec<agentdesk_protocol::DeviceDto>>()
+        .map_err(|e| e.to_string())
 }

@@ -1,5 +1,5 @@
 use crate::config::{
-    detect_lan_ip, fmt_elapsed, install_host_service_elevated, now_unix, set_windows_autostart,
+    detect_lan_ip, fmt_elapsed, now_unix, set_windows_autostart,
 };
 use crate::theme::{render_hardware_resources, Palette};
 use crate::{action_button, page_heading, subtle_button, workspace_panel, Client};
@@ -20,18 +20,7 @@ fn parse_hex_color(hex: &str) -> Option<u32> {
     }
 }
 
-fn device_icon_name(icon_kind: &str) -> IconName {
-    match icon_kind.trim().to_ascii_lowercase().as_str() {
-        "server" | "workstation" => IconName::Cpu,
-        "database" => IconName::PanelBottom,
-        "network" => IconName::Network,
-        "cloud" => IconName::Globe,
-        "camera" => IconName::Eye,
-        _ => IconName::Monitor,
-    }
-}
-
-fn render_device_badge(icon_kind: &str, accent_color: &str, online: bool, p: Palette) -> Div {
+fn render_device_badge(icon: Icon, accent_color: &str, online: bool, p: Palette) -> Div {
     let custom = parse_hex_color(accent_color);
     let screen_bg = if online {
         custom.unwrap_or(p.accent)
@@ -62,7 +51,7 @@ fn render_device_badge(icon_kind: &str, accent_color: &str, online: bool, p: Pal
         .border_color(rgb(screen_border))
         .bg(rgb(screen_bg))
         .child(
-            Icon::new(device_icon_name(icon_kind))
+            icon
                 .size(px(13.))
                 .text_color(rgb(icon_fg)),
         )
@@ -1903,8 +1892,8 @@ impl Client {
                         .map(|d| d.status.to_ascii_lowercase().contains("online"))
                         .unwrap_or(false);
                     let icon_kind = matched_dev
-                        .map(|d| d.icon_kind.as_str())
-                        .unwrap_or("desktop");
+                        .map(|d| crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind))
+                        .unwrap_or_else(|| crate::os_icons::device_os_icon("desktop", "windows", "desktop"));
                     let accent_color = matched_dev
                         .map(|d| d.accent_color.as_str())
                         .unwrap_or("");
@@ -2129,7 +2118,7 @@ impl Client {
                                     cx.notify();
                                 }),
                             )
-                            .child(render_device_badge(&d.icon_kind, &d.accent_color, online, p))
+                            .child(render_device_badge(crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind), &d.accent_color, online, p))
                             .child(
                                 div()
                                     .flex_1()
@@ -2520,7 +2509,7 @@ impl Client {
                                         }),
                                     )
                                     .child(render_tree_branch(is_last, p))
-                                    .child(render_device_badge(&d.icon_kind, &d.accent_color, online, p))
+                                    .child(render_device_badge(crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind), &d.accent_color, online, p))
                                     .child(
                                         div()
                                             .flex_1()
@@ -3064,6 +3053,181 @@ impl Client {
         root.child(div().flex().items_start().gap_4().child(tree).child(inspector))
     }
 
+    /// Cambia el equipo de Monitoreo: limpia lo del anterior y pide sus datos.
+    pub fn select_rmm_device(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(d) = self.devices.get(idx) else { return };
+        let did = d.id;
+        let online = d.status.to_lowercase().contains("online");
+        self.rmm_dev_menu_open = false;
+        self.rmm_device_idx = idx;
+        self.selected_device_id = Some(did);
+        self.rmm_hw_snapshot = None;
+        self.rmm_diag_output.clear();
+        self.device_alerts.clear();
+        self.load_device_alerts(cx);
+        if online {
+            self.run_rmm_diagnostic(did, "resources", cx);
+        }
+        cx.notify();
+    }
+
+    /// Selector desplegable de equipos con su estado (en línea / visto hace…).
+    fn render_rmm_device_picker(&mut self, sel: &agentdesk_protocol::DeviceDto, p: Palette, cx: &mut Context<Self>) -> Div {
+        fn presence(d: &agentdesk_protocol::DeviceDto) -> (bool, String) {
+            let online = d.status.to_lowercase().contains("online");
+            let txt = if online {
+                "En línea".to_string()
+            } else {
+                fmt_elapsed((chrono::Utc::now() - d.last_heartbeat_at).num_seconds()).replacen("hace", "Hace", 1)
+            };
+            (online, txt)
+        }
+        let label = |d: &agentdesk_protocol::DeviceDto, agenda: &[agentdesk_protocol::AddressBookEntryDto]| {
+            agenda
+                .iter()
+                .find(|a| a.device_id == Some(d.id))
+                .map(|a| a.alias.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| d.hostname.clone())
+        };
+        let (online, seen) = presence(sel);
+        let open = self.rmm_dev_menu_open;
+        let trigger = div()
+            .id("rmm-dev-picker")
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(40.))
+            .min_w(px(320.))
+            .px(px(10.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(if open { p.accent } else { p.border }))
+            .bg(rgb(p.canvas))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(p.raised)))
+            .on_hover(cx.listener(|this, h: &bool, _, _| this.rmm_dev_picker_hover = *h))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.rmm_dev_menu_open = !this.rmm_dev_menu_open;
+                cx.notify();
+            }))
+            .child(
+                crate::os_icons::device_os_icon(&sel.icon_kind, &sel.os_name, &sel.kind)
+                    .size(px(18.))
+                    .text_color(rgb(if online { p.accent } else { p.muted })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_sm().font_semibold().truncate().child(label(sel, &self.agenda)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(crate::ui::dot(if online { p.success } else { p.faint }))
+                            .child(seen)
+                            .child(div().font_family(crate::ui::MONO).child(crate::ui::group_id(&sel.public_code))),
+                    ),
+            )
+            .child(
+                Icon::new(if open { IconName::ChevronUp } else { IconName::ChevronDown })
+                    .size(px(14.))
+                    .text_color(rgb(p.muted)),
+            );
+        let mut wrap = div().flex().flex_col().child(trigger);
+        if open {
+            let cur = self.rmm_device_idx;
+            // En línea primero, después por nombre.
+            let mut order: Vec<usize> = (0..self.devices.len()).collect();
+            order.sort_by_key(|&i| {
+                let d = &self.devices[i];
+                (!d.status.to_lowercase().contains("online"), label(d, &self.agenda).to_lowercase())
+            });
+            let rows = order.into_iter().map(|i| {
+                let d = &self.devices[i];
+                let (on, seen) = presence(d);
+                div()
+                    .id(SharedString::from(format!("rmm-dev-opt-{i}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(40.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(i == cur, |s| s.bg(rgb(p.active)))
+                    .hover(|s| s.bg(rgb(p.raised)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.select_rmm_device(i, cx);
+                        }),
+                    )
+                    .child(
+                        crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind)
+                            .size(px(15.))
+                            .text_color(rgb(if on { p.text } else { p.muted })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .truncate()
+                            .text_color(rgb(if on { p.text } else { p.muted }))
+                            .child(label(d, &self.agenda)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(seen)
+                            .child(crate::ui::dot(if on { p.success } else { p.faint })),
+                    )
+            });
+            wrap = wrap.child(
+                deferred(
+                    anchored().snap_to_window_with_margin(px(8.)).child(
+                        div()
+                            .id("rmm-dev-menu")
+                            .occlude()
+                            .mt(px(46.))
+                            .w(px(380.))
+                            .max_h(px(420.))
+                            .overflow_y_scrollbar()
+                            .p(px(4.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .bg(rgb(p.panel))
+                            .shadow_lg()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                // El propio botón alterna; no cerrar dos veces.
+                                if !this.rmm_dev_picker_hover {
+                                    this.rmm_dev_menu_open = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .children(rows),
+                    ),
+                )
+                .with_priority(2),
+            );
+        }
+        wrap
+    }
+
     pub fn render_monitoring(&mut self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
         let mut root = div().flex().flex_col().gap_4().child(page_heading(
@@ -3094,21 +3258,7 @@ impl Client {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            subtle_button(
-                                format!("Equipo: {} ({}) [{}]", selected.hostname, selected.public_code, selected.status),
-                                "rmm-next-dev",
-                                p,
-                            )
-                            .id("rmm-next-dev")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.devices.is_empty() {
-                                    this.rmm_device_idx = (this.rmm_device_idx + 1) % this.devices.len();
-                                    this.load_device_alerts(cx);
-                                    cx.notify();
-                                }
-                            })),
-                        )
+                        .child(self.render_rmm_device_picker(&selected, p, cx))
                         .children([
                             ("resources", "Recursos HW"),
                             ("metrics", "Métricas"),
@@ -3235,12 +3385,13 @@ impl Client {
         let p = self.palette();
         let root = div().flex().flex_col().gap_4().child(page_heading(
             "Automatización y Calendario",
-            "Agenda de mantenimientos y base de conocimiento.",
+            "Tareas firmadas, políticas por grupo, ejecuciones en muchos equipos y asistente.",
             p,
         ));
         if self.auth.is_none() {
             return root.child(self.auth_required_panel("Calendario", p, cx));
         }
+        let root = root.child(self.render_scripts_section(cx));
         let mut cal_panel = workspace_panel("Calendario de mantenimientos", p)
             .child(
                 div()
@@ -3366,7 +3517,7 @@ impl Client {
                                 div()
                                     .flex()
                                     .gap_2()
-                                    .children(["org_admin", "technician", "viewer"].into_iter().map(|r| {
+                                    .children(["technician", "auditor", "org_admin"].into_iter().map(|r| {
                                         let rs = r.to_string();
                                         subtle_button(r, format!("nr-{r}"), p)
                                             .id(SharedString::from(format!("nr-{r}")))
@@ -3484,7 +3635,7 @@ impl Client {
                 this.settings_section = "auth";
                 cx.notify();
             })))
-            .when(self.auth.is_some(), |d| {
+            .when(self.is_admin(), |d| {
                 d.child(nav_sec("users", IconName::Users, "Usuarios y roles").on_click(cx.listener(|this, _, _, cx| {
                     this.settings_section = "users";
                     this.load_users(cx);
@@ -3601,87 +3752,57 @@ impl Client {
                 }
                 mfa_panel
             }
-            "general" => workspace_panel("General, Tema e Inicio con Windows", p)
+            "general" => workspace_panel("General", p)
                 .child(row_item(
                     IconName::SunMoon,
-                    "Apariencia Claro / Oscuro",
-                    "Cambiá entre tema claro estilo TeamViewer o modo oscuro.",
-                    div().child(
-                        subtle_button(
-                            if self.dark { "Modo actual: Oscuro" } else { "Modo actual: Claro" },
-                            "set-theme-btn",
-                            p,
+                    "Tema",
+                    "Claro u oscuro.",
+                    crate::ui::seg(p)
+                        .child(
+                            crate::ui::seg_btn("theme-light", IconName::Sun, "Claro", !self.dark, p).on_click(cx.listener(
+                                |this, _, _, cx| this.set_theme_dark(false, cx),
+                            )),
                         )
-                        .id("set-theme-btn")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dark = !this.dark;
-                            this.cfg.set_dark(this.dark);
-                            let _ = this.cfg.save(&this.config_path);
-                            crate::apply_theme(
-                                cx,
-                                if this.dark {
-                                    gpui_kit::component::ThemeMode::Dark
-                                } else {
-                                    gpui_kit::component::ThemeMode::Light
-                                },
-                            );
-                            cx.notify();
-                        })),
-                    ),
+                        .child(
+                            crate::ui::seg_btn("theme-dark", IconName::Moon, "Oscuro", self.dark, p).on_click(cx.listener(
+                                |this, _, _, cx| this.set_theme_dark(true, cx),
+                            )),
+                        ),
                 ))
                 .child(row_item(
-                    IconName::RefreshCw,
-                    "Inicio automático con Windows",
-                    "Inicia AgentDesk minimizado en systray al iniciar sesión.",
-                    div().child(
-                        subtle_button(
-                            if self.cfg.start_with_windows { "Activado" } else { "Activar" },
-                            "toggle-win-autostart",
-                            p,
-                        )
-                        .id("toggle-win-autostart")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let next = !this.cfg.start_with_windows;
-                            match set_windows_autostart(next) {
-                                Ok(()) => {
-                                    this.cfg.start_with_windows = next;
-                                    let _ = this.cfg.save(&this.config_path);
-                                    this.server_status = "Inicio automático actualizado".into();
+                    IconName::Power,
+                    "Iniciar con Windows",
+                    "Arranca minimizado en la bandeja.",
+                    {
+                        let on = self.cfg.start_with_windows;
+                        div().child(div()
+                            .id("toggle-win-autostart")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(30.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(rgb(if on { p.accent } else { p.line2 }))
+                            .bg(rgb(if on { p.accent } else { p.raised }))
+                            .text_color(rgb(0xFFFFFF))
+                            .when(on, |d| d.child(Icon::new(IconName::Check).size(px(18.))))
+                            .tooltip(crate::ui::tip(if on { "Activado" } else { "Desactivado" }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = !this.cfg.start_with_windows;
+                                match set_windows_autostart(next) {
+                                    Ok(()) => {
+                                        this.cfg.start_with_windows = next;
+                                        let _ = this.cfg.save(&this.config_path);
+                                    }
+                                    Err(e) => this.server_status = format!("Error autostart: {e}"),
                                 }
-                                Err(e) => this.server_status = format!("Error autostart: {e}"),
-                            }
-                            cx.notify();
-                        })),
-                    ),
+                                cx.notify();
+                            })))
+                    },
                 ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .pt_2()
-                        .child(div().text_xs().font_semibold().child("Servicio Pre-Login (Session 0 — acceso con bloqueo/UAC)"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Input::new(&self.service_enroll_token_in).flex_1())
-                                .child(
-                                    action_button("Instalar AgentDeskHost", "inst-host-svc", p)
-                                        .id("inst-host-svc")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let tok = this.service_enroll_token_in.read(cx).value().to_string();
-                                            let srv = this.base_url(cx);
-                                            match install_host_service_elevated(&srv, &tok) {
-                                                Ok(m) => this.server_status = m,
-                                                Err(e) => this.server_status = format!("Error servicio: {e}"),
-                                            }
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                ),
+                .when(crate::winsvc::installer_enabled(), |d| d.child(self.render_unattended_install(p, cx))),
             "network" => workspace_panel("Red y Servidor AgentDesk", p)
                 .child(div().text_xs().text_color(rgb(p.muted)).child("Dirección URL del servidor central (LAN, WAN o Localhost)."))
                 .child(Input::new(&self.server_url).w(px(460.)))
@@ -3858,6 +3979,7 @@ impl Client {
                             .when(subtab == "insights", |b| b.bg(rgb(p.active)).border_color(rgb(p.accent)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.ai_subtab = "insights";
+                                this.load_ai_insights(cx);
                                 cx.notify();
                             })),
                     ),
@@ -3867,371 +3989,10 @@ impl Client {
         }
 
         if subtab == "insights" {
-            let total_sess = self.sessions.len();
-            let resolved_tickets = self.tickets.iter().filter(|t| t.status == "resolved" || t.status == "closed").count();
-            return root
-                .child(
-                    div()
-                        .flex()
-                        .gap_4()
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .p_4()
-                                .rounded_xl()
-                                .border_1()
-                                .border_color(rgb(p.border))
-                                .bg(rgb(p.panel))
-                                .child(div().text_sm().font_semibold().child("Principales tipos de problemas"))
-                                .child(div().text_xs().text_color(rgb(p.muted)).child("Resumen de categorías en tus sesiones de soporte."))
-                                .child(
-                                    div()
-                                        .py_4()
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(Icon::new(IconName::Sparkles).size(px(28.)).text_color(rgb(p.accent)))
-                                        .child(div().text_xs().text_color(rgb(p.muted)).child(
-                                            if self.tickets.is_empty() {
-                                                "Aún no hay categorías registradas.".to_string()
-                                            } else {
-                                                format!("{} tickets totales · {} resueltos", self.tickets.len(), resolved_tickets)
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .p_4()
-                                .rounded_xl()
-                                .border_1()
-                                .border_color(rgb(p.border))
-                                .bg(rgb(p.panel))
-                                .child(div().text_sm().font_semibold().child("Aplicaciones y equipos atendidos"))
-                                .child(div().text_xs().text_color(rgb(p.muted)).child("Actividad reciente durante sesiones remotas."))
-                                .child(
-                                    div()
-                                        .py_4()
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(Icon::new(IconName::Cpu).size(px(28.)).text_color(rgb(p.accent)))
-                                        .child(div().text_xs().text_color(rgb(p.muted)).child(
-                                            if total_sess == 0 {
-                                                "Aún no hay datos de sesiones.".to_string()
-                                            } else {
-                                                format!("{total_sess} sesiones remotas auditadas")
-                                            },
-                                        )),
-                                ),
-                        ),
-                )
-                .child(
-                    workspace_panel("Resúmenes de sesión", p).child(
-                        if self.sessions.is_empty() {
-                            div()
-                                .py_4()
-                                .text_xs()
-                                .text_color(rgb(p.muted))
-                                .child("Todavía no hay resúmenes generados. Iniciá una sesión remota o abrí el resumen IA desde la barra superior del visor.")
-                        } else {
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .children(self.sessions.iter().take(6).map(|s| {
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .py_2()
-                                        .border_b_1()
-                                        .border_color(rgb(p.border))
-                                        .text_xs()
-                                        .child(format!("Sesión {} · {}", s.id, s.status))
-                                        .child(div().text_color(rgb(p.muted)).child(s.created_at.to_string()))
-                                }))
-                        },
-                    ),
-                );
+            return root.child(self.render_ai_insights(cx));
         }
 
-        let connected = self
-            .ai_settings
-            .as_ref()
-            .is_some_and(|s| s.oauth_connected);
-        let prov = self.ai_provider.clone();
-        let active_model = if self.ai_selected_model.trim().is_empty() {
-            self.ai_settings
-                .as_ref()
-                .map(|s| s.model.clone())
-                .unwrap_or_else(|| "gpt-6-luna".into())
-        } else {
-            self.ai_selected_model.clone()
-        };
-        let active_effort = if self.ai_reasoning_effort.trim().is_empty() {
-            "high".to_string()
-        } else {
-            self.ai_reasoning_effort.clone()
-        };
-        let dev_opt = self.ai_device_idx;
-        let dev_label = if dev_opt == 0 {
-            "Equipo contexto: Ninguno".to_string()
-        } else {
-            self.devices
-                .get(dev_opt - 1)
-                .map(|d| format!("Equipo: {} ({})", d.hostname, d.public_code))
-                .unwrap_or_else(|| "Equipo contexto: Ninguno".into())
-        };
-
-        let show_models_picker = (prov == "chat_gpt_o_auth" && connected)
-            || (prov == "openai_api" && self.ai_settings.as_ref().is_some_and(|s| s.has_api_key))
-            || prov == "ollama_local";
-        let device_code_opt = self.oauth_device_code.clone();
-
-        root = root.child(
-            workspace_panel("Proveedor IA y ChatGPT OAuth (Device Code estilo OpenCode)", p)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .children([
-                            ("chat_gpt_o_auth", "ChatGPT OAuth"),
-                            ("openai_api", "OpenAI API"),
-                            ("ollama_local", "Ollama Local"),
-                            ("disabled", "Deshabilitado"),
-                        ].into_iter().map(|(v, l)| {
-                            let vs = v.to_string();
-                            subtle_button(l, format!("aip-{v}"), p)
-                                .id(SharedString::from(format!("aip-{v}")))
-                                .when(prov == v, |b| b.bg(rgb(p.active)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.ai_provider = vs.clone();
-                                    cx.notify();
-                                }))
-                        }))
-                        .when(prov == "chat_gpt_o_auth", |this| {
-                            this.child(
-                                div()
-                                    .px_2()
-                                    .py(px(3.))
-                                    .rounded_full()
-                                    .bg(rgb(if connected { p.badge_ok_bg } else { p.badge_off_bg }))
-                                    .text_color(rgb(if connected { p.badge_ok_fg } else { p.badge_off_fg }))
-                                    .text_xs()
-                                    .font_semibold()
-                                    .child(if connected { "● Conectado" } else { "○ Sin vincular" }),
-                            )
-                        }),
-                )
-                .when(prov != "chat_gpt_o_auth", |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(Input::new(&self.ai_model_in).w(px(180.)))
-                            .child(Input::new(&self.ai_base_url_in).flex_1())
-                            .child(Input::new(&self.ai_api_key_in).flex_1().mask_toggle()),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            action_button("Guardar configuración IA", "save-ai-cfg", p)
-                                .id("save-ai-cfg")
-                                .on_click(cx.listener(|this, _, _, cx| this.save_ai_settings(cx))),
-                        )
-                        .when(prov == "chat_gpt_o_auth" && !connected, |this| {
-                            this.child(
-                                action_button("Vincular ChatGPT (OAuth)", "connect-chatgpt", p)
-                                    .id("connect-chatgpt")
-                                    .on_click(cx.listener(|this, _, _, cx| this.connect_chatgpt(cx))),
-                            )
-                        })
-                        .when(prov == "chat_gpt_o_auth" && connected, |this| {
-                            this.child(
-                                subtle_button("Listar modelos", "ref-ai-models", p)
-                                    .id("ref-ai-models")
-                                    .on_click(cx.listener(|this, _, _, cx| this.load_ai_models(cx))),
-                            )
-                            .child(
-                                subtle_button("Desconectar OAuth", "disc-chatgpt", p)
-                                    .id("disc-chatgpt")
-                                    .on_click(cx.listener(|this, _, _, cx| this.disconnect_chatgpt(cx))),
-                            )
-                        })
-                        .child(
-                            subtle_button(dev_label, "ai-pick-dev", p)
-                                .id("ai-pick-dev")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let n = this.devices.len() + 1;
-                                    this.ai_device_idx = (this.ai_device_idx + 1) % n;
-                                    this.start_new_ai_session(cx);
-                                    this.load_ai_chat_sessions(cx);
-                                })),
-                        )
-                        .child(
-                            subtle_button(
-                                if self.ai_include_diag { "Diagnóstico RMM: incluido" } else { "Diagnóstico RMM: no" },
-                                "ai-tog-diag",
-                                p,
-                            )
-                            .id("ai-tog-diag")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ai_include_diag = !this.ai_include_diag;
-                                cx.notify();
-                            })),
-                        ),
-                )
-                .when_some(device_code_opt, |this, (code, verify_url)| {
-                    let c_copy = code.clone();
-                    let u_open = verify_url.clone();
-                    this.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .p_3()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(p.accent))
-                            .bg(rgb(p.active))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(div().text_xs().font_semibold().child("Código de vinculación OpenAI (sin usar puerto 1455):"))
-                                    .child(div().text_2xl().font_bold().text_color(rgb(p.accent)).child(code))
-                                    .child(div().text_xs().text_color(rgb(p.muted)).child("Ya se copió al portapapeles. Pegalo en la pestaña auth.openai.com/codex/device.")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(
-                                        subtle_button("Copiar código", "oauth-copy-code", p)
-                                            .id("oauth-copy-code")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(c_copy.clone()));
-                                                this.ai_status = "Código copiado al portapapeles".into();
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        action_button("Abrir auth.openai.com/codex/device", "oauth-reopen", p)
-                                            .id("oauth-reopen")
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                cx.open_url(&u_open);
-                                            })),
-                                    ),
-                            ),
-                    )
-                })
-                .when(prov == "chat_gpt_o_auth" && !connected, |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .pt_1()
-                            .child(Input::new(&self.ai_callback_paste_in).flex_1())
-                            .child(
-                                subtle_button("Completar manual", "oauth-manual-go", p)
-                                    .id("oauth-manual-go")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.complete_oauth_manual(window, cx);
-                                    })),
-                            ),
-                    )
-                })
-                .when(show_models_picker, |this| {
-                    let models = self.ai_models_info.clone();
-                    let cur_model_for_eff = active_model.clone();
-                    this.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .pt_2()
-                            .border_t_1()
-                            .border_color(rgb(p.border))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(rgb(p.muted))
-                                    .child(if models.is_empty() {
-                                        "Cargando modelos disponibles…".to_string()
-                                    } else {
-                                        format!(
-                                            "Modelos disponibles ({}) — por defecto: {} ({})",
-                                            models.len(),
-                                            active_model,
-                                            active_effort
-                                        )
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .children(models.into_iter().map(|(id, label, _)| {
-                                        let m_click = id.clone();
-                                        let is_active = id == active_model;
-                                        subtle_button(label, format!("pick-mod-{id}"), p)
-                                            .id(SharedString::from(format!("pick-mod-{id}")))
-                                            .when(is_active, |b| b.bg(rgb(p.active)).border_color(rgb(p.accent)))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.select_ai_model(m_click.clone(), None, Some(window), cx);
-                                            }))
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .pt_1()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(rgb(p.muted))
-                                            .child("Esfuerzo de razonamiento por defecto:"),
-                                    )
-                                    .children(["low", "medium", "high", "xhigh"].into_iter().map(|eff| {
-                                        let e_click = eff.to_string();
-                                        let m_keep = cur_model_for_eff.clone();
-                                        let is_eff = eff == active_effort;
-                                        subtle_button(eff.to_uppercase(), format!("pick-eff-{eff}"), p)
-                                            .id(SharedString::from(format!("pick-eff-{eff}")))
-                                            .when(is_eff, |b| b.bg(rgb(p.active)).border_color(rgb(p.accent)))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.select_ai_model(m_keep.clone(), Some(e_click.clone()), Some(window), cx);
-                                            }))
-                                    })),
-                            ),
-                    )
-                })
-                .child(div().text_xs().text_color(rgb(p.muted)).child(self.ai_status.clone())),
-        );
+        root = root.child(self.render_ai_summary_card(cx));
 
         let proposed = self.ai_proposed_actions.clone();
         if !proposed.is_empty() {

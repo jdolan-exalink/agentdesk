@@ -5,6 +5,15 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
 const TARGET_SAMPLE_RATE: u32 = 24_000;
+/// Voz (micrófono): 16 kHz alcanza para hablar y ocupa ~130 kbps en ADPCM.
+const VOICE_SAMPLE_RATE: u32 = 16_000;
+/// Los paquetes de voz llevan este bit en `seq` para no mezclarse con el audio del equipo.
+/// Un visor o host viejo los reproduce como audio común (no rompe nada).
+pub const VOICE_SEQ_FLAG: u64 = 1 << 63;
+
+pub fn is_voice_packet(pkt: &AudioPacket) -> bool {
+    pkt.seq & VOICE_SEQ_FLAG != 0
+}
 const SILENCE_PEAK_THRESHOLD: i16 = 48;
 
 const INDEX_TABLE: [i8; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
@@ -196,7 +205,7 @@ mod win_audio {
     use std::collections::VecDeque;
     use std::time::Duration;
     use windows::Win32::Media::Audio::{
-        eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
+        eCapture, eCommunications, eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
         IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
         AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, WAVE_FORMAT_PCM,
     };
@@ -228,28 +237,45 @@ mod win_audio {
         (rate, ch, is_float, bits)
     }
 
+    /// `voice = false`: audio del sistema (loopback). `voice = true`: micrófono, que solo se abre
+    /// mientras `enabled` está activo (así Windows no muestra el micrófono en uso de más).
     pub fn spawn_capture(
         stop_rx: watch::Receiver<bool>,
         enabled: Arc<AtomicBool>,
         audio_tx: mpsc::Sender<DataPacket>,
+        voice: bool,
     ) {
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let mut seq = 0u64;
+            let (rate, flags, seq_flag) = if voice {
+                (VOICE_SAMPLE_RATE, 0, VOICE_SEQ_FLAG)
+            } else {
+                (TARGET_SAMPLE_RATE, AUDCLNT_STREAMFLAGS_LOOPBACK, 0)
+            };
 
             while !*stop_rx.borrow() {
+                if voice && !enabled.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(150));
+                    continue;
+                }
                 let mut retry_sleep = Duration::from_millis(800);
                 if let Ok(enumerator) =
                     CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 {
-                    if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) {
+                    let endpoint = if voice {
+                        enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications)
+                    } else {
+                        enumerator.GetDefaultAudioEndpoint(eRender, eConsole)
+                    };
+                    if let Ok(device) = endpoint {
                         if let Ok(client) = device.Activate::<IAudioClient>(CLSCTX_ALL, None) {
                             if let Ok(fmt_ptr) = client.GetMixFormat() {
                                 let (src_rate, src_ch, is_float, bits) = format_info(fmt_ptr);
                                 let init_ok = client
                                     .Initialize(
                                         AUDCLNT_SHAREMODE_SHARED,
-                                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                                        flags,
                                         400_000,
                                         0,
                                         fmt_ptr,
@@ -263,6 +289,9 @@ mod win_audio {
                                         if client.Start().is_ok() {
                                             let mut stereo_scratch = Vec::<f32>::with_capacity(2048);
                                             while !*stop_rx.borrow() {
+                                                if voice && !enabled.load(Ordering::Relaxed) {
+                                                    break;
+                                                }
                                                 std::thread::sleep(Duration::from_millis(16));
                                                 let mut next_len = match cap.GetNextPacketSize() {
                                                     Ok(n) => n,
@@ -332,15 +361,15 @@ mod win_audio {
                                                         let pcm = resample_stereo_f32_to_i16(
                                                             &stereo_scratch,
                                                             src_rate,
-                                                            TARGET_SAMPLE_RATE,
+                                                            rate,
                                                         );
                                                         if pcm.len() >= 16 && !is_silence(&pcm) {
                                                             let payload =
                                                                 encode_ima_adpcm_stereo_i16(&pcm);
                                                             seq += 1;
                                                             let pkt = DataPacket::Audio(AudioPacket {
-                                                                seq,
-                                                                sample_rate: TARGET_SAMPLE_RATE,
+                                                                seq: seq | seq_flag,
+                                                                sample_rate: rate,
                                                                 channels: 2,
                                                                 codec: AudioCodec::ImaAdpcm,
                                                                 payload,
@@ -517,7 +546,23 @@ pub fn spawn_audio_capture_worker(
     audio_tx: mpsc::Sender<DataPacket>,
 ) {
     #[cfg(windows)]
-    win_audio::spawn_capture(stop_rx, enabled, audio_tx);
+    win_audio::spawn_capture(stop_rx, enabled, audio_tx, false);
+
+    #[cfg(not(windows))]
+    {
+        let _ = (stop_rx, enabled, audio_tx);
+    }
+}
+
+/// Micrófono para la voz de la sesión: manda paquetes con `VOICE_SEQ_FLAG` mientras
+/// `enabled` está activo. El dispositivo se abre y se cierra con `enabled`.
+pub fn spawn_voice_capture_worker(
+    stop_rx: watch::Receiver<bool>,
+    enabled: Arc<AtomicBool>,
+    audio_tx: mpsc::Sender<DataPacket>,
+) {
+    #[cfg(windows)]
+    win_audio::spawn_capture(stop_rx, enabled, audio_tx, true);
 
     #[cfg(not(windows))]
     {
@@ -565,6 +610,29 @@ impl Drop for AudioPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Abre el micrófono real 3 s (necesita uno conectado):
+    /// `cargo test -p agentdesk-capture voice_capture -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn voice_capture_produces_flagged_packets() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let enabled = Arc::new(AtomicBool::new(true));
+            let (tx, mut rx) = mpsc::channel(64);
+            spawn_voice_capture_worker(stop_rx, enabled, tx);
+            let mut n = 0;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+            while let Ok(Some(DataPacket::Audio(p))) = tokio::time::timeout_at(deadline, rx.recv()).await {
+                assert!(is_voice_packet(&p));
+                assert_eq!(p.sample_rate, VOICE_SAMPLE_RATE);
+                n += 1;
+            }
+            let _ = stop_tx.send(true);
+            println!("voice packets in 3 s: {n}");
+        });
+    }
 
     #[test]
     fn ima_adpcm_stereo_roundtrip_preserves_waveform() {

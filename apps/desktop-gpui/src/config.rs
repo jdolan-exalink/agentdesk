@@ -63,6 +63,25 @@ pub struct DesktopConfig {
     pub saved_auth_token: Option<String>,
     #[serde(default)]
     pub saved_auth_server_url: Option<String>,
+    /// Libreta en vista árbol (carpetas con sus equipos).
+    #[serde(default)]
+    pub devices_tree: bool,
+    /// Contraseña fija de cada equipo (id → base64 cifrado con DPAPI de este usuario).
+    #[serde(default)]
+    pub device_passwords: std::collections::HashMap<String, String>,
+    /// Color de cada carpeta (id del grupo → "#RRGGBB"). Es preferencia de este equipo.
+    #[serde(default)]
+    pub group_colors: std::collections::HashMap<String, String>,
+    /// Carpetas contraídas en la vista árbol ("none" = Sin grupo).
+    #[serde(default)]
+    pub tree_collapsed: Vec<String>,
+    /// Usuario SSH recordado por servidor Linux (id del equipo → usuario).
+    #[serde(default)]
+    pub ssh_users: std::collections::HashMap<String, String>,
+    /// Último ID de dispositivo que el servidor le dio a este equipo. Si cambia, el equipo
+    /// fue borrado (a mano o por 3 meses sin conexión) y se registró de nuevo.
+    #[serde(default)]
+    pub last_local_device_id: Option<uuid::Uuid>,
 }
 
 impl Default for DesktopConfig {
@@ -80,6 +99,12 @@ impl Default for DesktopConfig {
             window_bounds: None,
             saved_auth_token: None,
             saved_auth_server_url: None,
+            devices_tree: false,
+            device_passwords: Default::default(),
+            group_colors: Default::default(),
+            tree_collapsed: Vec::new(),
+            ssh_users: Default::default(),
+            last_local_device_id: None,
         }
     }
 }
@@ -265,7 +290,8 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
         }
         let result = if enabled {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let data = to_wide(&format!("\"{}\"", exe.display()));
+            // Arranca minimizado en la bandeja al iniciar Windows.
+            let data = to_wide(&format!("\"{}\" --minimized", exe.display()));
             let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
             let rc = RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), 0, REG_SZ, Some(bytes));
             if rc.is_err() {
@@ -367,6 +393,18 @@ pub fn install_host_service_elevated(_server_url: &str, _enroll_token: &str) -> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn device_password_roundtrip_is_encrypted() {
+        let mut c = super::DesktopConfig::default();
+        let id = uuid::Uuid::new_v4();
+        c.set_device_password(id, Some("clave-fija-123"));
+        let stored = c.device_passwords.get(&id.to_string()).cloned().unwrap();
+        assert!(!stored.contains("clave-fija-123"));
+        assert_eq!(c.device_password(id).as_deref(), Some("clave-fija-123"));
+        c.set_device_password(id, None);
+        assert!(c.device_password(id).is_none());
+    }
+
     use super::DesktopConfig;
 
     #[test]
@@ -396,5 +434,32 @@ mod tests {
         assert_eq!(cfg.last_email, "juan@dolan.com.ar");
         assert!(cfg.saved_auth_token.is_none());
         assert!(cfg.saved_auth_server_url.is_none());
+    }
+}
+
+impl DesktopConfig {
+    /// Contraseña guardada para un equipo (descifrada), si hay.
+    pub fn device_password(&self, device_id: uuid::Uuid) -> Option<String> {
+        use base64::Engine as _;
+        let b = self.device_passwords.get(&device_id.to_string())?;
+        let raw = base64::engine::general_purpose::STANDARD.decode(b).ok()?;
+        let plain = agentdesk_identity::unprotect_local_secret(&raw)?;
+        String::from_utf8(plain).ok().filter(|s| !s.is_empty())
+    }
+
+    /// Guarda (cifrada) o borra (`None`/vacía) la contraseña de un equipo.
+    pub fn set_device_password(&mut self, device_id: uuid::Uuid, pw: Option<&str>) {
+        use base64::Engine as _;
+        let key = device_id.to_string();
+        match pw.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pw) => {
+                if let Some(enc) = agentdesk_identity::protect_local_secret(pw.as_bytes()) {
+                    self.device_passwords.insert(key, base64::engine::general_purpose::STANDARD.encode(enc));
+                }
+            }
+            None => {
+                self.device_passwords.remove(&key);
+            }
+        }
     }
 }

@@ -808,6 +808,7 @@ impl AgentDeskApp {
                         mac_addresses,
                         lan_ips,
                         signed_at_ms,
+                        client_kind: None,
                         signature: hex::encode(identity.sign(
                             agentdesk_protocol::register_proof_message(
                                 &identity.public_key_hex(),
@@ -878,6 +879,9 @@ impl AgentDeskApp {
                     Ok((ws_stream, _)) => {
                         let (mut ws_tx, mut ws_rx) = ws_stream.split();
                         let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::unbounded_channel::<AgentToServerMessage>();
+                        // Política de tareas automáticas (0.2.0+).
+                        let task_dir: Option<std::path::PathBuf> = None::<std::path::PathBuf>;
+                        let _ = ctrl_tx.send(agentdesk_rmm::tasks::policy_report(task_dir.as_deref()));
 
                         let tx_task = tokio::spawn(async move {
                             while let Some(msg) = ctrl_rx.recv().await {
@@ -901,6 +905,7 @@ impl AgentDeskApp {
                                     private_mem_mb: current_process_private_mb(),
                                     mac_addresses,
                                     lan_ips,
+                                    idle_secs: agentdesk_capture::hostdiag::user_idle_secs(),
                                 });
                             }
                         });
@@ -1004,6 +1009,23 @@ impl AgentDeskApp {
                                                         });
                                                     });
                                                 }
+                                                ServerToAgentMessage::RunTask { request_id, payload, signature, chain, params, timeout_secs } => {
+                                                    let tx_rep = ctrl_tx.clone();
+                                                    let dir = task_dir.clone();
+                                                    tokio::task::spawn_blocking(move || {
+                                                        let _ = tx_rep.send(agentdesk_rmm::tasks::handle_run_task(
+                                                            dir.as_deref(),
+                                                            request_id,
+                                                            &payload,
+                                                            signature.as_ref(),
+                                                            &chain,
+                                                            &params,
+                                                            timeout_secs,
+                                                        ));
+                                                    });
+                                                }
+                                                // Túneles SSH: solo los usa el agente de servidores Linux.
+                                                ServerToAgentMessage::OpenTunnel { .. } => {}
                                                 ServerToAgentMessage::SendWakeOnLan {
                                                     request_id,
                                                     mac_addresses,
@@ -1668,6 +1690,8 @@ impl AgentDeskApp {
                     allow_control,
                     allow_clipboard: allow_control,
                     allow_files: false,
+                    device_password: None,
+                    reconnect_token: None,
                 })
                 .send()
                 .await;
@@ -2379,6 +2403,8 @@ fn run_local_diagnostic(kind: &str) -> (bool, serde_json::Value, Option<String>,
         ),
         "services" => (true, agentdesk_rmm::collect_services(), None, None),
         "events" => (true, agentdesk_rmm::collect_recent_events(), None, None),
+        "logs" => (true, agentdesk_rmm::collect_logs(), None, None),
+        "health" => (true, agentdesk_rmm::collect_health(), None, None),
         "screenshot" => {
             let mut cap = WindowsCapturer::new();
             match cap

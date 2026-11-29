@@ -1,3 +1,5 @@
+mod health;
+pub use health::collect_health;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::process::Command;
@@ -21,7 +23,12 @@ pub struct CommandExecResult {
 
 fn truncate_output(mut s: String) -> String {
     if s.len() > MAX_OUTPUT_BYTES {
-        s.truncate(MAX_OUTPUT_BYTES);
+        // Cortar en un límite de carácter: `truncate` entra en pánico en medio de un UTF-8.
+        let mut cut = MAX_OUTPUT_BYTES;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
         s.push_str("\n...[output truncated to 32KB]");
     }
     s
@@ -35,7 +42,12 @@ pub fn redact_sensitive_text(input: &str) -> String {
         let mut rewritten = line.to_string();
 
         for prefix in ["bearer ", "gho_", "ghp_", "sk-proj-", "sk-"] {
-            if let Some(pos) = rewritten.to_lowercase().find(prefix) {
+            // Solo al inicio de una palabra: "agentdesk-server" no es una clave "sk-".
+            let low = rewritten.to_lowercase();
+            let found = low.match_indices(prefix).map(|(i, _)| i).find(|&i| {
+                i == 0 || !low[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            });
+            if let Some(pos) = found {
                 let tail_start = pos + prefix.len();
                 let mut end = tail_start;
                 for ch in rewritten[tail_start..].chars() {
@@ -73,21 +85,99 @@ pub fn redact_sensitive_text(input: &str) -> String {
     out
 }
 
+pub mod tasks;
+
+fn exec_error(msg: String, t0: Instant) -> CommandExecResult {
+    CommandExecResult { ok: false, exit_code: -1, stdout: String::new(), stderr: msg, duration_ms: t0.elapsed().as_millis() as u64 }
+}
+
+/// Lee una tubería en un hilo aparte (si no, un programa que escribe mucho se
+/// queda bloqueado esperando que alguien la vacíe).
+fn drain<R: std::io::Read + Send + 'static>(r: Option<R>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = r {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                // Guardar un poco más del límite; el resto se descarta pero se sigue leyendo.
+                if buf.len() < MAX_OUTPUT_BYTES * 2 {
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+fn run_child(mut cmd: Command, timeout_secs: u64, env: &[(String, String)], t0: Instant) -> CommandExecResult {
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return exec_error(format!("spawn error: {e}"), t0),
+    };
+    let out_rx = drain(child.stdout.take());
+    let err_rx = drain(child.stderr.take());
+    let collect = |rx: &std::sync::mpsc::Receiver<Vec<u8>>, wait: Duration| {
+        truncate_output(String::from_utf8_lossy(&rx.recv_timeout(wait).unwrap_or_default()).into_owned())
+    };
+
+    // Scripts largos (instalar o actualizar programas): hasta 1 h.
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 3600));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // Un nieto (p. ej. un instalador) puede dejar la tubería abierta: no esperar para siempre.
+                let stdout = collect(&out_rx, Duration::from_secs(5));
+                let stderr = collect(&err_rx, Duration::from_secs(2));
+                return CommandExecResult {
+                    ok: status.success(),
+                    exit_code: status.code().unwrap_or(-1),
+                    stdout,
+                    stderr,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let stdout = collect(&out_rx, Duration::from_secs(2));
+                    let mut stderr = collect(&err_rx, Duration::from_secs(1));
+                    if !stderr.is_empty() {
+                        stderr.push('\n');
+                    }
+                    stderr.push_str(&format!("command timed out after {timeout_secs}s"));
+                    return CommandExecResult { ok: false, exit_code: -2, stdout, stderr, duration_ms: t0.elapsed().as_millis() as u64 };
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return exec_error(format!("try_wait error: {e}"), t0),
+        }
+    }
+}
+
 pub fn execute_shell_command(shell: &str, command: &str, timeout_secs: u64) -> CommandExecResult {
     let t0 = Instant::now();
     let trimmed = command.trim();
     if trimmed.is_empty() {
-        return CommandExecResult {
-            ok: false,
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: "empty command".into(),
-            duration_ms: 0,
-        };
+        return exec_error("empty command".into(), t0);
     }
 
     #[cfg(windows)]
-    let mut cmd = if shell.eq_ignore_ascii_case("cmd") {
+    let cmd = if shell.eq_ignore_ascii_case("cmd") {
         let mut c = Command::new("cmd.exe");
         c.args(["/C", trimmed]);
         c
@@ -98,82 +188,79 @@ pub fn execute_shell_command(shell: &str, command: &str, timeout_secs: u64) -> C
     };
 
     #[cfg(not(windows))]
-    let mut cmd = {
-        let _ = shell;
-        let mut c = Command::new("sh");
+    let cmd = {
+        let bash = shell.eq_ignore_ascii_case("bash") && std::path::Path::new("/bin/bash").exists();
+        let mut c = Command::new(if bash { "/bin/bash" } else { "sh" });
         c.args(["-c", trimmed]);
         c
     };
 
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    run_child(cmd, timeout_secs, &[], t0)
+}
 
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return CommandExecResult {
-                ok: false,
-                exit_code: -1,
-                stdout: String::new(),
-                stderr: format!("spawn error: {e}"),
-                duration_ms: t0.elapsed().as_millis() as u64,
-            };
+/// Ejecuta un script largo desde un archivo temporal (sin el límite de la línea de
+/// comandos de Windows), con variables de entorno extra. Lo borra al terminar.
+pub fn execute_script_file(shell: &str, body: &str, timeout_secs: u64, env: &[(String, String)]) -> CommandExecResult {
+    let t0 = Instant::now();
+    if body.trim().is_empty() {
+        return exec_error("empty script".into(), t0);
+    }
+    let ext = match shell.to_ascii_lowercase().as_str() {
+        "cmd" => "cmd",
+        "bash" => "sh",
+        _ => "ps1",
+    };
+    let nonce: u64 = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+        as u64)
+        ^ (std::process::id() as u64) << 32;
+    let path = std::env::temp_dir().join(format!("agentdesk-task-{nonce:x}.{ext}"));
+    let mut bytes: Vec<u8> = Vec::new();
+    match ext {
+        // PowerShell 5.1 lee los .ps1 sin BOM como ANSI: con BOM se respetan los acentos.
+        "ps1" => {
+            bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            // La salida también en UTF-8 (por defecto sale en la página de códigos OEM).
+            bytes.extend_from_slice(
+                b"try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}\r\n",
+            );
+            bytes.extend_from_slice(body.as_bytes());
+        }
+        "cmd" => {
+            bytes.extend_from_slice(b"@chcp 65001 >nul\r\n");
+            bytes.extend_from_slice(body.replace("\r\n", "\n").replace('\n', "\r\n").as_bytes());
+        }
+        _ => bytes.extend_from_slice(body.replace("\r\n", "\n").as_bytes()),
+    }
+    if let Err(e) = std::fs::write(&path, &bytes) {
+        return exec_error(format!("no se pudo escribir el script temporal: {e}"), t0);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+    }
+    let p = path.to_string_lossy().to_string();
+    let cmd = match ext {
+        "cmd" => {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/C", &p]);
+            c
+        }
+        "sh" => {
+            let bash = std::path::Path::new("/bin/bash").exists();
+            let mut c = Command::new(if bash { "/bin/bash" } else { "sh" });
+            c.arg(&p);
+            c
+        }
+        _ => {
+            let mut c = Command::new("powershell.exe");
+            c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", &p]);
+            c
         }
     };
-
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 60));
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                let output = match child.wait_with_output() {
-                    Ok(o) => o,
-                    Err(e) => {
-                        return CommandExecResult {
-                            ok: false,
-                            exit_code: -1,
-                            stdout: String::new(),
-                            stderr: format!("wait output error: {e}"),
-                            duration_ms: t0.elapsed().as_millis() as u64,
-                        };
-                    }
-                };
-                let code = output.status.code().unwrap_or(-1);
-                return CommandExecResult {
-                    ok: output.status.success(),
-                    exit_code: code,
-                    stdout: truncate_output(String::from_utf8_lossy(&output.stdout).into_owned()),
-                    stderr: truncate_output(String::from_utf8_lossy(&output.stderr).into_owned()),
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                };
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return CommandExecResult {
-                        ok: false,
-                        exit_code: -2,
-                        stdout: String::new(),
-                        stderr: format!("command timed out after {timeout_secs}s"),
-                        duration_ms: t0.elapsed().as_millis() as u64,
-                    };
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                return CommandExecResult {
-                    ok: false,
-                    exit_code: -1,
-                    stdout: String::new(),
-                    stderr: format!("try_wait error: {e}"),
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                };
-            }
-        }
-    }
+    let res = run_child(cmd, timeout_secs, env, t0);
+    let _ = std::fs::remove_file(&path);
+    res
 }
 
 fn run_ps_json(script: &str) -> serde_json::Value {
@@ -221,7 +308,54 @@ $ips = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Whe
 "#;
         run_ps_json(ps)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let host = hostname::get()
+            .ok()
+            .and_then(|s| s.into_string().ok())
+            .unwrap_or_else(|| "unknown".into());
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        let cpu = cpuinfo
+            .lines()
+            .find(|l| l.starts_with("model name"))
+            .and_then(|l| l.split(':').nth(1))
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let logical = cpuinfo.lines().filter(|l| l.starts_with("processor")).count();
+        let uptime_h = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+            .map(|s| (s / 360.0).round() / 10.0)
+            .unwrap_or(0.0);
+        let sh = |c: &str| execute_shell_command("sh", c, 10).stdout.trim().to_string();
+        let disks: Vec<serde_json::Value> = sh("df -BG -P -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null | tail -n +2")
+            .lines()
+            .filter_map(|l| {
+                let c: Vec<&str> = l.split_whitespace().collect();
+                (c.len() >= 6).then(|| {
+                    json!({
+                        "mount": c[5],
+                        "total_gb": c[1].trim_end_matches('G').parse::<f64>().unwrap_or(0.0),
+                        "free_gb": c[3].trim_end_matches('G').parse::<f64>().unwrap_or(0.0),
+                    })
+                })
+            })
+            .collect();
+        json!({
+            "hostname": host,
+            "os_caption": sh(". /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\""),
+            "os_version": sh("uname -r"),
+            "arch": std::env::consts::ARCH,
+            "cpu": cpu,
+            "logical_processors": logical,
+            "total_ram_gb": (meminfo_kb(&meminfo, "MemTotal") / 1024.0 / 1024.0 * 100.0).round() / 100.0,
+            "uptime_hours": uptime_h,
+            "ipv4": sh("hostname -I 2>/dev/null").split_whitespace().collect::<Vec<_>>(),
+            "disks": disks,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let host = hostname::get()
             .ok()
@@ -233,6 +367,16 @@ $ips = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Whe
             "arch": std::env::consts::ARCH
         })
     }
+}
+
+#[cfg(target_os = "linux")]
+fn meminfo_kb(meminfo: &str, key: &str) -> f64 {
+    meminfo
+        .lines()
+        .find(|l| l.starts_with(key) && l[key.len()..].starts_with(':'))
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.0)
 }
 
 pub fn collect_metrics() -> serde_json::Value {
@@ -262,7 +406,40 @@ $topProcs = Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -
 "#;
         run_ps_json(ps)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let total = meminfo_kb(&meminfo, "MemTotal") / 1024.0;
+        let avail = meminfo_kb(&meminfo, "MemAvailable") / 1024.0;
+        let cores = std::fs::read_to_string("/proc/cpuinfo")
+            .map(|c| c.lines().filter(|l| l.starts_with("processor")).count().max(1))
+            .unwrap_or(1) as f64;
+        let load1 = std::fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+            .unwrap_or(0.0);
+        let sh = |c: &str| execute_shell_command("sh", c, 10).stdout.trim().to_string();
+        let root_free = sh("df -P / | tail -1 | awk '{print 100 - $5}'").trim_end_matches('%').parse::<f64>().unwrap_or(0.0);
+        let top: Vec<serde_json::Value> = sh("ps -eo comm,pid,rss --sort=-rss --no-headers | head -6")
+            .lines()
+            .filter_map(|l| {
+                let c: Vec<&str> = l.split_whitespace().collect();
+                (c.len() >= 3).then(|| json!({ "name": c[0], "pid": c[1].parse::<u32>().unwrap_or(0), "ram_mb": (c[2].parse::<f64>().unwrap_or(0.0) / 102.4).round() / 10.0 }))
+            })
+            .collect();
+        json!({
+            "hostname": hostname::get().ok().and_then(|s| s.into_string().ok()).unwrap_or_default(),
+            "cpu_load_pct": ((load1 / cores * 100.0).min(100.0) * 10.0).round() / 10.0,
+            "load_avg_1m": load1,
+            "ram_total_mb": total.round(),
+            "ram_used_mb": (total - avail).round(),
+            "ram_free_mb": avail.round(),
+            "c_drive_free_pct": root_free,
+            "process_count": std::fs::read_dir("/proc").map(|d| d.flatten().filter(|e| e.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit())).count()).unwrap_or(0),
+            "top_processes": top,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         json!({ "os": std::env::consts::OS, "status": "ok" })
     }
@@ -281,9 +458,139 @@ $stoppedAuto = Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State
 "#;
         run_ps_json(ps)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let sh = |c: &str| execute_shell_command("sh", c, 10).stdout;
+        let key: Vec<serde_json::Value> = sh("for u in ssh sshd docker nginx apache2 httpd postgresql mysql mariadb cron crond agentdesk-agent agentdesk-server; do s=$(systemctl is-active $u 2>/dev/null); [ \"$s\" = inactive ] && ! systemctl list-unit-files $u.service >/dev/null 2>&1 && continue; [ -n \"$s\" ] && echo \"$u $s\"; done")
+            .lines()
+            .filter_map(|l| l.split_once(' ').map(|(n, st)| json!({ "name": n, "display": n, "status": st })))
+            .collect();
+        let failed: Vec<serde_json::Value> = sh("systemctl --failed --no-legend --plain --no-pager 2>/dev/null")
+            .lines()
+            .filter_map(|l| l.split_whitespace().next().map(|n| json!({ "name": n, "display": n, "state": "failed" })))
+            .collect();
+        json!({ "key_services": key, "stopped_auto_services": failed })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         json!({ "key_services": [] })
+    }
+}
+
+/// Como `run_ps_json` pero para listados largos (software, servicios): salida en UTF-8,
+/// sin el recorte de 32 KB (dejaba JSON inválido) y leyendo la salida mientras corre.
+#[cfg(windows)]
+fn run_ps_json_large(script: &str, timeout_secs: u64) -> serde_json::Value {
+    let full = format!("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n{script}");
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &full]);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(cmd.output());
+    });
+    match rx.recv_timeout(Duration::from_secs(timeout_secs)) {
+        Ok(Ok(out)) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            serde_json::from_str::<serde_json::Value>(text.trim())
+                .unwrap_or_else(|_| json!({ "error": "salida inválida" }))
+        }
+        Ok(Ok(out)) => json!({ "error": String::from_utf8_lossy(&out.stderr).trim().to_string() }),
+        Ok(Err(e)) => json!({ "error": e.to_string() }),
+        Err(_) => json!({ "error": "tiempo de espera agotado" }),
+    }
+}
+
+/// Software instalado (pestaña "Software" del cliente). Aparte de `collect_inventory` para
+/// no inflar el contexto que se manda a la IA.
+pub fn collect_software() -> serde_json::Value {
+    #[cfg(windows)]
+    {
+        let ps = r#"
+$paths = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
+$apps = Get-ItemProperty $paths -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and -not $_.SystemComponent -and -not $_.ParentKeyName } |
+  Sort-Object DisplayName -Unique | Select-Object -First 400 | ForEach-Object {
+  [ordered]@{ name = "$($_.DisplayName)".Trim(); version = "$($_.DisplayVersion)"; publisher = "$($_.Publisher)".Trim(); installed = "$($_.InstallDate)"; size_mb = if ($_.EstimatedSize) { [math]::Round($_.EstimatedSize / 1024, 1) } else { 0 } }
+}
+[ordered]@{ software = @($apps) } | ConvertTo-Json -Depth 4 -Compress
+"#;
+        run_ps_json_large(ps, 30)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let sh = |c: &str| execute_shell_command("sh", c, 15).stdout;
+        let out = sh("if command -v dpkg-query >/dev/null 2>&1; then dpkg-query -W -f='${Package}\\t${Version}\\t${Maintainer}\\n' 2>/dev/null; elif command -v rpm >/dev/null 2>&1; then rpm -qa --qf '%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{VENDOR}\\n' 2>/dev/null; fi | sort | head -400");
+        let list: Vec<serde_json::Value> = out
+            .lines()
+            .filter_map(|l| {
+                let mut it = l.split('\t');
+                let name = it.next()?.trim();
+                (!name.is_empty()).then(|| {
+                    json!({
+                        "name": name,
+                        "version": it.next().unwrap_or("").trim(),
+                        "publisher": it.next().unwrap_or("").trim(),
+                    })
+                })
+            })
+            .collect();
+        json!({ "software": list })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        json!({ "software": [] })
+    }
+}
+
+/// Todos los servicios con estado y tipo de inicio (pestaña "Servicios").
+pub fn collect_services_full() -> serde_json::Value {
+    #[cfg(windows)]
+    {
+        let ps = r#"
+$svc = Get-CimInstance Win32_Service | Sort-Object DisplayName | ForEach-Object {
+  [ordered]@{ name = $_.Name; display = $_.DisplayName; status = "$($_.State)"; start = "$($_.StartMode)" }
+}
+[ordered]@{ services = @($svc) } | ConvertTo-Json -Depth 4 -Compress
+"#;
+        run_ps_json_large(ps, 30)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let sh = |c: &str| execute_shell_command("sh", c, 15).stdout;
+        let enabled: std::collections::HashMap<String, String> = sh("systemctl list-unit-files --type=service --no-legend --plain --no-pager 2>/dev/null")
+            .lines()
+            .filter_map(|l| {
+                let mut it = l.split_whitespace();
+                Some((it.next()?.trim_end_matches(".service").to_string(), it.next().unwrap_or("").to_string()))
+            })
+            .collect();
+        let list: Vec<serde_json::Value> = sh("systemctl list-units --type=service --all --no-legend --plain --no-pager 2>/dev/null")
+            .lines()
+            .filter_map(|l| {
+                let c: Vec<&str> = l.split_whitespace().collect();
+                if c.len() < 4 {
+                    return None;
+                }
+                let name = c[0].trim_end_matches(".service");
+                let state = match c[3] {
+                    "running" => "Running",
+                    "failed" => "Failed",
+                    _ => "Stopped",
+                };
+                let desc = if c.len() > 4 { c[4..].join(" ") } else { name.to_string() };
+                let start = match enabled.get(name).map(String::as_str) {
+                    Some("enabled") => "Auto",
+                    Some("disabled") => "Disabled",
+                    _ => "Manual",
+                };
+                Some(json!({ "name": name, "display": desc, "status": state, "start": start }))
+            })
+            .collect();
+        json!({ "services": list })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        json!({ "services": [] })
     }
 }
 
@@ -312,6 +619,103 @@ $events = Get-WinEvent -FilterHashtable @{ LogName = 'System','Application'; Lev
     #[cfg(not(windows))]
     {
         json!({ "recent_warnings_errors": [] })
+    }
+}
+
+/// Logs para el análisis con IA: errores y advertencias recientes del sistema,
+/// servicios caídos y eventos críticos (cortes, pantallazos, disco). Ya viene
+/// redactado. En Windows usa el Visor de eventos; en Linux journalctl/systemd;
+/// en macOS `log show`.
+pub fn collect_logs() -> serde_json::Value {
+    #[cfg(windows)]
+    let raw = {
+        let ps = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$since = (Get-Date).AddHours(-48)
+function Short($m) { $t = ($m -replace '\s+', ' ').Trim(); if ($t.Length -gt 300) { $t.Substring(0,300) } else { $t } }
+$ev = Get-WinEvent -FilterHashtable @{ LogName = 'System','Application'; Level = 1,2,3; StartTime = $since } -MaxEvents 400 -ErrorAction SilentlyContinue
+$groups = $ev | Group-Object { "$($_.LogName)|$($_.ProviderName)|$($_.Id)" } | Sort-Object Count -Descending | Select-Object -First 40 | ForEach-Object {
+  $f = $_.Group | Select-Object -First 1
+  [ordered]@{ log = $f.LogName; level = $f.LevelDisplayName; provider = $f.ProviderName; id = $f.Id; count = $_.Count;
+              last = $f.TimeCreated.ToString('s'); message = (Short $f.Message) }
+}
+$critIds = @{ 'Microsoft-Windows-Kernel-Power' = @(41); 'BugCheck' = @(1001); 'disk' = @(7, 51, 153); 'Ntfs' = @(55, 98); 'Microsoft-Windows-WHEA-Logger' = @(1, 17, 18, 19); 'EventLog' = @(6008) }
+$crit = $ev | Where-Object { $critIds.ContainsKey($_.ProviderName) -and $critIds[$_.ProviderName] -contains $_.Id } | Select-Object -First 15 | ForEach-Object {
+  [ordered]@{ time = $_.TimeCreated.ToString('s'); provider = $_.ProviderName; id = $_.Id; message = (Short $_.Message) }
+}
+$crashes = $ev | Where-Object { $_.ProviderName -in @('Application Error','Application Hang','Windows Error Reporting') } | Select-Object -First 12 | ForEach-Object {
+  [ordered]@{ time = $_.TimeCreated.ToString('s'); provider = $_.ProviderName; id = $_.Id; message = (Short $_.Message) }
+}
+$stopped = Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State!='Running'" -ErrorAction SilentlyContinue | Select-Object -First 15 | ForEach-Object { [ordered]@{ name = $_.Name; display = $_.DisplayName; state = $_.State; exit_code = $_.ExitCode } }
+$os = Get-CimInstance Win32_OperatingSystem
+$disks = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object { [ordered]@{ drive = $_.DeviceID; free_pct = if ($_.Size) { [math]::Round($_.FreeSpace / $_.Size * 100, 1) } else { 0 } } }
+[ordered]@{
+  os = "$($os.Caption) $($os.Version)"
+  uptime_hours = [math]::Round(((Get-Date) - $os.LastBootUpTime).TotalHours, 1)
+  window_hours = 48
+  total_errors_warnings = @($ev).Count
+  top_event_groups = @($groups)
+  critical_events = @($crit)
+  app_crashes = @($crashes)
+  stopped_auto_services = @($stopped)
+  disks = @($disks)
+} | ConvertTo-Json -Depth 5 -Compress
+"#;
+        let res = execute_shell_command("powershell", ps, 45);
+        if res.ok {
+            serde_json::from_str::<serde_json::Value>(res.stdout.trim())
+                .unwrap_or_else(|_| json!({ "raw": res.stdout.trim() }))
+        } else {
+            json!({ "error": res.stderr, "exit_code": res.exit_code })
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let raw = {
+        let run = |cmd: &str| {
+            let r = execute_shell_command("sh", cmd, 20);
+            if r.stdout.trim().is_empty() { r.stderr } else { r.stdout }
+        };
+        json!({
+            "os": run(". /etc/os-release 2>/dev/null && echo \"$PRETTY_NAME\" || uname -sr").trim(),
+            "kernel": run("uname -r").trim(),
+            "uptime": run("uptime").trim(),
+            "window_hours": 48,
+            "journal_errors_warnings": run("journalctl -p warning --since '48 hours ago' -n 200 --no-pager -o short-iso 2>&1 | tail -n 200"),
+            "failed_units": run("systemctl --failed --no-legend --no-pager 2>&1"),
+            "kernel_errors": run("(dmesg --level=emerg,alert,crit,err,warn -T 2>/dev/null || journalctl -k -p warning -n 60 --no-pager 2>&1) | tail -n 60"),
+            "disk_usage": run("df -hP -x tmpfs -x devtmpfs -x squashfs -x overlay 2>&1"),
+            "memory": run("free -m 2>&1"),
+            "oom_kills": run("journalctl -k --since '7 days ago' --no-pager 2>/dev/null | grep -i 'out of memory' | tail -n 10"),
+            "auth_failures": run("journalctl --since '48 hours ago' --no-pager 2>/dev/null | grep -iE 'failed password|authentication failure|invalid user' | tail -n 20"),
+        })
+    };
+    #[cfg(target_os = "macos")]
+    let raw = {
+        let run = |cmd: &str| execute_shell_command("sh", cmd, 30).stdout;
+        json!({
+            "os": run("sw_vers 2>&1").trim(),
+            "uptime": run("uptime").trim(),
+            "window_hours": 2,
+            "errors": run("log show --last 2h --style compact --predicate 'messageType == error OR messageType == fault' 2>/dev/null | tail -n 200"),
+            "disk_usage": run("df -h 2>&1"),
+        })
+    };
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let raw = json!({ "os": std::env::consts::OS, "error": "logs no soportados en este sistema" });
+
+    redact_json(raw)
+}
+
+/// Redacta cada texto de un JSON por separado (redactar el JSON serializado
+/// entero puede romperlo y terminar enviando el original).
+pub fn redact_json(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(s) => serde_json::Value::String(redact_sensitive_text(&s)),
+        serde_json::Value::Array(a) => serde_json::Value::Array(a.into_iter().map(redact_json).collect()),
+        serde_json::Value::Object(o) => {
+            serde_json::Value::Object(o.into_iter().map(|(k, v)| (k, redact_json(v))).collect())
+        }
+        other => other,
     }
 }
 
@@ -510,6 +914,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn executes_local_shell_command() {
         let res = execute_shell_command("powershell", "Write-Output 'AGENTDESK_RMM_OK'", 10);
         assert!(res.ok);
@@ -517,10 +922,48 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn collect_hardware_resources_has_cpu_ram_and_disks() {
         let hw = collect_hardware_resources();
         assert!(hw.get("cpu").is_some());
         assert!(hw.get("ram").and_then(|r| r.get("total_gb")).and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
         assert!(hw.get("disks").and_then(|d| d.as_array()).map(|a| !a.is_empty()).unwrap_or(false));
+    }
+}
+
+#[cfg(test)]
+mod logs_tests {
+    use super::*;
+
+    #[test]
+    fn redact_json_keeps_structure() {
+        let v = json!({ "a": ["login ok", "password: hunter2"], "b": { "c": "Bearer abcdefghijkl" }, "n": 3 });
+        let r = redact_json(v);
+        assert_eq!(r["n"], 3);
+        assert!(!r.to_string().contains("hunter2"));
+        assert!(!r.to_string().contains("abcdefghijkl"));
+        assert_eq!(r["a"][0], "login ok");
+        assert_eq!(redact_sensitive_text("agentdesk-server.exe"), "agentdesk-server.exe");
+        assert!(redact_sensitive_text("key sk-abcdef123456").contains("[REDACTED_TOKEN]"));
+    }
+
+    #[test]
+    #[ignore]
+    fn collect_software_and_services_run() {
+        let sw = collect_software();
+        let sv = collect_services_full();
+        let n_sw = sw["software"].as_array().map_or(0, |a| a.len());
+        let n_sv = sv["services"].as_array().map_or(0, |a| a.len());
+        println!("software={n_sw} services={n_sv} sample={}", sv["services"][3]);
+        assert!(n_sw > 0, "{sw}");
+        assert!(n_sv > 0, "{sv}");
+    }
+
+    #[test]
+    #[ignore]
+    fn collect_logs_runs() {
+        let v = collect_logs();
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+        assert!(v.get("error").is_none());
     }
 }

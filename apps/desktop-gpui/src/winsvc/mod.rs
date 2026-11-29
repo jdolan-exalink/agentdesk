@@ -1,0 +1,272 @@
+//! Acceso desatendido estilo TeamViewer: el cliente se instala en Program Files y deja un
+//! servicio de Windows (SYSTEM) que es el host del equipo. Cuando entra una sesión, el
+//! servicio lanza `AgentDesk.exe --session-helper` en la sesión de consola activa con un token
+//! de SYSTEM: así se ven y se pueden aceptar el UAC, la pantalla de bloqueo y las ventanas de
+//! administrador. La interfaz del usuario habla con el servicio por un pipe con nombre.
+//!
+//! - `install`: `--install` / `--uninstall` (copia, accesos directos, Agregar o quitar
+//!   programas, servicio, firewall).
+//! - `service`: el servicio (`--service`), su estado y el pipe.
+//! - `helper`: lanzar el ayudante de sesión desde el servicio (CreateProcessAsUserW).
+//! - `session_ui`: el proceso `--session-helper` (sesión + panel flotante).
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use uuid::Uuid;
+
+#[cfg(windows)]
+pub mod helper;
+#[cfg(windows)]
+pub mod install;
+#[cfg(windows)]
+pub mod service;
+#[cfg(windows)]
+pub mod session_ui;
+#[cfg(windows)]
+pub mod setup_wizard;
+
+pub const SERVICE_NAME: &str = "AgentDesk";
+pub const SERVICE_DISPLAY_NAME: &str = "AgentDesk (acceso desatendido)";
+pub const PIPE_NAME: &str = r"\\.\pipe\AgentDesk.Service";
+/// Nombre del exe instalado.
+pub const INSTALLED_EXE_NAME: &str = "AgentDesk.exe";
+
+static SERVICE_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Este proceso es el servicio de Windows (`--service`).
+pub fn in_service() -> bool {
+    SERVICE_MODE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_service_mode() {
+    SERVICE_MODE.store(true, Ordering::Relaxed);
+}
+
+fn env_dir(var: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(fallback))
+}
+
+/// `C:\Program Files\AgentDesk` (siempre la de 64 bits).
+pub fn install_dir() -> PathBuf {
+    let pf = std::env::var_os("ProgramW6432")
+        .or_else(|| std::env::var_os("ProgramFiles"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    pf.join("AgentDesk")
+}
+
+pub fn installed_exe() -> PathBuf {
+    install_dir().join(INSTALLED_EXE_NAME)
+}
+
+/// `C:\ProgramData\AgentDesk`: datos del servicio (identidad con ACL solo SYSTEM/Administradores).
+pub fn data_dir() -> PathBuf {
+    env_dir("ProgramData", r"C:\ProgramData").join("AgentDesk")
+}
+
+/// Identidad del equipo que usa el servicio (DPAPI de SYSTEM). La UI no la lee: le pide el ID
+/// y la contraseña al servicio por el pipe, así hay un solo ID por equipo.
+pub fn service_identity_path() -> PathBuf {
+    data_dir().join("device_identity.dpapi")
+}
+
+pub fn service_config_path() -> PathBuf {
+    data_dir().join("service.json")
+}
+
+/// Lo que el servicio necesita saber del usuario que lo instaló.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServiceConfig {
+    pub server_url: String,
+    #[serde(default)]
+    pub owner_email: String,
+}
+
+impl ServiceConfig {
+    pub fn load() -> Option<Self> {
+        let raw = std::fs::read(service_config_path()).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+}
+
+/// Este exe corre desde la carpeta de instalación.
+pub fn running_installed() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let a = exe.to_string_lossy().to_ascii_lowercase();
+    let b = installed_exe().to_string_lossy().to_ascii_lowercase();
+    a == b
+}
+
+/// Pedidos de la UI al servicio (una línea JSON por conexión, una respuesta).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum PipeRequest {
+    Status,
+    /// Nueva contraseña aleatoria.
+    Rotate,
+    /// Fija (Some) o borra (None) la contraseña personal del equipo.
+    PersonalPassword { password: Option<String> },
+    /// Buscar, verificar e instalar la versión nueva (la descarga y la firma las valida el servicio).
+    Update,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct PipeStatus {
+    pub device_id: Option<Uuid>,
+    pub connection_id: String,
+    pub password: String,
+    pub status: String,
+    pub in_session: bool,
+    pub version: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Cliente del pipe (bloqueante). `None` si el servicio no está o no responde.
+#[cfg(windows)]
+pub fn pipe_call(req: &PipeRequest) -> Result<PipeStatus, String> {
+    use std::io::{BufRead, BufReader, Write};
+    let mut last_err = String::new();
+    for _ in 0..5 {
+        match std::fs::OpenOptions::new().read(true).write(true).open(PIPE_NAME) {
+            Ok(mut f) => {
+                let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
+                line.push('\n');
+                f.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+                let mut resp = String::new();
+                BufReader::new(f).read_line(&mut resp).map_err(|e| e.to_string())?;
+                return serde_json::from_str(resp.trim()).map_err(|e| e.to_string());
+            }
+            // ERROR_PIPE_BUSY (231): todas las instancias ocupadas, reintentar.
+            Err(e) if e.raw_os_error() == Some(231) => {
+                last_err = e.to_string();
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(last_err)
+}
+
+#[cfg(not(windows))]
+pub fn pipe_call(_req: &PipeRequest) -> Result<PipeStatus, String> {
+    Err("solo Windows".into())
+}
+
+/// El servicio está instalado en este equipo (aunque esté detenido).
+#[cfg(windows)]
+pub fn service_installed() -> bool {
+    use windows_service::service::ServiceAccess;
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+    let Ok(mgr) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else {
+        return false;
+    };
+    mgr.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS).is_ok()
+}
+
+#[cfg(not(windows))]
+pub fn service_installed() -> bool {
+    false
+}
+
+/// La UI no debe abrir su propio host: el servicio es el host del equipo.
+pub fn ui_should_use_service() -> bool {
+    cfg!(windows) && !in_service() && service_installed()
+}
+
+/// Sesión entrante: en el servicio se delega al ayudante en el escritorio del usuario; en la
+/// UI portable corre dentro del proceso como siempre.
+pub async fn run_session(
+    caller_name: String,
+    relay_url: String,
+    allow_control: bool,
+    local_label: String,
+    tx: std::sync::mpsc::Sender<crate::host::HostEvent>,
+    stop_rx: tokio::sync::watch::Receiver<bool>,
+    chat_rx: tokio::sync::mpsc::UnboundedReceiver<crate::session_panel::PanelCommand>,
+) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if in_service() {
+        let _ = chat_rx;
+        return helper::run_helper_session(caller_name, relay_url, allow_control, local_label, tx, stop_rx).await;
+    }
+    let _ = caller_name;
+    crate::host::run_incoming_host_session(relay_url, allow_control, local_label, tx, stop_rx, chat_rx).await
+}
+
+/// UI con el servicio instalado: en lugar de abrir su propio host, le pregunta al servicio el
+/// ID, la contraseña y el estado cada 2 s y los publica como `HostEvent` (misma pantalla).
+pub fn start_service_poller(
+    tx: std::sync::mpsc::Sender<crate::host::HostEvent>,
+) -> tokio::sync::watch::Sender<bool> {
+    use crate::host::HostEvent;
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    std::thread::spawn(move || {
+        let mut last: Option<PipeStatus> = None;
+        let mut failures = 0u32;
+        while !*stop_rx.borrow() {
+            match pipe_call(&PipeRequest::Status) {
+                Ok(st) => {
+                    failures = 0;
+                    if last.as_ref() != Some(&st) {
+                        if let Some(did) = st.device_id {
+                            let changed_ids = last.as_ref().map_or(true, |l| {
+                                l.device_id != st.device_id || l.connection_id != st.connection_id || l.password != st.password
+                            });
+                            if changed_ids && !st.connection_id.is_empty() {
+                                let _ = tx.send(HostEvent::Registered {
+                                    device_id: did,
+                                    connection_id: st.connection_id.clone(),
+                                    device_token: String::new(),
+                                    password: st.password.clone(),
+                                });
+                            }
+                        }
+                        let _ = tx.send(HostEvent::Status(format!("{} · servicio", st.status)));
+                        last = Some(st);
+                    }
+                }
+                Err(e) => {
+                    failures += 1;
+                    if failures == 3 {
+                        let _ = tx.send(HostEvent::Status(format!(
+                            "El servicio AgentDesk no responde ({e}). Reintentando…"
+                        )));
+                        last = None;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    });
+    stop_tx
+}
+
+/// Instalación en curso desde la UI (botón deshabilitado).
+pub static INSTALL_BUSY: AtomicBool = AtomicBool::new(false);
+
+/// `service_installed()` cacheado 3 s (se consulta al dibujar Ajustes).
+pub fn service_installed_cached() -> bool {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((t, v)) = *g {
+        if t.elapsed() < std::time::Duration::from_secs(3) {
+            return v;
+        }
+    }
+    let v = service_installed();
+    *g = Some((std::time::Instant::now(), v));
+    v
+}
+
+/// Instalar en este equipo (Ajustes y doble clic del setup). Se puede apagar con
+/// AGENTDESK_INSTALLER=0.
+pub fn installer_enabled() -> bool {
+    !std::env::var("AGENTDESK_INSTALLER").is_ok_and(|v| v == "0")
+}

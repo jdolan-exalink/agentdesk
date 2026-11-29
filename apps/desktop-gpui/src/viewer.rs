@@ -1,11 +1,14 @@
+use crate::file_browser::{progress_bar, FileBrowser, FsCmd, TransferBook, TransferState};
 use crate::host::{now_ms, runtime};
+use agentdesk_transport::fs::{FsEngine, FsEvent, FsRole};
 use crate::theme::{render_hardware_resources, Palette, DARK, LIGHT};
 use agentdesk_capture::win::{
     clipboard_sequence_number, read_clipboard_files, read_clipboard_text, write_clipboard_files,
     write_clipboard_text,
 };
 use agentdesk_capture::{
-    enumerate_printers, print_file_to_printer, AudioPlayer, ViewerFrameCanvas,
+    enumerate_printers, is_voice_packet, print_file_to_printer, spawn_voice_capture_worker, AudioPlayer,
+    ViewerFrameCanvas,
 };
 use agentdesk_protocol::{
     ControlMessage, CursorShape, DataPacket, FileDropTarget, InputEvent, MonitorInfo, MouseBtn,
@@ -97,9 +100,15 @@ enum TunnelEvent {
     VideoCodecActive(String, bool),
     Printers(Vec<PrinterInfo>),
     PrintResult(bool, String),
+    /// Explorador de archivos v2 (saludo, respuestas, progreso de copias).
+    Fs(FsEvent),
     /// Connection progress while the status line still says "Negociando…".
     Stage(String),
+    /// El usuario remoto borró la pizarra desde su panel.
+    WhiteboardCleared,
     Ended(String),
+    /// El equipo remoto cortó a propósito: no se reconecta solo.
+    Terminated(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,7 +121,8 @@ enum SidePanel {
 }
 
 pub struct RemoteSession {
-    opened_at: Instant,
+    /// Se terminó (Desconectar / cerrar pestaña): la ventana de pestañas la saca.
+    closed: bool,
     session_id: Uuid,
     label: SharedString,
     allow_control: bool,
@@ -123,6 +133,12 @@ pub struct RemoteSession {
 
     out_tx: tokio_mpsc::UnboundedSender<DataPacket>,
     file_tx: tokio_mpsc::UnboundedSender<(Vec<PathBuf>, FileDropTarget)>,
+    fs_cmd_tx: tokio_mpsc::UnboundedSender<FsCmd>,
+    /// None = esperando saludo del host; Some(true) = explorador v2 disponible.
+    fs_ready: Option<bool>,
+    fs_book: TransferBook,
+    files_win: Option<WindowHandle<FileBrowser>>,
+    files_view: Option<WeakEntity<FileBrowser>>,
     rx: Receiver<TunnelEvent>,
     on_ended: Sender<ViewerEndedNotice>,
 
@@ -145,6 +161,9 @@ pub struct RemoteSession {
 
     audio_enabled: bool,
     audio_mute_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// Micrófono del técnico (voz hacia el equipo remoto).
+    mic_on: bool,
+    mic_flag: Arc<std::sync::atomic::AtomicBool>,
     codec_pref: VideoCodecPreference,
     active_codec_label: String,
     active_codec_hw: bool,
@@ -169,10 +188,16 @@ pub struct RemoteSession {
     side_panel: SidePanel,
     confirm_reboot: bool,
     users_popup: bool,
+    /// Copiloto IA flotante (se crea la primera vez que se abre).
+    copilot: Option<Entity<crate::ai_copilot::Copilot>>,
     ai_summary_open: bool,
     ai_summary_busy: bool,
     ai_summary_text: String,
     chat_log: Vec<String>,
+    /// Mensajes del usuario remoto sin leer (badge en el botón de chat).
+    chat_unread: usize,
+    /// Mantiene la barra visible y el aviso a la vista tras un mensaje entrante.
+    chat_attention_until: Option<Instant>,
     chat_input: Entity<gpui_kit::component::input::InputState>,
     file_path_input: Entity<gpui_kit::component::input::InputState>,
     file_status: String,
@@ -185,6 +210,8 @@ pub struct RemoteSession {
     /// Terminate already sent to host + server (idempotent session teardown).
     terminate_sent: bool,
     notified_end: bool,
+    /// Cerrar la ventana del explorador en el próximo render (al terminar la sesión).
+    close_file_browser: bool,
     /// Estado de la barra flotante (solo presentación).
     ui: ToolbarUi,
 }
@@ -196,11 +223,13 @@ struct ToolbarUi {
     pop: Option<&'static str>,
     last_activity: Instant,
     granted_control: bool,
+    /// Barra fijada (chinche): queda siempre visible.
+    pinned: bool,
 }
 
 impl ToolbarUi {
     fn new(granted_control: bool) -> Self {
-        Self { pop: None, last_activity: Instant::now(), granted_control }
+        Self { pop: None, last_activity: Instant::now(), granted_control, pinned: false }
     }
 }
 
@@ -208,10 +237,14 @@ impl RemoteSession {
     pub fn new(launch: ViewerLaunch, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<DataPacket>();
         let (file_tx, mut file_rx) = tokio_mpsc::unbounded_channel::<(Vec<PathBuf>, FileDropTarget)>();
+        let (fs_cmd_tx, mut fs_cmd_rx) = tokio_mpsc::unbounded_channel::<FsCmd>();
+        let file_tx_legacy = file_tx.clone();
         let (ev_tx, ev_rx) = mpsc::channel::<TunnelEvent>();
         let ws_url = launch.ws_url.clone();
         let audio_mute_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let audio_mute_bg = audio_mute_flag.clone();
+        let mic_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mic_bg = mic_flag.clone();
 
         let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<VideoFrame>(4);
         // Telemetry shared between the network task and the decoder thread.
@@ -347,6 +380,12 @@ impl RemoteSession {
             };
             stage("túnel cifrado listo, esperando la primera imagen");
             let audio_player = AudioPlayer::new();
+            // Voz: la del usuario remoto suena aparte del audio del equipo; el micrófono propio
+            // solo se abre cuando el técnico lo activa en la barra.
+            let voice_player = AudioPlayer::new();
+            let (voice_tx, mut voice_rx) = tokio_mpsc::channel::<DataPacket>(12);
+            let (voice_stop_tx, voice_stop_rx) = tokio::sync::watch::channel(false);
+            spawn_voice_capture_worker(voice_stop_rx, mic_bg, voice_tx);
 
             tel_transport.store(false, std::sync::atomic::Ordering::Relaxed);
                             let _ = ev_tx.send(TunnelEvent::TransportMode(false, "☁ Relay WSS".into()));
@@ -383,6 +422,16 @@ impl RemoteSession {
             let mut last_clip_text = read_clipboard_text().unwrap_or_default();
             let mut incoming_uploads: std::collections::HashMap<Uuid, (String, String, FileDropTarget, Vec<u8>)> =
                 std::collections::HashMap::new();
+            // Explorador v2: saludo con una acción que los hosts viejos ignoran; el host nuevo
+            // responde FsHello y recién ahí se usan los mensajes Fs*.
+            let (mut fs, mut fs_out, mut fs_ev) = FsEngine::new(FsRole::Viewer);
+            let _ = tunnel
+                .send_packet(&DataPacket::Control(ControlMessage::SessionAction {
+                    action: "fs2".into(),
+                    target_user: None,
+                    delay_secs: None,
+                }))
+                .await;
             let mut tick_n = 0u32;
             let mut last_vf_seq = 0u64;
             let mut last_kf_req = Instant::now() - Duration::from_secs(2);
@@ -400,6 +449,9 @@ impl RemoteSession {
                             tel_transport.store(false, std::sync::atomic::Ordering::Relaxed);
                             let _ = ev_tx.send(TunnelEvent::TransportMode(false, "☁ Relay WSS".into()));
                         }
+                    }
+                    Some(vp) = voice_rx.recv() => {
+                        let _ = send_adaptive_packet(&mut tunnel, &mut udp_ch, &vp).await;
                     }
                     Some((paths, target)) = file_rx.recv() => {
                         match tunnel.send_files_to_target(&paths, target).await {
@@ -423,7 +475,9 @@ impl RemoteSession {
                         if seq != last_clip_seq {
                             last_clip_seq = seq;
                             let files = read_clipboard_files();
-                            if !files.is_empty() {
+                            if !files.is_empty() && fs.peer_ready {
+                                fs.push(Uuid::new_v4(), files, agentdesk_protocol::FsDest::Clipboard, agentdesk_protocol::FsConflict::Overwrite);
+                            } else if !files.is_empty() {
                                 if let Ok(n) = tunnel.send_files_to_target(&files, FileDropTarget::Clipboard).await {
                                     if n > 0 {
                                         let _ = ev_tx.send(TunnelEvent::Clipboard(format!("{n} archivo(s) listos para pegar")));
@@ -436,6 +490,26 @@ impl RemoteSession {
                                 }
                             }
                         }
+                    }
+                    Some(cmd) = fs_cmd_rx.recv() => {
+                        match cmd {
+                            FsCmd::Request(op) => {
+                                fs.request(op);
+                            }
+                            FsCmd::Push { job, paths, dest, conflict } => fs.push(job, paths, dest, conflict),
+                            FsCmd::Pull { job, paths, local_dest, conflict } => fs.pull(job, paths, local_dest, conflict),
+                            FsCmd::Cancel(job) => fs.cancel(job),
+                            FsCmd::LegacyPush(paths) => {
+                                let _ = file_tx_legacy.send((paths, FileDropTarget::Desktop));
+                            }
+                        }
+                    }
+                    Some(ev) = fs_ev.recv() => {
+                        if let FsEvent::Finished { incoming: true, ok: true, dest: agentdesk_protocol::FsDest::Clipboard, top_level, .. } = &ev {
+                            let _ = write_clipboard_files(top_level);
+                            last_clip_seq = clipboard_sequence_number();
+                        }
+                        let _ = ev_tx.send(TunnelEvent::Fs(ev));
                     }
                     p2p_res = async {
                         match p2p_ep_rx.as_mut() {
@@ -501,6 +575,9 @@ impl RemoteSession {
                                     tel_queue_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 }
                                     }
+                                    DataPacket::Audio(ap) if is_voice_packet(&ap) => {
+                                        voice_player.push(ap);
+                                    }
                                     DataPacket::Audio(ap) => {
                                         audio_player
                                             .set_muted(audio_mute_bg.load(std::sync::atomic::Ordering::Relaxed));
@@ -551,10 +628,16 @@ impl RemoteSession {
                                     tel_queue_drops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 }
                             }
+                            Ok(DataPacket::Audio(ap)) if is_voice_packet(&ap) => {
+                                voice_player.push(ap);
+                            }
                             Ok(DataPacket::Audio(ap)) => {
                                 audio_player
                                     .set_muted(audio_mute_bg.load(std::sync::atomic::Ordering::Relaxed));
                                 audio_player.push(ap);
+                            }
+                            Ok(DataPacket::Control(ControlMessage::WhiteboardClear)) => {
+                                let _ = ev_tx.send(TunnelEvent::WhiteboardCleared);
                             }
                             Ok(DataPacket::Control(ControlMessage::CursorUpdate { x_norm, y_norm, visible, shape })) => {
                                 let _ = ev_tx.send(TunnelEvent::Cursor(x_norm, y_norm, visible, shape));
@@ -636,8 +719,11 @@ impl RemoteSession {
                             Ok(DataPacket::Control(ControlMessage::RebootPending { delay_secs, reason })) => {
                                 let _ = ev_tx.send(TunnelEvent::RebootPending(delay_secs, reason));
                             }
+                            Ok(DataPacket::Control(m)) if FsEngine::is_fs_message(&m) => {
+                                fs.handle(m);
+                            }
                             Ok(DataPacket::Control(ControlMessage::Terminate { reason })) => {
-                                let _ = ev_tx.send(TunnelEvent::Ended(reason));
+                                let _ = ev_tx.send(TunnelEvent::Terminated(reason));
                                 break;
                             }
                             Err(_) => {
@@ -647,8 +733,16 @@ impl RemoteSession {
                             _ => {}
                         }
                     }
+                    // Último: los bloques de archivo usan solo el hueco que dejan video y entrada.
+                    Some(fs_pkt) = fs_out.recv() => {
+                        if tunnel.send_packet(&fs_pkt).await.is_err() {
+                            let _ = ev_tx.send(TunnelEvent::Ended("Conexión cerrada".into()));
+                            break;
+                        }
+                    }
                 }
             }
+            let _ = voice_stop_tx.send(true);
             let _ = tunnel.close().await;
         });
 
@@ -666,26 +760,8 @@ impl RemoteSession {
         });
         let focus_handle = cx.focus_handle();
 
-        let entity_weak = cx.entity().downgrade();
-        window
-            .spawn(cx, async move |cx| loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(8))
-                    .await;
-                let keep_going = cx
-                    .update(|window, cx| {
-                        let Some(entity) = entity_weak.upgrade() else {
-                            return false;
-                        };
-                        entity.update(cx, |this, cx| this.drain_events(window, cx));
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            })
-            .detach();
+        // El bucle de eventos lo corre la ventana de pestañas que muestra esta sesión
+        // (session_tabs.rs), así la sesión puede pasar de una ventana a otra.
 
         let initial_side = match launch.initial_panel.as_deref() {
             Some("resources") => SidePanel::Resources,
@@ -699,6 +775,7 @@ impl RemoteSession {
 
         Self {
             session_id: launch.session_id,
+            closed: false,
             label: launch.label.into(),
             allow_control: launch.allow_control,
             server_url: launch.server_url,
@@ -707,6 +784,11 @@ impl RemoteSession {
             dark: launch.dark,
             out_tx,
             file_tx,
+            fs_cmd_tx,
+            fs_ready: None,
+            fs_book: TransferBook::default(),
+            files_win: None,
+            files_view: None,
             rx: ev_rx,
             on_ended: launch.on_ended,
             current_frame: None,
@@ -727,6 +809,8 @@ impl RemoteSession {
             active_monitor: 0,
             audio_enabled: true,
             audio_mute_flag,
+            mic_on: false,
+            mic_flag,
             codec_pref: VideoCodecPreference::Auto,
             active_codec_label: "Auto".into(),
             active_codec_hw: false,
@@ -748,21 +832,24 @@ impl RemoteSession {
             side_panel: initial_side,
             confirm_reboot: false,
             users_popup: initial_users,
+            copilot: None,
             ai_summary_open: false,
             ai_summary_busy: false,
             ai_summary_text: String::new(),
             chat_log: Vec::new(),
+            chat_unread: 0,
+            chat_attention_until: None,
             chat_input,
             file_path_input,
             file_status: String::new(),
             status_line: "Negociando túnel E2EE Noise_XX…".into(),
-            opened_at: Instant::now(),
             viewport_bounds: Rc::new(Cell::new(Bounds::default())),
             focus_handle,
             last_mouse_norm: (0.0, 0.0),
             manual_disconnect: false,
             terminate_sent: false,
             notified_end: false,
+            close_file_browser: false,
             ui: ToolbarUi::new(launch.allow_control),
         }
     }
@@ -771,7 +858,7 @@ impl RemoteSession {
         if self.dark { DARK } else { LIGHT }
     }
 
-    fn drain_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn drain_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut latest_frame: Option<(u32, u32, Vec<u8>, f32)> = None;
         let mut changed = false;
 
@@ -797,6 +884,19 @@ impl RemoteSession {
                     if sender == "AgentDesk" {
                         self.status_line = text.clone();
                         self.ui.last_activity = Instant::now();
+                    } else {
+                        // Mensaje del usuario remoto: mostrar la barra, el aviso y
+                        // el badge; si la ventana no está al frente, hacerla titilar.
+                        if self.side_panel != SidePanel::Chat {
+                            self.chat_unread += 1;
+                        }
+                        let preview: String = text.chars().take(90).collect();
+                        self.status_line = format!("💬 {sender}: {preview}");
+                        self.ui.last_activity = Instant::now();
+                        self.chat_attention_until = Some(Instant::now() + Duration::from_secs(10));
+                        if !window.is_window_active() {
+                            flash_window(window);
+                        }
                     }
                     self.chat_log.push(format!("{sender}: {text}"));
                 }
@@ -806,6 +906,15 @@ impl RemoteSession {
                 }
                 TunnelEvent::Clipboard(txt) => {
                     self.status_line = format!("Portapapeles recibido ({} chars)", txt.len());
+                }
+                TunnelEvent::Fs(ev) => {
+                    if matches!(ev, FsEvent::Hello(_)) {
+                        self.fs_ready = Some(true);
+                    }
+                    self.fs_book.apply(&ev);
+                    if let Some(view) = self.files_view.as_ref().and_then(|w| w.upgrade()) {
+                        view.update(cx, |b, cx| b.on_fs_event(&ev, cx));
+                    }
                 }
                 TunnelEvent::FileAck(msg) => {
                     self.file_status = msg.clone();
@@ -847,6 +956,10 @@ impl RemoteSession {
                     self.print_status = format!("{prefix}{message}");
                     self.status_line = self.print_status.clone();
                 }
+                TunnelEvent::WhiteboardCleared => {
+                    self.wb_strokes.clear();
+                    self.wb_drawing = None;
+                }
                 TunnelEvent::Stage(text) => {
                     if self.status_line.starts_with("Negociando") {
                         self.status_line = text;
@@ -864,6 +977,13 @@ impl RemoteSession {
                         });
                     }
                 }
+                TunnelEvent::Terminated(reason) => {
+                    self.status_line = format!("Sesión finalizada: {reason}");
+                    if !self.manual_disconnect && !self.notified_end {
+                        self.notified_end = true;
+                        let _ = self.on_ended.send(ViewerEndedNotice { reason, reboot_pending: false, target: None });
+                    }
+                }
             }
         }
 
@@ -872,10 +992,8 @@ impl RemoteSession {
             self.frame_dims = (w, h);
             self.last_bgra_frame = Some((w, h, bgra.clone()));
             if self.status_line.starts_with("Negociando") {
-                self.status_line = format!(
-                    "Sesión E2EE activa · primera imagen en {:.1} s",
-                    self.opened_at.elapsed().as_secs_f32()
-                );
+                // Sin cartel "Sesión E2EE activa": la imagen ya lo dice.
+                self.status_line.clear();
             }
             if let Some(buf) = image::RgbaImage::from_raw(w, h, bgra) {
                 let next_img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
@@ -898,8 +1016,41 @@ impl RemoteSession {
     /// the view being dropped): tells the host and the server, and tells the main window so its
     /// "sesiones abiertas" count goes down. Before this, closing the window left the tunnel
     /// streaming and the session listed as connected.
+    /// A qué equipo está conectada esta sesión (para no abrir dos al mismo).
+    pub fn target_ref(&self) -> Option<&ReconnectTarget> {
+        self.target.as_ref()
+    }
+
+    /// Sigue abierta y sin cortarse (las que terminaron se pueden reemplazar).
+    pub fn is_active(&self) -> bool {
+        !self.closed && !self.notified_end
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn label(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    /// Con imagen y sin cortarse.
+    pub fn is_live(&self) -> bool {
+        self.current_frame.is_some() && !self.notified_end
+    }
+
+    pub fn unread_chat(&self) -> usize {
+        self.chat_unread
+    }
+
+    pub fn palette_pub(&self) -> Palette {
+        self.palette()
+    }
+
     pub fn finish_session(&mut self, reboot_arm: bool) {
+        self.closed = true;
         self.manual_disconnect = true;
+        self.close_file_browser = true;
         if !self.notified_end {
             self.notified_end = true;
             let _ = self.on_ended.send(ViewerEndedNotice {
@@ -937,9 +1088,9 @@ impl RemoteSession {
         }
     }
 
-    fn terminate_and_close(&mut self, reboot_arm: bool, window: &mut Window) {
+    fn terminate_and_close(&mut self, reboot_arm: bool, _window: &mut Window) {
+        // La pestaña se cierra sola (y la ventana si era la última).
         self.finish_session(reboot_arm);
-        window.remove_window();
     }
 
     fn send_file(&mut self, cx: &mut Context<Self>) {
@@ -1182,6 +1333,7 @@ impl RemoteSession {
                             chat_session_id: None,
                             model: None,
                             reasoning_effort: None,
+                            diagnostic_kind: None,
                         })
                         .send()
                         .ok()?;
@@ -1272,6 +1424,13 @@ impl Render for RemoteSession {
         let toolbar = self.render_floating_toolbar(p, cx);
         let popover = self.render_toolbar_popover(p, cx);
         let toast = self.render_status_toast(p);
+        let transfer_toast = self.render_transfer_toast(p, cx);
+        if self.close_file_browser {
+            self.close_file_browser = false;
+            if let Some(h) = self.files_win.take() {
+                let _ = h.update(cx, |_, window, _| window.remove_window());
+            }
+        }
 
         div()
             .flex()
@@ -1281,14 +1440,14 @@ impl Render for RemoteSession {
             .bg(rgb(0x090B0E))
             .text_color(rgb(p.text))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                // La barra ya no aparece sola al acercar el mouse arriba (tapaba la
+                // pantalla remota): se abre con la pestaña. Mientras está abierta y el
+                // mouse anda por la barra, no se esconde.
                 let y: f32 = ev.position.y.into();
-                if y < 72.0 {
-                    let was_hidden = !this.toolbar_visible();
+                if y < 56.0 && this.toolbar_visible() && !this.ui.pinned {
                     this.ui.last_activity = Instant::now();
-                    if was_hidden {
-                        cx.notify();
-                    }
                 }
+                let _ = cx;
             }))
             .child(
                 div()
@@ -1674,6 +1833,7 @@ impl Render for RemoteSession {
                 )
             })
             .when_some(toast, |this, t| this.child(t))
+            .when_some(transfer_toast, |this, t| this.child(t))
             .when(popover.is_some(), |this| {
                 this.child(
                     div()
@@ -1700,6 +1860,31 @@ impl Render for RemoteSession {
             .when(self.ai_summary_open, |this| {
                 this.child(self.render_ai_summary_popover(p, cx))
             })
+            .when_some(self.copilot.clone(), |this, c| this.child(c))
+    }
+}
+
+impl RemoteSession {
+    /// Abre o cierra el copiloto IA flotante de esta sesión.
+    fn toggle_copilot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(c) = &self.copilot {
+            c.update(cx, |c, cx| c.toggle(cx));
+            cx.notify();
+            return;
+        }
+        let target = match &self.target {
+            Some(ReconnectTarget::Managed { device_id, .. }) => crate::ai_copilot::CopilotTarget::Device(*device_id),
+            Some(ReconnectTarget::Direct { connection_id, .. }) => {
+                crate::ai_copilot::CopilotTarget::ConnectionId(connection_id.clone())
+            }
+            None => crate::ai_copilot::CopilotTarget::ConnectionId(String::new()),
+        };
+        let (server, token, label, dark) =
+            (self.server_url.clone(), self.auth_token.clone(), self.label.to_string(), self.dark);
+        self.copilot = Some(cx.new(|cx| {
+            crate::ai_copilot::Copilot::new(server, token, target, label, false, dark, window, cx)
+        }));
+        cx.notify();
     }
 }
 
@@ -2397,8 +2582,14 @@ impl RemoteSession {
 impl RemoteSession {
     fn toolbar_visible(&self) -> bool {
         self.ui.pop.is_some()
+            || self.ui.pinned
             || self.current_frame.is_none()
             || self.ui.last_activity.elapsed() < Duration::from_millis(2500)
+            || self.chat_attention_active()
+    }
+
+    fn chat_attention_active(&self) -> bool {
+        self.chat_attention_until.is_some_and(|t| Instant::now() < t)
     }
 
     fn apply_quality_preset(&mut self, preset: u8) {
@@ -2428,6 +2619,10 @@ impl RemoteSession {
 
     fn toggle_side(&mut self, panel: SidePanel) {
         self.ui.pop = None;
+        if panel == SidePanel::Chat {
+            self.chat_unread = 0;
+            self.chat_attention_until = None;
+        }
         self.side_panel = if self.side_panel == panel {
             SidePanel::None
         } else {
@@ -2656,7 +2851,7 @@ impl RemoteSession {
         Some(
             div()
                 .absolute()
-                .top(px(60.))
+                .top(px(52.))
                 .left_0()
                 .right_0()
                 .flex()
@@ -2671,13 +2866,44 @@ impl RemoteSession {
         use gpui_kit::component::Icon;
 
         if !self.toolbar_visible() {
-            // Asa mínima: acercar el mouse al borde superior vuelve a mostrar la barra.
-            return div().absolute().top(px(6.)).left_0().right_0().flex().justify_center().child(
+            // Minimizada: pestañita pegada al borde superior; un clic despliega la barra.
+            let unread = self.chat_unread;
+            return div().absolute().top_0().left_0().right_0().flex().justify_center().child(
                 div()
-                    .w(px(56.))
-                    .h(px(5.))
-                    .rounded_full()
-                    .bg(rgba(0xFFFFFF55)),
+                    .id("toolbar-tab")
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .w(px(64.))
+                    .h(px(18.))
+                    .rounded_b(px(9.))
+                    .bg(rgb(p.accent))
+                    .text_color(rgb(0xFFFFFF))
+                    .shadow_md()
+                    .cursor_pointer()
+                    .hover(|s| s.h(px(22.)))
+                    .tooltip(tip("Mostrar la barra de herramientas"))
+                    .child(Icon::new(IconName::ChevronDown).size(px(14.)))
+                    .when(unread > 0, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(2.))
+                                .right(px(-6.))
+                                .size(px(9.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgb(0xFFFFFF))
+                                .bg(rgb(0xEF4444)),
+                        )
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ui.last_activity = Instant::now();
+                        cx.notify();
+                    })),
             );
         }
 
@@ -2714,8 +2940,9 @@ impl RemoteSession {
             .items_center()
             .gap_1()
             .p(px(5.))
-            .rounded(px(14.))
+            .rounded_b(px(14.))
             .border_1()
+            .border_t_0()
             .border_color(rgb(p.border))
             .bg(rgba((p.panel << 8) | 0xEB))
             .shadow_lg()
@@ -2796,20 +3023,40 @@ impl RemoteSession {
             )
             .child(vsep(p))
             .child(
-                side_btn("tb-files", IconName::FolderUp, "Archivos", SidePanel::Files).on_click(cx.listener(
+                side_btn("tb-files", IconName::FolderUp, "Explorador de archivos", SidePanel::Files).on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.toggle_side(SidePanel::Files);
+                        this.open_file_browser(cx);
                         cx.notify();
                     },
                 )),
             )
             .child(
-                side_btn("tb-chat", IconName::MessageSquare, "Chat", SidePanel::Chat).on_click(cx.listener(
-                    |this, _, _, cx| {
+                side_btn("tb-chat", IconName::MessageSquare, "Chat", SidePanel::Chat)
+                    .relative()
+                    .when(self.chat_unread > 0, |b| {
+                        b.child(
+                            div()
+                                .absolute()
+                                .top(px(1.))
+                                .right(px(1.))
+                                .min_w(px(15.))
+                                .h(px(15.))
+                                .px(px(3.))
+                                .rounded_full()
+                                .bg(rgb(0xEF4444))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(9.))
+                                .font_semibold()
+                                .text_color(rgb(0xFFFFFF))
+                                .child(self.chat_unread.min(99).to_string()),
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_side(SidePanel::Chat);
                         cx.notify();
-                    },
-                )),
+                    })),
             )
             .child(
                 icon_btn("tb-wb", IconName::PenTool, "Pizarra", self.whiteboard_active, p).on_click(cx.listener(
@@ -2841,6 +3088,32 @@ impl RemoteSession {
                 })),
             )
             .child(
+                icon_btn(
+                    "tb-mic",
+                    if self.mic_on { IconName::Mic } else { IconName::MicOff },
+                    if self.mic_on { "Cerrar micrófono" } else { "Hablar (abrir micrófono)" },
+                    self.mic_on,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ui.pop = None;
+                    this.mic_on = !this.mic_on;
+                    this.mic_flag.store(this.mic_on, std::sync::atomic::Ordering::Relaxed);
+                    this.send_control(ControlMessage::SessionAction {
+                        action: if this.mic_on { "voice_on" } else { "voice_off" }.into(),
+                        target_user: None,
+                        delay_secs: None,
+                    });
+                    this.status_line = if this.mic_on {
+                        "Micrófono abierto: el usuario te escucha (mejor con auriculares)".into()
+                    } else {
+                        "Micrófono cerrado".into()
+                    };
+                    this.ui.last_activity = Instant::now();
+                    cx.notify();
+                })),
+            )
+            .child(
                 side_btn("tb-res", IconName::Cpu, "Recursos del equipo", SidePanel::Resources).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.toggle_side(SidePanel::Resources);
@@ -2850,13 +3123,18 @@ impl RemoteSession {
             )
             .child(vsep(p))
             .child(
-                icon_btn("tb-ai", IconName::Sparkles, "Resumen de sesión con IA", self.ai_summary_open, p).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.ui.pop = None;
-                        this.ai_summary_open = !this.ai_summary_open;
-                        cx.notify();
-                    }),
-                ),
+                icon_btn(
+                    "tb-ai",
+                    IconName::Bot,
+                    "Copiloto IA: pregunta, mira la pantalla y ejecuta en este equipo",
+                    self.copilot.as_ref().is_some_and(|c| c.read(cx).visible),
+                    p,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.ui.pop = None;
+                    this.ai_summary_open = false;
+                    this.toggle_copilot(window, cx);
+                })),
             )
             .child(
                 pop_btn("tb-more", IconName::Ellipsis, "Más: bloquear, reiniciar, imprimir, captura", "more").on_click(
@@ -2867,6 +3145,31 @@ impl RemoteSession {
                 ),
             )
             .child(vsep(p))
+            .child(
+                icon_btn(
+                    "tb-pin",
+                    if self.ui.pinned { IconName::PinOff } else { IconName::Pin },
+                    if self.ui.pinned { "Desfijar la barra" } else { "Fijar la barra" },
+                    self.ui.pinned,
+                    p,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ui.pinned = !this.ui.pinned;
+                    this.ui.last_activity = Instant::now();
+                    cx.notify();
+                })),
+            )
+            .child(
+                icon_btn("tb-min", IconName::ChevronUp, "Minimizar la barra", false, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.ui.pinned = false;
+                        this.ui.pop = None;
+                        this.chat_attention_until = None;
+                        this.ui.last_activity = Instant::now() - Duration::from_secs(10);
+                        cx.notify();
+                    },
+                )),
+            )
             .child(
                 div()
                     .id("end-session")
@@ -2890,7 +3193,7 @@ impl RemoteSession {
 
         div()
             .absolute()
-            .top(px(12.))
+            .top_0()
             .left_0()
             .right_0()
             .flex()
@@ -2898,12 +3201,157 @@ impl RemoteSession {
             .child(bar)
     }
 
+    /// Abre (o trae al frente) la ventana del explorador de dos paneles.
+    fn open_file_browser(&mut self, cx: &mut Context<Self>) {
+        if let Some(h) = self.files_win.as_ref() {
+            if h.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                return;
+            }
+        }
+        let (dark, label, cmd, ready, book) = (
+            self.dark,
+            self.label.to_string(),
+            self.fs_cmd_tx.clone(),
+            self.fs_ready,
+            self.fs_book.clone(),
+        );
+        let title = format!("Archivos · {label} — AgentDesk");
+        let handle = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: point(px(160.), px(110.)),
+                    size: size(px(1180.), px(720.)),
+                })),
+                titlebar: Some(TitlebarOptions { title: Some(title.into()), ..Default::default() }),
+                ..Default::default()
+            },
+            move |window, cx| cx.new(|cx| FileBrowser::new(dark, label, cmd, ready, book, window, cx)),
+        );
+        if let Ok(h) = handle {
+            self.files_view = h.update(cx, |_, _, cx| cx.entity().downgrade()).ok();
+            self.files_win = Some(h);
+        }
+    }
+
+    /// Ventana del explorador abierta (las copias se ven ahí y no hace falta el aviso).
+    fn file_browser_open(&self, cx: &mut App) -> bool {
+        self.files_view.as_ref().is_some_and(|w| w.upgrade().is_some())
+            && self.files_win.as_ref().is_some_and(|h| h.update(cx, |_, _, _| ()).is_ok())
+    }
+
+    /// Aviso de progreso abajo a la derecha (junto a la bandeja cuando el visor está maximizado),
+    /// como el "Recibiendo portapapeles - 58%": copias del portapapeles siempre, y las del
+    /// explorador cuando su ventana está cerrada.
+    fn render_transfer_toast(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        use gpui_kit::assets::IconName;
+        use gpui_kit::component::Icon;
+        let browser_open = self.file_browser_open(cx);
+        let items: Vec<_> = self
+            .fs_book
+            .items
+            .iter()
+            .filter(|t| t.clipboard || !browser_open)
+            .filter(|t| t.finished_at.map_or(true, |at| at.elapsed() < Duration::from_secs(4)))
+            .take(3)
+            .cloned()
+            .collect();
+        if items.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .absolute()
+                .right(px(14.))
+                .bottom(px(16.))
+                .w(px(320.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(items.into_iter().enumerate().map(|(i, t)| {
+                    let running = t.state == TransferState::Running;
+                    let pct = t.pct();
+                    let verb = if t.incoming { "Recibiendo" } else { "Enviando" };
+                    let title = match (&t.state, t.clipboard) {
+                        (TransferState::Running, true) => format!("{verb} portapapeles · {pct:.0}%"),
+                        (TransferState::Running, false) => format!("{verb} {} · {pct:.0}%", t.label),
+                        (TransferState::Done(_), true) => "Portapapeles listo para pegar".to_string(),
+                        (TransferState::Done(_), false) => format!("{} copiado", t.label),
+                        (TransferState::Failed(_), _) => "No se pudo copiar".to_string(),
+                    };
+                    let (icon, color) = match &t.state {
+                        TransferState::Running => (IconName::ClipboardCopy, p.accent),
+                        TransferState::Done(_) => (IconName::CircleCheck, p.success),
+                        TransferState::Failed(_) => (IconName::CircleX, p.danger),
+                    };
+                    let icon = if running && !t.clipboard {
+                        if t.incoming { IconName::Download } else { IconName::Upload }
+                    } else {
+                        icon
+                    };
+                    let sub = if running && !t.current.is_empty() { format!("{} · {}", t.current, t.detail()) } else { t.detail() };
+                    let job = t.job;
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgba((p.panel << 8) | 0xF2))
+                        .shadow_lg()
+                        .child(Icon::new(icon).size(px(18.)).text_color(rgb(color)))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(5.))
+                                .child(div().text_xs().font_semibold().text_color(rgb(p.text)).truncate().child(title))
+                                .when(running, |d| d.child(progress_bar(pct, p.accent, p)))
+                                .child(div().text_xs().text_color(rgb(p.muted)).truncate().child(sub)),
+                        )
+                        .when(running, |d| {
+                            d.child(
+                                div()
+                                    .id(("tt-cancel", i))
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(24.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .text_color(rgb(p.muted))
+                                    .hover(|s| s.bg(rgb(p.raised)).text_color(rgb(p.text)))
+                                    .child(Icon::new(IconName::X).size(px(14.)))
+                                    .tooltip(crate::ui::tip("Cancelar"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let _ = this.fs_cmd_tx.send(FsCmd::Cancel(job));
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                })),
+        )
+    }
+
     /// Aviso pequeño abajo a la izquierda (transferencias y estado).
+    /// Aviso corto sobre la imagen (mismo toast que los avisos del equipo remoto).
+    pub fn show_notice(&mut self, text: String) {
+        self.status_line = text;
+        self.ui.last_activity = Instant::now();
+    }
+
     fn render_status_toast(&self, p: Palette) -> Option<Div> {
         use gpui_kit::assets::IconName;
         use gpui_kit::component::Icon;
         let (icon, text) = if !self.file_status.is_empty() && self.side_panel != SidePanel::Files {
             (IconName::FileArchive, self.file_status.clone())
+        } else if self.chat_attention_active() && !self.status_line.is_empty() {
+            (IconName::MessageSquare, self.status_line.clone())
         } else if self.current_frame.is_some() && !self.status_line.is_empty() && self.ui.last_activity.elapsed() < Duration::from_secs(6) {
             (IconName::Info, self.status_line.clone())
         } else {
@@ -2938,3 +3386,26 @@ impl Drop for RemoteSession {
         self.finish_session(false);
     }
 }
+
+/// Hace titilar la ventana del visor en la barra de tareas (mensaje entrante).
+#[cfg(windows)]
+fn flash_window(window: &mut Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{FlashWindowEx, FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
+    let info = FLASHWINFO {
+        cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd: HWND(h.hwnd.get() as *mut _),
+        dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+        uCount: 0,
+        dwTimeout: 0,
+    };
+    unsafe {
+        let _ = FlashWindowEx(&info);
+    }
+}
+
+#[cfg(not(windows))]
+fn flash_window(_window: &mut Window) {}

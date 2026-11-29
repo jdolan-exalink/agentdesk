@@ -7,6 +7,8 @@ use agentdesk_capture::{
     encode_frame, enumerate_printers, print_file_to_printer, spawn_audio_capture_worker,
     spawn_capture_worker, AbrController, ScreenCapturer, WhiteboardOverlay,
 };
+use agentdesk_capture::{is_voice_packet, spawn_voice_capture_worker, AudioPlayer};
+use crate::session_panel::PanelCommand;
 use agentdesk_identity::DeviceIdentity;
 use agentdesk_protocol::{
     AgentToServerMessage, ControlMessage, DataPacket, FileDropTarget, FrameEncoding,
@@ -42,6 +44,10 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn desktop_identity_path() -> PathBuf {
+    // El servicio usa la identidad de la máquina (ProgramData): un solo ID por equipo.
+    if crate::winsvc::in_service() {
+        return crate::winsvc::service_identity_path();
+    }
     let base = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
@@ -83,13 +89,15 @@ pub enum HostEvent {
         caller_name: String,
         allow_control: bool,
         stop_tx: watch::Sender<bool>,
-        chat_tx: mpsc::UnboundedSender<String>,
+        chat_tx: mpsc::UnboundedSender<PanelCommand>,
     },
     IncomingChat {
         sender: String,
         text: String,
     },
     IncomingToast(String),
+    /// El técnico abrió (true) o cerró su micrófono.
+    RemoteVoice(bool),
     IncomingEnded,
 }
 
@@ -160,6 +168,7 @@ pub fn start_embedded_host(
                     mac_addresses,
                     lan_ips,
                     signed_at_ms,
+                    client_kind: Some("desktop".into()),
                     signature,
                 })
                 .send()
@@ -228,6 +237,9 @@ pub fn start_embedded_host(
 
             let (mut ws_tx, mut ws_rx) = ws_stream.split();
             let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<AgentToServerMessage>();
+            // Política de tareas automáticas (0.2.0+).
+            let task_dir: Option<std::path::PathBuf> = crate::config::DesktopConfig::config_path().parent().map(|p| p.to_path_buf());
+            let _ = ctrl_tx.send(agentdesk_rmm::tasks::policy_report(task_dir.as_deref()));
 
             let writer = tokio::spawn(async move {
                 while let Some(msg) = ctrl_rx.recv().await {
@@ -256,6 +268,7 @@ pub fn start_embedded_host(
                         private_mem_mb: current_process_private_mb(),
                         mac_addresses,
                         lan_ips,
+                        idle_secs: agentdesk_capture::hostdiag::user_idle_secs(),
                     });
                     for (role, lines) in agentdesk_protocol::telemetry::drain_for_server() {
                         let _ = hb_tx.send(AgentToServerMessage::Telemetry { role, lines });
@@ -299,7 +312,7 @@ pub fn start_embedded_host(
                                     let _ = prev_stop.send(true);
                                 }
                                 let (sess_stop_tx, sess_stop_rx) = watch::channel(false);
-                                let (chat_tx, chat_rx) = mpsc::unbounded_channel::<String>();
+                                let (chat_tx, chat_rx) = mpsc::unbounded_channel::<PanelCommand>();
                                 active_incoming = Some((session_id, sess_stop_tx.clone()));
                                 let _ = tx.send(HostEvent::IncomingStarted {
                                     caller_name: technician_name.clone(),
@@ -314,8 +327,10 @@ pub fn start_embedded_host(
                                 let local_label = host_name.clone();
                                 let (rot_http, rot_server, rot_id, rot_tok) =
                                     (http.clone(), server.clone(), reg.device_id, reg.device_token.clone());
+                                let caller = technician_name.clone();
                                 tokio::spawn(async move {
-                                    let _ = run_incoming_host_session(
+                                    let _ = crate::winsvc::run_session(
+                                        caller,
                                         relay_url,
                                         allow_control,
                                         local_label,
@@ -365,6 +380,23 @@ pub fn start_embedded_host(
                                     });
                                 });
                             }
+                            ServerToAgentMessage::RunTask { request_id, payload, signature, chain, params, timeout_secs } => {
+                                let tx_rep = ctrl_tx.clone();
+                                let dir = task_dir.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let _ = tx_rep.send(agentdesk_rmm::tasks::handle_run_task(
+                                        dir.as_deref(),
+                                        request_id,
+                                        &payload,
+                                        signature.as_ref(),
+                                        &chain,
+                                        &params,
+                                        timeout_secs,
+                                    ));
+                                });
+                            }
+                            // Túneles SSH: solo los usa el agente de servidores Linux.
+                            ServerToAgentMessage::OpenTunnel { .. } => {}
                             ServerToAgentMessage::SendWakeOnLan { request_id, mac_addresses, broadcast_ips } => {
                                 let tx_rep = ctrl_tx.clone();
                                 tokio::task::spawn_blocking(move || {
@@ -485,7 +517,11 @@ fn run_local_diagnostic(
         "metrics" => (true, agentdesk_rmm::collect_metrics(), None, None),
         "resources" => (true, agentdesk_rmm::collect_hardware_resources(), None, None),
         "services" => (true, agentdesk_rmm::collect_services(), None, None),
+        "services_full" => (true, agentdesk_rmm::collect_services_full(), None, None),
+        "software" => (true, agentdesk_rmm::collect_software(), None, None),
         "events" => (true, agentdesk_rmm::collect_recent_events(), None, None),
+        "logs" => (true, agentdesk_rmm::collect_logs(), None, None),
+        "health" => (true, agentdesk_rmm::collect_health(), None, None),
         "screenshot" => {
             let mut cap = WindowsCapturer::new();
             match cap
@@ -523,13 +559,13 @@ struct PendingHostUpload {
     data: Vec<u8>,
 }
 
-async fn run_incoming_host_session(
+pub(crate) async fn run_incoming_host_session(
     relay_url: String,
     allow_control: bool,
     local_label: String,
     host_ev_tx: Sender<HostEvent>,
     mut stop_rx: watch::Receiver<bool>,
-    mut chat_rx: mpsc::UnboundedReceiver<String>,
+    mut chat_rx: mpsc::UnboundedReceiver<PanelCommand>,
 ) -> anyhow::Result<()> {
     let t_sess = std::time::Instant::now();
     agentdesk_protocol::telemetry::tlog("host", "incoming session: connecting to relay");
@@ -556,7 +592,7 @@ async fn run_incoming_host_session(
 
     let (pkt_tx, mut pkt_rx) = mpsc::channel::<DataPacket>(2);
     let (cursor_tx, mut cursor_rx) = mpsc::channel::<DataPacket>(4);
-    let (audio_tx, mut audio_rx) = mpsc::channel::<DataPacket>(6);
+    let (audio_tx, mut audio_rx) = mpsc::channel::<DataPacket>(12);
     let abr = std::sync::Arc::new(std::sync::Mutex::new(AbrController::new()));
     let monitor_idx = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let keyframe_req = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -572,9 +608,21 @@ async fn run_incoming_host_session(
         pkt_tx,
         cursor_tx,
     );
+    // Voz: el micrófono local lo abre el panel; la voz del técnico va a su propio reproductor.
+    let mic_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    spawn_voice_capture_worker(stop_rx.clone(), mic_enabled.clone(), audio_tx.clone());
     spawn_audio_capture_worker(stop_rx.clone(), audio_enabled.clone(), audio_tx);
+    let mut voice_player: Option<AudioPlayer> = None;
+    let mut last_voice_rx: Option<std::time::Instant> = None;
+    // Audio del equipo pedido por el visor; se silencia mientras hay voz para no hacer eco.
+    let mut audio_wanted = true;
+    // "Pausar control" del panel: el técnico sigue viendo pero no mueve mouse ni teclado.
+    let mut control_paused = false;
 
     let whiteboard = WhiteboardOverlay::new();
+    // Flecha del técnico sobre la pantalla (opción del panel).
+    let remote_pointer = agentdesk_capture::RemotePointer::new();
+    let mut show_pointer = false;
     let mut injector = agentdesk_capture::RemoteInputInjector::new();
     if let Some(text) = injector.startup_notice() {
         let _ = tunnel
@@ -602,6 +650,9 @@ async fn run_incoming_host_session(
     let mut clip_tick = tokio::time::interval(Duration::from_millis(250));
     let mut last_clip_seq = clipboard_sequence_number();
     let mut last_clip_text = read_clipboard_text().unwrap_or_default();
+    // Explorador de archivos v2: solo se activa si el visor saluda con "fs2".
+    let (mut fs, mut fs_out, mut fs_ev) =
+        agentdesk_transport::fs::FsEngine::new(agentdesk_transport::fs::FsRole::Host { allow: allow_control });
 
     loop {
         tokio::select! {
@@ -614,18 +665,58 @@ async fn run_incoming_host_session(
                     break;
                 }
             }
-            Some(chat_msg) = chat_rx.recv() => {
-                let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::Chat {
-                    sender: local_label.clone(),
-                    text: chat_msg,
-                })).await;
+            Some(cmd) = chat_rx.recv() => {
+                let notice = |text: &str| DataPacket::Control(ControlMessage::Chat { sender: "AgentDesk".into(), text: text.into() });
+                match cmd {
+                    PanelCommand::Chat(chat_msg) => {
+                        let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::Chat {
+                            sender: local_label.clone(),
+                            text: chat_msg,
+                        })).await;
+                    }
+                    PanelCommand::Mic(on) => {
+                        mic_enabled.store(on, std::sync::atomic::Ordering::Relaxed);
+                        let _ = tunnel.send_packet(&notice(if on {
+                            "El usuario abrió su micrófono: ya te puede hablar."
+                        } else {
+                            "El usuario cerró su micrófono."
+                        })).await;
+                    }
+                    PanelCommand::Draw(on) => {
+                        whiteboard.set_local_draw(on);
+                        if on {
+                            let _ = tunnel.send_packet(&notice("El usuario está dibujando en su pantalla (trazos naranjas).")).await;
+                        }
+                    }
+                    PanelCommand::ClearBoard => {
+                        whiteboard.clear();
+                        let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::WhiteboardClear)).await;
+                    }
+                    PanelCommand::ShowPointer(on) => {
+                        show_pointer = on;
+                        if !on {
+                            remote_pointer.hide();
+                        }
+                    }
+                    PanelCommand::PauseControl(paused) => {
+                        control_paused = paused;
+                        let _ = tunnel.send_packet(&notice(if paused {
+                            "El usuario pausó tu control: seguís viendo la pantalla."
+                        } else {
+                            "El usuario te devolvió el control."
+                        })).await;
+                    }
+                }
             }
             _ = clip_tick.tick() => {
                 let seq = clipboard_sequence_number();
                 if seq != last_clip_seq {
                     last_clip_seq = seq;
                     let files = read_clipboard_files();
-                    if !files.is_empty() {
+                    if !files.is_empty() && fs.peer_ready && allow_control {
+                        // Copia en streaming con progreso en el visor, sin límite de 64 MB.
+                        fs.push(Uuid::new_v4(), files, agentdesk_protocol::FsDest::Clipboard, agentdesk_protocol::FsConflict::Overwrite);
+                    } else if !files.is_empty() {
                         if let Ok(n) = tunnel.send_files_to_target(&files, FileDropTarget::Clipboard).await {
                             if n > 0 {
                                 let _ = host_ev_tx.send(HostEvent::IncomingToast(format!("Archivo(s) copiados al portapapeles remoto ({n})")));
@@ -687,8 +778,13 @@ async fn run_incoming_host_session(
                     last_peer_rx = std::time::Instant::now();
                     if let Some(pkt) = udp_ch.as_mut().and_then(|c| c.try_feed_datagram(&udp_buf[..n])) {
                         match pkt {
+                            DataPacket::Audio(ap) if is_voice_packet(&ap) => {
+                                last_voice_rx = Some(std::time::Instant::now());
+                                voice_player.get_or_insert_with(AudioPlayer::new).push(ap);
+                            }
                             DataPacket::Input(ev) => {
-                                if allow_control {
+                                if show_pointer { if let agentdesk_protocol::InputEvent::MouseMoveNorm { x, y } = &ev { remote_pointer.move_to(*x, *y); } }
+                                if allow_control && !control_paused {
                                     if let Some(text) = injector.inject(&ev) {
                                         let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::Chat { sender: "AgentDesk".into(), text })).await;
                                     }
@@ -706,6 +802,10 @@ async fn run_incoming_host_session(
                 }
             }
             _ = ka_tick.tick() => {
+                // Con voz activa no se manda el audio del equipo: llevaría la voz del técnico de vuelta (eco).
+                let voice_active = mic_enabled.load(std::sync::atomic::Ordering::Relaxed)
+                    || last_voice_rx.is_some_and(|t| t.elapsed() < Duration::from_secs(3));
+                audio_enabled.store(audio_wanted && !voice_active, std::sync::atomic::Ordering::Relaxed);
                 if last_peer_rx.elapsed() > std::time::Duration::from_secs(30) {
                     agentdesk_capture::hostdiag::log("session ended: no packets from the viewer for 30 s");
                     break;
@@ -734,8 +834,13 @@ async fn run_incoming_host_session(
             incoming = tunnel.recv_packet() => {
                 last_peer_rx = std::time::Instant::now();
                 match incoming {
+                    Ok(DataPacket::Audio(ap)) if is_voice_packet(&ap) => {
+                        last_voice_rx = Some(std::time::Instant::now());
+                        voice_player.get_or_insert_with(AudioPlayer::new).push(ap);
+                    }
                     Ok(DataPacket::Input(ev)) => {
-                        if allow_control {
+                        if show_pointer { if let agentdesk_protocol::InputEvent::MouseMoveNorm { x, y } = &ev { remote_pointer.move_to(*x, *y); } }
+                        if allow_control && !control_paused {
                             if let Some(text) = injector.inject(&ev) {
                                 let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::Chat { sender: "AgentDesk".into(), text })).await;
                             }
@@ -767,9 +872,11 @@ async fn run_incoming_host_session(
                     Ok(DataPacket::Control(ControlMessage::SelectMonitor { index })) => {
                         monitor_idx.store(index, std::sync::atomic::Ordering::Relaxed);
                         whiteboard.set_monitor(index);
+                        remote_pointer.set_monitor(index);
                         injector.set_monitor(index);
                     }
                     Ok(DataPacket::Control(ControlMessage::AudioControl { enabled })) => {
+                        audio_wanted = enabled;
                         audio_enabled.store(enabled, std::sync::atomic::Ordering::Relaxed);
                     }
                     Ok(DataPacket::Control(ControlMessage::VideoCodecPolicy { preference })) => {
@@ -819,7 +926,7 @@ async fn run_incoming_host_session(
                         let _ = host_ev_tx.send(HostEvent::IncomingChat { sender, text });
                     }
                     Ok(DataPacket::Control(ControlMessage::SpecialKey { combo })) => {
-                        if allow_control {
+                        if allow_control && !control_paused {
                             inject_special_combo(&combo);
                         }
                     }
@@ -832,6 +939,15 @@ async fn run_incoming_host_session(
                                 let _ = hw_done_tx.send(hw.to_string());
                             });
                         }
+                    }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == "voice_on" || action == "voice_off" => {
+                        let _ = host_ev_tx.send(HostEvent::RemoteVoice(action == "voice_on"));
+                    }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == "fs2" => {
+                        fs.accept_hello();
+                    }
+                    Ok(DataPacket::Control(m)) if agentdesk_transport::fs::FsEngine::is_fs_message(&m) => {
+                        fs.handle(m);
                     }
                     Ok(DataPacket::Control(ControlMessage::SessionAction { action, target_user, delay_secs })) => {
                         if allow_control {
@@ -967,6 +1083,21 @@ async fn run_incoming_host_session(
                     net_report = std::time::Instant::now();
                 }
             }
+            Some(ev) = fs_ev.recv() => {
+                if let agentdesk_transport::fs::FsEvent::Finished { incoming: true, ok: true, dest: agentdesk_protocol::FsDest::Dir(dir), message, .. } = &ev {
+                    let _ = host_ev_tx.send(HostEvent::IncomingToast(format!("{message} en {dir}")));
+                }
+                if let agentdesk_transport::fs::FsEvent::Finished { incoming: true, ok: true, dest: agentdesk_protocol::FsDest::Clipboard, top_level, .. } = ev {
+                    let _ = write_clipboard_files(&top_level);
+                    last_clip_seq = clipboard_sequence_number();
+                }
+            }
+            // Último: los bloques de archivo solo usan el hueco que dejan video y entrada.
+            Some(fs_pkt) = fs_out.recv() => {
+                if !matches!(tokio::time::timeout(Duration::from_secs(15), tunnel.send_packet(&fs_pkt)).await, Ok(Ok(()))) {
+                    break;
+                }
+            }
         }
     }
 
@@ -1027,7 +1158,7 @@ mod session_e2e_probe {
             tokio::spawn(fake_relay(listener, kbps));
 
             let (stop_tx, stop_rx) = watch::channel(false);
-            let (_chat_tx, chat_rx) = mpsc::unbounded_channel::<String>();
+            let (_chat_tx, chat_rx) = mpsc::unbounded_channel::<PanelCommand>();
             let (ev_tx, _ev_rx) = std::sync::mpsc::channel::<HostEvent>();
             let host_url = url.clone();
             let host = tokio::spawn(async move {
@@ -1129,7 +1260,7 @@ mod session_e2e_probe {
             let url = format!("ws://{}", listener.local_addr().unwrap());
             tokio::spawn(fake_relay(listener, 0));
             let (_stop_tx, stop_rx) = watch::channel(false);
-            let (_chat_tx, chat_rx) = mpsc::unbounded_channel::<String>();
+            let (_chat_tx, chat_rx) = mpsc::unbounded_channel::<PanelCommand>();
             let (ev_tx, _ev_rx) = std::sync::mpsc::channel::<HostEvent>();
             let host_url = url.clone();
             let started = Instant::now();

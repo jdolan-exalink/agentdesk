@@ -1,14 +1,32 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod ai_config;
+mod ai_context_ui;
+mod ai_copilot;
 mod config;
+mod file_browser;
 mod host;
+mod health_view;
+mod md;
+mod insights_ui;
 mod pages;
 mod session_panel;
+mod session_tabs;
+mod scripts_ui;
 mod shell;
+mod ssh;
+mod ssh_term;
 mod theme;
+mod os_icons;
+mod quick_menu;
+mod rmm_views;
 mod ui;
 mod updater;
 mod viewer;
+mod winsvc;
+mod tray_cleanup;
+#[cfg(windows)]
+mod install_ui;
 
 use agentdesk_protocol::{
     AddressBookEntryDto, AiChatMessageDto, AiChatRequest, AiChatResponse,
@@ -364,6 +382,17 @@ pub struct ConnectAuthPopup {
     pub allow_control: bool,
     pub error: Option<String>,
     pub busy: bool,
+    /// Conexión a un equipo gestionado (agenda / lista de equipos): la contraseña se envía
+    /// con la sesión gestionada en vez de la conexión por ID.
+    pub managed: Option<ManagedConnect>,
+}
+
+#[derive(Clone)]
+pub struct ManagedConnect {
+    pub device_id: Uuid,
+    pub ticket_id: Option<Uuid>,
+    pub label: String,
+    pub panel: Option<&'static str>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -381,6 +410,10 @@ pub struct Client {
     pub incoming_panel_tx: Option<Sender<PanelEvent>>,
     pub connect_auth_popup: Option<ConnectAuthPopup>,
     pub connect_auth_pw_input: Entity<InputState>,
+    /// Pide recrear (vaciar) el campo de contraseña en el próximo render.
+    pub connect_auth_reset: bool,
+    /// Tokens de reconexión (1 h) de equipos gestionados, solo en memoria.
+    pub managed_grants: std::collections::HashMap<Uuid, (String, i64)>,
     pub page: Page,
     pub dark: bool,
     pub brand_logo: Arc<RenderImage>,
@@ -403,6 +436,9 @@ pub struct Client {
     pub editing_device: Option<(Option<Uuid>, Option<Uuid>, String)>,
     pub edit_icon_kind: String,
     pub edit_accent_color: String,
+    /// Contraseña fija del equipo en Propiedades (se guarda cifrada en esta PC).
+    pub edit_password_in: Entity<InputState>,
+    pub edit_pw_clear: bool,
     pub group_modal: Option<GroupModalMode>,
     pub sharing_group_id: Option<Uuid>,
     pub add_computer_modal_group: Option<Option<Uuid>>,
@@ -417,6 +453,10 @@ pub struct Client {
     // Inputs
     pub global_search: Entity<InputState>,
     pub quick_id: Entity<InputState>,
+    /// Desplegable de últimas conexiones bajo el cuadro del ID.
+    pub quick_menu_open: bool,
+    pub quick_menu_sel: Option<usize>,
+    pub quick_menu_skip_change: bool,
     pub quick_password: Entity<InputState>,
     pub personal_pw_input: Entity<InputState>,
     pub owner_email_input: Entity<InputState>,
@@ -449,6 +489,8 @@ pub struct Client {
     pub new_agenda_device_idx: usize,
     pub new_agenda_group_idx: usize,
     pub group_name_in: Entity<InputState>,
+    /// Buscador de la vista árbol de la libreta.
+    pub tree_filter_in: Entity<InputState>,
     pub group_desc_in: Entity<InputState>,
     pub share_email_in: Entity<InputState>,
     pub share_perm: String,
@@ -458,11 +500,25 @@ pub struct Client {
     pub resolve_outcome: String,
     pub resolve_summary_input: Entity<InputState>,
     pub rmm_device_idx: usize,
+    pub rmm_dev_menu_open: bool,
+    pub rmm_dev_picker_hover: bool,
     pub rmm_shell: String,
     pub rmm_command_in: Entity<InputState>,
     pub rmm_hw_snapshot: Option<serde_json::Value>,
     pub rmm_diag_output: String,
     pub rmm_cmd_output: String,
+    /// Última respuesta de diagnóstico (para dibujarla en vez de mostrar el JSON).
+    pub rmm_diag_value: Option<serde_json::Value>,
+    pub rmm_diag_kind: String,
+    pub rmm_diag_device: Option<Uuid>,
+    pub rmm_list_filter: Entity<InputState>,
+    pub rmm_svc_filter: rmm_views::SvcFilter,
+    /// Terminal remota en ventana emergente.
+    pub term_open: bool,
+    pub term_device: Option<Uuid>,
+    pub term_log: Vec<rmm_views::TermEntry>,
+    pub term_focus_pending: bool,
+    pub term_scroll: ScrollHandle,
     pub device_alerts: Vec<DeviceAlertDto>,
     pub cal_title_in: Entity<InputState>,
     pub cal_client_in: Entity<InputState>,
@@ -518,6 +574,62 @@ pub struct Client {
     pub ai_chat_model: String,
     pub ai_chat_effort: String,
     pub ai_chat_model_picker_open: bool,
+    /// Popup de configuración IA abierto y desplegable activo dentro de él.
+    pub ai_cfg_open: bool,
+    pub ai_cfg_drop: Option<&'static str>,
+    pub ai_ctx_open: bool,
+    pub ai_ctx_family: &'static str,
+    pub ai_ctx: crate::ai_context_ui::AiContexts,
+    pub ai_ctx_input: Option<Entity<gpui_kit::component::input::TextareaState>>,
+    /// Desplegable abierto en el panel de chat IA ("model" | "device").
+    pub ai_chat_drop: Option<&'static str>,
+    pub ai_usage: Option<crate::ai_config::AiUsageInfo>,
+    pub ai_insights: Option<serde_json::Value>,
+    pub ai_insights_days: i64,
+    pub ai_insights_summary: String,
+    pub ai_insights_busy: bool,
+    pub health_group: Option<Uuid>,
+    pub health_drop: bool,
+    pub health_report: String,
+    pub health_busy: bool,
+    // Scripts y automatizaciones
+    pub scripts: Vec<agentdesk_protocol::ScriptDto>,
+    pub script_runs: Vec<agentdesk_protocol::ScriptRunDto>,
+    pub script_schedules: Vec<agentdesk_protocol::ScriptScheduleDto>,
+    pub script_run_open: Option<agentdesk_protocol::ScriptRunDto>,
+    pub script_sel: Option<Uuid>,
+    pub script_shell: &'static str,
+    pub script_target: crate::scripts_ui::ScriptTarget,
+    pub script_when: &'static str,
+    pub script_drop: Option<&'static str>,
+    pub script_status: String,
+    pub script_busy: bool,
+    pub script_generated: Option<agentdesk_protocol::UpsertScriptRequest>,
+    pub script_name_in: Entity<InputState>,
+    pub script_body_in: Entity<gpui_kit::component::input::TextareaState>,
+    pub script_goal_in: Entity<InputState>,
+    pub script_time_in: Entity<InputState>,
+    /// Automatización 0.2.0 (tareas firmadas, políticas, asistente).
+    pub auto: crate::scripts_ui::AutoState,
+    /// SSH a servidores Linux: equipo elegido (id, nombre) y usuario.
+    pub ssh_prompt: Option<(Uuid, String)>,
+    pub ssh_user_in: Entity<InputState>,
+    pub ssh_pw_in: Entity<InputState>,
+    /// Contraseña de la cuenta Linux (opcional) y si se recuerda.
+    pub ssh_linux_pw_in: Entity<InputState>,
+    pub ssh_remember: bool,
+    /// Usuarios SSH guardados en el servidor para el equipo del diálogo.
+    pub ssh_creds: Vec<crate::ssh::SshCred>,
+    pub ssh_status: String,
+    /// Comando curl de instalación del agente Linux (popup).
+    pub agent_install_open: bool,
+    pub agent_install: Option<agentdesk_protocol::AgentInstallResponse>,
+    pub agent_install_status: String,
+    pub agent_install_group: Option<Uuid>,
+    pub agent_install_group_drop: bool,
+    /// Servidores que ya existían al abrir el popup (para detectar el nuevo).
+    pub agent_install_known: Vec<Uuid>,
+    pub agent_assign_id_in: Entity<InputState>,
     pub ai_chat_session_id: Option<Uuid>,
     pub ai_chat_sessions: Vec<AiChatSessionSummaryDto>,
     pub ai_chat_messages: Vec<AiChatMessageDto>,
@@ -548,6 +660,17 @@ pub struct Client {
     pub palette_query: Entity<InputState>,
     pub palette_sel: usize,
     pub plus_menu_open: bool,
+    /// Diálogo «Agregar» de la libreta (grupo, dispositivo o usuario); lleva el grupo de contexto.
+    pub add_hub: Option<Option<Uuid>>,
+    /// Diálogo para fijar la contraseña de este equipo (desde la libreta).
+    pub local_pw_dialog: bool,
+    /// Refresco automático del estado de los equipos.
+    pub last_dev_refresh: Instant,
+    pub dev_refresh_inflight: bool,
+    /// Equipo al que se mandó Wake-on-LAN y todavía no apareció en línea (id, nombre, desde).
+    pub wol_watch: Option<(Uuid, String, Instant)>,
+    /// Confirmación para borrar un equipo desconectado (id, nombre).
+    pub delete_confirm: Option<(Uuid, String)>,
     pub devices_filter: shell::DevFilter,
     pub drawer_tab: &'static str,
     pub monitor_tab: &'static str,
@@ -569,6 +692,8 @@ impl Client {
         let last_email = cfg.last_email.clone();
         let owner_val = cfg.owner_email.clone();
 
+        let script_inputs = crate::scripts_ui::new_inputs(window, cx);
+        let auto_state = crate::scripts_ui::new_auto_state(window, cx);
         let mk = |window: &mut Window, cx: &mut Context<Self>, ph: &'static str, val: &str, mask: bool| {
             let v = val.to_string();
             cx.new(|cx| {
@@ -592,6 +717,8 @@ impl Client {
             main_hwnd: None,
             incoming_panel_tx: None,
             connect_auth_popup: None,
+            connect_auth_reset: false,
+            managed_grants: Default::default(),
             connect_auth_pw_input: mk(window, cx, "Contraseña del equipo remoto", "", true),
             page: Page::Home,
             dark,
@@ -615,6 +742,8 @@ impl Client {
             editing_device: None,
             edit_icon_kind: "desktop".into(),
             edit_accent_color: String::new(),
+            edit_password_in: mk(window, cx, "Contraseña fija del equipo (opcional)", "", true),
+            edit_pw_clear: false,
             group_modal: None,
             sharing_group_id: None,
             add_computer_modal_group: None,
@@ -627,6 +756,10 @@ impl Client {
             oc_filter_in: mk(window, cx, "Buscar ordenadores, grupos o contactos…", "", false),
             global_search: mk(window, cx, "Buscar ID, equipo, grupo o historial…", "", false),
             quick_id: mk(window, cx, "ID del asociado", "", false),
+            // Demo: AGENTDESK_QUICK_MENU_DEMO arranca con el desplegable de recientes abierto.
+            quick_menu_open: std::env::var_os("AGENTDESK_QUICK_MENU_DEMO").is_some(),
+            quick_menu_sel: None,
+            quick_menu_skip_change: false,
             quick_password: mk(window, cx, "Contraseña aleatoria o fija", "", true),
             personal_pw_input: mk(window, cx, "Nueva contraseña personal (mín. 4)", "", true),
             owner_email_input: mk(window, cx, "Email propietario (ej: tecnico@empresa.com)", &owner_val, false),
@@ -656,6 +789,7 @@ impl Client {
             new_agenda_device_idx: 0,
             new_agenda_group_idx: 0,
             group_name_in: mk(window, cx, "Nombre del grupo", "", false),
+            tree_filter_in: mk(window, cx, "Buscar grupo, equipo o ID", "", false),
             group_desc_in: mk(window, cx, "Descripción", "", false),
             share_email_in: mk(window, cx, "usuario@empresa.com", "", false),
             share_perm: "read_write".into(),
@@ -663,11 +797,23 @@ impl Client {
             resolve_outcome: "resolved".into(),
             resolve_summary_input: mk(window, cx, "Resumen de resolución del incidente…", "", false),
             rmm_device_idx: 0,
+            rmm_dev_menu_open: false,
+            rmm_dev_picker_hover: false,
             rmm_shell: "powershell".into(),
             rmm_command_in: mk(window, cx, "Get-Service AgentDesk* | Format-Table -AutoSize", "", false),
             rmm_hw_snapshot: None,
             rmm_diag_output: String::new(),
             rmm_cmd_output: String::new(),
+            rmm_diag_value: None,
+            rmm_diag_kind: String::new(),
+            rmm_diag_device: None,
+            rmm_list_filter: mk(window, cx, "Buscar…", "", false),
+            rmm_svc_filter: Default::default(),
+            term_open: false,
+            term_device: None,
+            term_log: Vec::new(),
+            term_focus_pending: false,
+            term_scroll: ScrollHandle::new(),
             device_alerts: Vec::new(),
             cal_title_in: mk(window, cx, "Título mantenimiento", "", false),
             cal_client_in: mk(window, cx, "Cliente", "", false),
@@ -715,6 +861,53 @@ impl Client {
             ai_chat_model: "gpt-6-luna".into(),
             ai_chat_effort: "high".into(),
             ai_chat_model_picker_open: false,
+            ai_cfg_open: false,
+            ai_cfg_drop: None,
+            ai_ctx_open: false,
+            ai_ctx_family: "windows",
+            ai_ctx: Default::default(),
+            ai_ctx_input: None,
+            ai_chat_drop: None,
+            ai_usage: None,
+            ai_insights: None,
+            ai_insights_days: 30,
+            ai_insights_summary: String::new(),
+            ai_insights_busy: false,
+            health_group: None,
+            health_drop: false,
+            health_report: String::new(),
+            health_busy: false,
+            scripts: Vec::new(),
+            script_runs: Vec::new(),
+            script_schedules: Vec::new(),
+            script_run_open: None,
+            script_sel: None,
+            script_shell: "powershell",
+            script_target: crate::scripts_ui::ScriptTarget::None,
+            script_when: "now",
+            script_drop: None,
+            script_status: String::new(),
+            script_busy: false,
+            script_generated: None,
+            script_name_in: script_inputs.0,
+            script_body_in: script_inputs.1,
+            script_goal_in: script_inputs.2,
+            script_time_in: script_inputs.3,
+            auto: auto_state,
+            ssh_prompt: None,
+            ssh_user_in: mk(window, cx, "usuario (ej. root)", "root", false),
+            ssh_pw_in: mk(window, cx, "contraseña del servidor en AgentDesk", "", true),
+            ssh_linux_pw_in: mk(window, cx, "contraseña de la cuenta (opcional)", "", true),
+            ssh_remember: true,
+            ssh_creds: Vec::new(),
+            ssh_status: String::new(),
+            agent_install_open: false,
+            agent_install: None,
+            agent_install_status: String::new(),
+            agent_install_group: None,
+            agent_install_group_drop: false,
+            agent_install_known: Vec::new(),
+            agent_assign_id_in: mk(window, cx, "ID de un servidor ya instalado (ej. AD-106562)", "", false),
             ai_chat_session_id: None,
             ai_chat_sessions: Vec::new(),
             ai_chat_messages: Vec::new(),
@@ -740,6 +933,12 @@ impl Client {
             palette_query: mk(window, cx, "Buscá un equipo, un ID o una acción", "", false),
             palette_sel: 0,
             plus_menu_open: false,
+            add_hub: None,
+            local_pw_dialog: false,
+            last_dev_refresh: Instant::now(),
+            dev_refresh_inflight: false,
+            wol_watch: None,
+            delete_confirm: None,
             devices_filter: shell::DevFilter::All,
             drawer_tab: "general",
             monitor_tab: "metrics",
@@ -759,6 +958,48 @@ impl Client {
         })
         .detach();
 
+        cx.subscribe(&client.tree_filter_in, |_, _, _: &InputEvent, cx| cx.notify()).detach();
+        // Vista previa de la libreta en árbol sin servidor: AGENTDESK_TREE_DEMO=1.
+        if std::env::var("AGENTDESK_TREE_DEMO").is_ok_and(|v| v == "1") {
+            client.apply_tree_demo();
+            client.apply_auto_demo(window, cx);
+            // AGENTDESK_DEMO_PAGE=tabs: tres conexiones (sin servidor) en pestañas.
+            // AGENTDESK_DEMO_PAGE=tabsdup: dos conexiones abiertas (ws de prueba en :9771) y a
+            // los 3 s se vuelve a pedir la primera: debe traer esa pestaña, no abrir otra.
+            if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "tabsdup") {
+                cx.defer_in(window, |this, _, cx| {
+                    for d in this.devices.iter().take(2).cloned().collect::<Vec<_>>() {
+                        let t = ReconnectTarget::Managed { device_id: d.id, label: d.hostname.clone(), allow_control: true };
+                        this.open_viewer_with_panel(Uuid::new_v4(), "ws://127.0.0.1:9771/demo".into(), true, d.hostname.clone(), Some(t), None, cx);
+                    }
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(3)).await;
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(d) = this.devices.first().cloned() {
+                                this.start_managed_session(d.id, None, true, d.hostname, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                });
+            }
+            if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "tabs") {
+                cx.defer_in(window, |this, _, cx| {
+                    for name in ["ADM2", "ISLA 1", "Milagros Oficina"] {
+                        this.open_viewer_with_panel(Uuid::new_v4(), "ws://127.0.0.1:9/demo".into(), true, name.into(), None, None, cx);
+                    }
+                });
+            }
+        }
+        // AGENTDESK_QUICK_MENU_DEMO=1 (o =texto, que se escribe en el cuadro): Inicio con el
+        // desplegable de recientes abierto.
+        if let Ok(q) = std::env::var("AGENTDESK_QUICK_MENU_DEMO") {
+            client.page = Page::Home;
+            if q != "1" {
+                client.quick_menu_skip_change = true;
+                client.quick_id.update(cx, |st, cx| st.set_value(q, window, cx));
+            }
+        }
         client.check_server(cx);
         client.schedule_update_checks(cx);
         client.restart_host(cx);
@@ -772,6 +1013,7 @@ impl Client {
             .detach();
         }
         client.bind_quick_connect_enter(&client.quick_id, window, cx);
+        client.bind_quick_id_menu(&client.quick_id, window, cx);
         client.bind_quick_connect_enter(&client.quick_password, window, cx);
         client.bind_global_search_enter(window, cx);
         client.bind_connect_auth_pw_enter(window, cx);
@@ -785,6 +1027,18 @@ impl Client {
         })
         .detach();
         client.bind_ai_prompt_enter(&client.ai_prompt, window, cx);
+        cx.subscribe_in(&client.rmm_command_in, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.submit_terminal(window, cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&client.rmm_list_filter, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
 
         // Poll host events, viewer disconnect notices, and auto-reconnect every 250ms
         let weak = cx.entity().downgrade();
@@ -867,6 +1121,14 @@ impl Client {
         .detach();
     }
 
+    pub fn set_theme_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
+        self.dark = dark;
+        self.cfg.set_dark(dark);
+        let _ = self.cfg.save(&self.config_path);
+        apply_theme(cx, if dark { ThemeMode::Dark } else { ThemeMode::Light });
+        cx.notify();
+    }
+
     pub fn is_admin(&self) -> bool {
         self.auth.as_ref().is_some_and(|a| {
             let r = a.user.role.to_ascii_lowercase();
@@ -895,6 +1157,10 @@ impl Client {
         if let Some(prev) = self.host_stop.take() {
             let _ = prev.send(true);
         }
+        if winsvc::ui_should_use_service() {
+            self.host_stop = Some(winsvc::start_service_poller(self.host_tx.clone()));
+            return;
+        }
         let srv = self.base_url(cx);
         let owner = {
             let t = self.cfg.owner_email.trim().to_string();
@@ -913,6 +1179,7 @@ impl Client {
 
     fn poll_background(&mut self, cx: &mut Context<Self>) {
         let mut dirty = false;
+        self.tick_device_status(cx);
         while let Ok(ev) = self.host_rx.try_recv() {
             dirty = true;
             match ev {
@@ -923,6 +1190,17 @@ impl Client {
                     device_token,
                     password,
                 } => {
+                    // Otro ID que el de la última vez: este equipo fue borrado del servidor
+                    // (a mano o por 3 meses sin conexión) y se registró de nuevo, así que su
+                    // contraseña fija ya no existe.
+                    if self.cfg.last_local_device_id.is_some_and(|old| old != device_id) {
+                        self.cfg.personal_password_set = false;
+                        self.local_access_status = "Este equipo se registró de nuevo con otro ID".into();
+                    }
+                    if self.cfg.last_local_device_id != Some(device_id) {
+                        self.cfg.last_local_device_id = Some(device_id);
+                        let _ = self.cfg.save(&self.config_path);
+                    }
                     self.local_device_id = Some(device_id);
                     self.local_connection_id = connection_id.clone();
                     self.local_device_token = Some(device_token);
@@ -978,6 +1256,11 @@ impl Client {
                         let _ = ptx.send(PanelEvent::Chat { sender, text });
                     }
                 }
+                HostEvent::RemoteVoice(on) => {
+                    if let Some(ptx) = &self.incoming_panel_tx {
+                        let _ = ptx.send(PanelEvent::RemoteVoice(on));
+                    }
+                }
                 HostEvent::IncomingToast(msg) => {
                     if let Some(ptx) = &self.incoming_panel_tx {
                         let _ = ptx.send(PanelEvent::Toast(msg));
@@ -1017,13 +1300,29 @@ impl Client {
                     self.connect_status =
                         "Reinicio remoto detectado: auto-reconexión programada".into();
                 } else if self.auto_reconnect.is_none() {
-                    self.reconnect_prompt = Some((notice.reason, target));
+                    // Se cortó sin que nadie colgara: reconectar solo, con el token de
+                    // reconexión o la contraseña guardada. Solo se pide contraseña si cambió.
+                    self.connect_status = format!("Se cortó la conexión ({}): reconectando…", notice.reason);
+                    self.auto_reconnect = Some((target, Instant::now(), 0));
                 }
             }
         }
 
         if let Some((target, last, attempts)) = self.auto_reconnect.clone() {
-            if self.active_viewer_count > 0 {
+            // Si esa conexión ya volvió a estar abierta (por ejemplo, el técnico la abrió a mano
+            // o la pestaña se reconectó sola), no reintentar ni avisar "ya tenés una conexión".
+            let (tdev, tcode) = match &target {
+                ReconnectTarget::Managed { device_id, .. } => (Some(*device_id), String::new()),
+                ReconnectTarget::Direct { connection_id, .. } => (None, connection_id.clone()),
+            };
+            // Un servidor Linux no tiene pantalla: su pestaña SSH se reconecta sola, y
+            // "reconectar" acá solo volvería a abrir el diálogo de SSH una y otra vez.
+            let is_server = tdev.is_some_and(|id| self.devices.iter().any(|d| d.id == id && d.kind == "server"));
+            if is_server || self.has_open_connection(tdev, &tcode, cx) {
+                self.auto_reconnect = None;
+                self.connect_status.clear();
+                dirty = true;
+            } else if self.active_viewer_count > 0 {
                 self.auto_reconnect = None;
                 self.connect_status = "Auto-reconexión completada".into();
                 dirty = true;
@@ -1032,9 +1331,16 @@ impl Client {
                     self.auto_reconnect = None;
                     self.connect_status =
                         "Auto-reconexión cancelada tras 10 minutos sin respuesta".into();
+                } else if !self.reconnect_target_ready(&target) {
+                    // Equipo todavía apagado o reiniciando: esperar sin crear sesiones.
+                    self.auto_reconnect = Some((target.clone(), Instant::now(), attempts + 1));
                 } else {
                     self.auto_reconnect = Some((target.clone(), Instant::now(), attempts + 1));
                     self.execute_reconnect_target(target, cx);
+                    if self.connect_auth_popup.is_some() {
+                        // Hace falta la contraseña nueva: la pide el popup, se deja de reintentar.
+                        self.auto_reconnect = None;
+                    }
                 }
                 dirty = true;
             }
@@ -1058,6 +1364,18 @@ impl Client {
         }
     }
 
+    /// Para equipos gestionados: reintentar solo cuando el servidor lo ve en línea.
+    fn reconnect_target_ready(&self, target: &ReconnectTarget) -> bool {
+        match target {
+            ReconnectTarget::Managed { device_id, .. } => self
+                .devices
+                .iter()
+                .find(|d| d.id == *device_id)
+                .is_none_or(|d| d.status.to_lowercase().contains("online")),
+            ReconnectTarget::Direct { .. } => true,
+        }
+    }
+
     fn execute_reconnect_target(&mut self, target: ReconnectTarget, cx: &mut Context<Self>) {
         match target {
             ReconnectTarget::Direct {
@@ -1066,7 +1384,24 @@ impl Client {
                 allow_control,
                 ..
             } => {
-                self.connect_direct(connection_id, String::new(), reconnect_token, allow_control, cx);
+                // Token de la última conexión (1 h) o, si venció, el más nuevo del historial;
+                // sin ninguno vigente se pide la contraseña.
+                let now = now_unix();
+                let norm = normalize_conn_code(&connection_id);
+                let tok = self
+                    .cfg
+                    .connection_history
+                    .iter()
+                    .find(|h| normalize_conn_code(&h.connection_id) == norm && h.is_trust_valid(now))
+                    .and_then(|h| h.reconnect_token.clone())
+                    .or(reconnect_token);
+                match tok {
+                    Some(t) => self.connect_direct(connection_id, String::new(), Some(t), allow_control, cx),
+                    None => {
+                        self.auto_reconnect = None;
+                        self.initiate_connect_by_id(connection_id, allow_control, None, cx);
+                    }
+                }
             }
             ReconnectTarget::Managed {
                 device_id,
@@ -1212,6 +1547,21 @@ impl Client {
     }
 
     pub fn rotate_local_password(&mut self, cx: &mut Context<Self>) {
+        if winsvc::ui_should_use_service() {
+            let tx = self.host_tx.clone();
+            std::thread::spawn(move || match winsvc::pipe_call(&winsvc::PipeRequest::Rotate) {
+                Ok(st) if st.error.is_none() => {
+                    let _ = tx.send(HostEvent::PasswordRotated(st.password));
+                }
+                Ok(st) => {
+                    let _ = tx.send(HostEvent::Status(st.error.unwrap_or_default()));
+                }
+                Err(e) => {
+                    let _ = tx.send(HostEvent::Status(format!("El servicio no responde: {e}")));
+                }
+            });
+            return;
+        }
         let (Some(did), Some(tok)) = (self.local_device_id, self.local_device_token.clone()) else {
             self.local_access_status = "Esperando registro del equipo…".into();
             cx.notify();
@@ -1227,6 +1577,7 @@ impl Client {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let via_service = winsvc::ui_should_use_service();
         let (Some(did), Some(tok)) = (self.local_device_id, self.local_device_token.clone()) else {
             self.connect_status = "El equipo todavía no está registrado".into();
             cx.notify();
@@ -1250,6 +1601,15 @@ impl Client {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    if via_service {
+                        let st = winsvc::pipe_call(&winsvc::PipeRequest::PersonalPassword {
+                            password: if set { Some(pw) } else { None },
+                        })?;
+                        return match st.error {
+                            Some(e) => Err(e),
+                            None => Ok(()),
+                        };
+                    }
                     reqwest::blocking::Client::new()
                         .post(format!("{base}/api/v1/clients/personal-password"))
                         .header("x-device-token", tok)
@@ -1260,6 +1620,7 @@ impl Client {
                         .send()
                         .map_err(|e| e.to_string())?
                         .error_for_status()
+                        .map(|_| ())
                         .map_err(|e| e.to_string())
                 })
                 .await;
@@ -1312,6 +1673,22 @@ impl Client {
         let norm = normalize_conn_code(&raw_id);
         if norm.is_empty() {
             self.connect_status = "Ingresá un ID válido.".into();
+            cx.notify();
+            return;
+        }
+        let dev_id = self.devices.iter().find(|d| normalize_conn_code(&d.public_code) == norm).map(|d| d.id);
+        if self.focus_existing_connection(dev_id, &raw_id, &raw_id, cx) {
+            return;
+        }
+        // Un servidor Linux no tiene pantalla: conectarse es abrir SSH.
+        if let Some(d) = self
+            .devices
+            .iter()
+            .find(|d| d.kind == "server" && normalize_conn_code(&d.public_code) == norm)
+            .cloned()
+        {
+            self.ssh_status.clear();
+            self.ssh_prompt = Some((d.id, d.hostname));
             cx.notify();
             return;
         }
@@ -1380,6 +1757,7 @@ impl Client {
                             allow_control,
                             error: None,
                             busy: false,
+                            managed: None,
                         });
                     }
                     Err(e) => {
@@ -1411,7 +1789,11 @@ impl Client {
         pop.busy = true;
         pop.error = None;
         self.connect_auth_popup = Some(pop.clone());
-        self.connect_direct(pop.connection_id, pw, None, pop.allow_control, cx);
+        if let Some(m) = pop.managed {
+            self.create_managed_session(m, pop.allow_control, Some(pw), None, cx);
+        } else {
+            self.connect_direct(pop.connection_id, pw, None, pop.allow_control, cx);
+        }
     }
 
     pub fn handle_search_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1489,6 +1871,11 @@ impl Client {
         let Some(h) = self.cfg.connection_history.get(idx).cloned() else {
             return;
         };
+        let norm = normalize_conn_code(&h.connection_id);
+        let dev_id = self.devices.iter().find(|d| normalize_conn_code(&d.public_code) == norm).map(|d| d.id);
+        if self.focus_existing_connection(dev_id, &h.connection_id, &h.hostname, cx) {
+            return;
+        }
         if h.is_trust_valid(now_unix()) {
             self.connect_direct(h.connection_id, String::new(), h.reconnect_token, true, cx);
         } else {
@@ -1504,6 +1891,18 @@ impl Client {
         allow_control: bool,
         cx: &mut Context<Self>,
     ) {
+        let norm = normalize_conn_code(&connection_id);
+        if let Some(d) = self
+            .devices
+            .iter()
+            .find(|d| d.kind == "server" && normalize_conn_code(&d.public_code) == norm)
+            .cloned()
+        {
+            self.ssh_status.clear();
+            self.ssh_prompt = Some((d.id, d.hostname));
+            cx.notify();
+            return;
+        }
         let base = self.base_url(cx);
         let caller = self
             .auth
@@ -1610,6 +2009,71 @@ impl Client {
         initial_panel: Option<&'static str>,
         cx: &mut Context<Self>,
     ) {
+        // Los servidores Linux no tienen pantalla: "conectar" abre SSH.
+        if self.devices.iter().any(|d| d.id == device_id && d.kind == "server") {
+            self.ssh_status.clear();
+            self.ssh_prompt = Some((device_id, label));
+            cx.notify();
+            return;
+        }
+        if self.auth.is_none() {
+            self.login_open = true;
+            cx.notify();
+            return;
+        }
+        // Una sola conexión por equipo: si ya está abierta, se trae esa pestaña.
+        let code = self.devices.iter().find(|d| d.id == device_id).map(|d| d.public_code.clone()).unwrap_or_default();
+        if self.focus_existing_connection(Some(device_id), &code, &label, cx) {
+            return;
+        }
+        let m = ManagedConnect { device_id, ticket_id, label, panel: initial_panel };
+        // Con un token de reconexión vigente (se ingresó la contraseña hace < 1 h) no se
+        // vuelve a pedir; si no, la contraseña del equipo es obligatoria.
+        let now = now_unix();
+        self.managed_grants.retain(|_, (_, exp)| *exp > now + 30);
+        if let Some((tok, _)) = self.managed_grants.get(&device_id).cloned() {
+            self.create_managed_session(m, allow_control, None, Some(tok), cx);
+        } else if let Some(pw) = self.cfg.device_password(device_id) {
+            // Contraseña fija guardada en Propiedades.
+            self.create_managed_session(m, allow_control, Some(pw), None, cx);
+        } else {
+            self.ask_managed_password(m, allow_control, None, cx);
+        }
+    }
+
+    fn ask_managed_password(
+        &mut self,
+        m: ManagedConnect,
+        allow_control: bool,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let code = self
+            .devices
+            .iter()
+            .find(|d| d.id == m.device_id)
+            .map(|d| d.public_code.clone())
+            .unwrap_or_default();
+        self.connect_auth_reset = true;
+        self.connect_auth_popup = Some(ConnectAuthPopup {
+            connection_id: code,
+            hostname: m.label.clone(),
+            allow_control,
+            error,
+            busy: false,
+            managed: Some(m),
+        });
+        cx.notify();
+    }
+
+    fn create_managed_session(
+        &mut self,
+        m: ManagedConnect,
+        allow_control: bool,
+        device_password: Option<String>,
+        reconnect_token: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(auth) = &self.auth else {
             self.login_open = true;
             cx.notify();
@@ -1617,6 +2081,8 @@ impl Client {
         };
         let base = self.base_url(cx);
         let token = auth.token.clone();
+        let used_token = reconnect_token.is_some();
+        let ManagedConnect { device_id, ticket_id, label, panel: initial_panel } = m.clone();
         self.connect_status = format!("Iniciando sesión en {label}…");
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1624,9 +2090,9 @@ impl Client {
                 .background_executor()
                 .spawn(async move {
                     let r = reqwest::blocking::Client::builder()
-                        .timeout(Duration::from_secs(12))
+                        .timeout(Duration::from_secs(15))
                         .build()
-                        .map_err(|e| e.to_string())?
+                        .map_err(|e| (0u16, e.to_string()))?
                         .post(format!("{base}/api/v1/sessions"))
                         .bearer_auth(token)
                         .json(&CreateSessionRequest {
@@ -1635,19 +2101,31 @@ impl Client {
                             allow_control,
                             allow_clipboard: true,
                             allow_files: true,
+                            device_password,
+                            reconnect_token,
                         })
                         .send()
-                        .map_err(|e| e.to_string())?;
-                    if r.status().is_success() {
-                        r.json::<CreateSessionResponse>().map_err(|e| e.to_string())
+                        .map_err(|e| (0u16, e.to_string()))?;
+                    let status = r.status();
+                    if status.is_success() {
+                        r.json::<CreateSessionResponse>().map_err(|e| (0u16, e.to_string()))
                     } else {
-                        Err(format!("HTTP {}", r.status()))
+                        let body = r.text().unwrap_or_default();
+                        let msg = serde_json::from_str::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
+                            .unwrap_or_else(|| format!("HTTP {status}"));
+                        Err((status.as_u16(), msg))
                     }
                 })
                 .await;
             this.update(cx, |this, cx| {
                 match res {
                     Ok(sr) => {
+                        this.connect_auth_popup = None;
+                        if let (Some(tok), Some(exp)) = (sr.reconnect_token.clone(), sr.reconnect_expires_at) {
+                            this.managed_grants.insert(device_id, (tok, exp.timestamp()));
+                        }
                         let ws_base = ws_url_base(&this.base_url(cx));
                         let ws_url = format!(
                             "{ws_base}{}?role=viewer&token={}",
@@ -1668,7 +2146,32 @@ impl Client {
                         );
                         this.connect_status.clear();
                     }
-                    Err(e) => {
+                    Err((401, msg)) => {
+                        this.connect_status.clear();
+                        this.managed_grants.remove(&device_id);
+                        let err = if used_token || msg == "device_password_required" {
+                            None
+                        } else {
+                            Some(msg)
+                        };
+                        if let Some(pop) = this.connect_auth_popup.as_mut().filter(|p| p.managed.is_some()) {
+                            pop.busy = false;
+                            pop.error = err.or(Some("Contraseña incorrecta.".into()));
+                        } else {
+                            // Sin popup abierto con contraseña = era la guardada en Propiedades.
+                            let err = if err.is_some() && this.cfg.device_password(device_id).is_some() {
+                                Some("La contraseña guardada ya no sirve: ingresala de nuevo.".to_string())
+                            } else {
+                                err
+                            };
+                            this.ask_managed_password(m, allow_control, err, cx);
+                        }
+                    }
+                    Err((_, e)) => {
+                        if let Some(pop) = this.connect_auth_popup.as_mut().filter(|p| p.managed.is_some()) {
+                            pop.busy = false;
+                            pop.error = Some(e.clone());
+                        }
                         this.connect_status = format!("No se pudo iniciar sesión: {e}");
                     }
                 }
@@ -1716,34 +2219,153 @@ impl Client {
             initial_panel: initial_panel.map(str::to_string),
             on_ended: self.viewer_end_tx.clone(),
         };
-        let mut launch_opt = Some(launch);
-        let _ = open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: point(px(100.), px(70.)),
-                    size: size(px(1340.), px(840.)),
-                })),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(format!("{label_title} — AgentDesk").into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            cx,
-            move |window, cx| {
-                #[cfg(windows)]
-                let _ = apply_win32_window_branding(window, &format!("{label_title} — AgentDesk"));
-                let l = launch_opt.take().expect("single viewer init");
+        let _ = label_title;
+        // Las conexiones se abren como pestañas de la ventana principal de conexiones.
+        let primary = cx
+            .windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<session_tabs::SessionTabs>())
+            .find(|h| h.read(cx).is_ok_and(|t| t.primary));
+        if let Some(h) = primary {
+            let mut launch_opt = Some(launch);
+            let added = h.update(cx, |tabs, window, cx| {
+                let l = launch_opt.take().expect("una vez");
                 let view = cx.new(|cx| RemoteSession::new(l, window, cx));
-                // Closing the viewer with the window's X must end the session too.
-                let weak_view = view.downgrade();
-                window.on_window_should_close(cx, move |_, cx| {
-                    let _ = weak_view.update(cx, |this, _| this.finish_session(false));
-                    true
+                tabs.add(session_tabs::Tab::Remote(view), cx);
+                window.activate_window();
+            });
+            if added.is_ok() {
+                return;
+            }
+            if let Some(l) = launch_opt {
+                self.open_viewer_window(l, cx);
+            }
+            return;
+        }
+        self.open_viewer_window(launch, cx);
+    }
+
+    fn open_viewer_window(&mut self, launch: ViewerLaunch, cx: &mut Context<Self>) {
+        let label = launch.label.clone();
+        session_tabs::open_session_window(true, None, label, cx, move |window, cx| {
+            vec![session_tabs::Tab::Remote(cx.new(|cx| RemoteSession::new(launch, window, cx)))]
+        });
+    }
+
+    /// Abre la terminal SSH de un servidor Linux como pestaña de la ventana de conexiones.
+    pub fn open_ssh_tab(&mut self, launch: crate::ssh_term::SshLaunch, cx: &mut Context<Self>) {
+        let primary = cx
+            .windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<session_tabs::SessionTabs>())
+            .find(|h| h.read(cx).is_ok_and(|t| t.primary));
+        let mut l = Some(launch);
+        if let Some(h) = primary {
+            let ok = h.update(cx, |tabs, window, cx| {
+                let view = cx.new(|cx| crate::ssh_term::SshTerm::new(l.take().expect("una vez"), window, cx));
+                tabs.add(session_tabs::Tab::Ssh(view), cx);
+                window.activate_window();
+            });
+            if ok.is_ok() {
+                return;
+            }
+        }
+        if let Some(launch) = l {
+            let label = format!("{} (SSH)", launch.hostname);
+            session_tabs::open_session_window(true, None, label, cx, move |window, cx| {
+                vec![session_tabs::Tab::Ssh(cx.new(|cx| crate::ssh_term::SshTerm::new(launch, window, cx)))]
+            });
+        }
+    }
+
+    /// ¿La sesión está conectada a este equipo? (por id gestionado o por ID de conexión).
+    fn session_matches(&self, s: &RemoteSession, device_id: Option<Uuid>, conn: &str) -> bool {
+        let conn = normalize_conn_code(conn);
+        let code_of = |did: Uuid| {
+            self.devices.iter().find(|d| d.id == did).map(|d| normalize_conn_code(&d.public_code))
+        };
+        match s.target_ref() {
+            Some(ReconnectTarget::Managed { device_id: d, .. }) => {
+                Some(*d) == device_id || (!conn.is_empty() && code_of(*d).as_deref() == Some(conn.as_str()))
+            }
+            Some(ReconnectTarget::Direct { connection_id, .. }) => {
+                let c = normalize_conn_code(connection_id);
+                (!conn.is_empty() && c == conn) || device_id.and_then(code_of).is_some_and(|dc| dc == c)
+            }
+            None => false,
+        }
+    }
+
+    /// ¿Hay una pestaña conectada a este equipo? (sin efectos).
+    fn has_open_connection(&self, device_id: Option<Uuid>, conn: &str, cx: &App) -> bool {
+        cx.windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<session_tabs::SessionTabs>())
+            .any(|h| {
+                h.read(cx)
+                    .ok()
+                    .and_then(|t| t.find_remote(cx, &|s| self.session_matches(s, device_id, conn)))
+                    .is_some()
+            })
+    }
+
+    /// Si ya hay una conexión abierta a ese equipo, la trae al frente, avisa y devuelve true.
+    /// Las pestañas de ese equipo que ya se habían cortado se cierran (las reemplaza la nueva).
+    pub fn focus_existing_connection(&mut self, device_id: Option<Uuid>, conn: &str, label: &str, cx: &mut Context<Self>) -> bool {
+        let hosts: Vec<_> = cx
+            .windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<session_tabs::SessionTabs>())
+            .collect();
+        let me = &*self;
+        for h in &hosts {
+            let found = h
+                .read(cx)
+                .ok()
+                .and_then(|t| t.find_remote(cx, &|s| me.session_matches(s, device_id, conn)));
+            if let Some(idx) = found {
+                let notice = format!("Ya tenés una conexión abierta con {label}: es esta.");
+                let _ = h.update(cx, |t, window, cx| {
+                    t.select(idx, cx);
+                    t.notify_remote(idx, notice, cx);
+                    window.activate_window();
                 });
-                view
-            },
-        );
+                self.connect_status = format!("Ya tenés una conexión abierta con {label}.");
+                self.connect_auth_popup = None;
+                cx.notify();
+                return true;
+            }
+        }
+        let matcher = |s: &RemoteSession| me.session_matches(s, device_id, conn);
+        let _ = &matcher;
+        let devices = self.devices.clone();
+        let conn_n = normalize_conn_code(conn);
+        for h in hosts {
+            let devices = devices.clone();
+            let conn_n = conn_n.clone();
+            let _ = h.update(cx, |t, _, cx| {
+                t.drop_ended_remote(cx, &|s| match s.target_ref() {
+                    Some(ReconnectTarget::Managed { device_id: d, .. }) => {
+                        Some(*d) == device_id
+                            || devices.iter().any(|x| x.id == *d && normalize_conn_code(&x.public_code) == conn_n && !conn_n.is_empty())
+                    }
+                    Some(ReconnectTarget::Direct { connection_id, .. }) => {
+                        let c = normalize_conn_code(connection_id);
+                        (!conn_n.is_empty() && c == conn_n)
+                            || device_id.is_some_and(|did| devices.iter().any(|x| x.id == did && normalize_conn_code(&x.public_code) == c))
+                    }
+                    None => false,
+                });
+            });
+        }
+        false
+    }
+
+    /// Trae al frente las ventanas de conexiones abiertas.
+    pub fn focus_viewers(&mut self, cx: &mut Context<Self>) {
+        for h in cx.windows().into_iter().filter_map(|w| w.downcast::<session_tabs::SessionTabs>()) {
+            let _ = h.update(cx, |_, window, _| window.activate_window());
+        }
     }
 
     pub fn login(&mut self, cx: &mut Context<Self>) {
@@ -1910,6 +2532,7 @@ impl Client {
         self.sharing_group_id = None;
         self.add_computer_modal_group = None;
         self.add_contact_modal_group = None;
+        self.add_hub = None;
         self.oc_selection = None;
         self.groups_initialized = false;
         self.group_action_msg.clear();
@@ -1961,7 +2584,8 @@ impl Client {
                 .await;
             this.update(cx, |this, cx| {
                 if let Ok(d) = res {
-                    this.devices = d;
+                    this.apply_device_list(d, cx);
+                    this.last_dev_refresh = Instant::now();
                     this.load_device_alerts(cx);
                 }
                 cx.notify();
@@ -2289,6 +2913,17 @@ impl Client {
     }
 
     pub fn move_device_to_group(&mut self, device_id: Uuid, group_id: Option<Uuid>, cx: &mut Context<Self>) {
+        // Se ve al instante (arrastrar y soltar, menú «Mover a»); la recarga confirma.
+        if let Some(d) = self.devices.iter_mut().find(|d| d.id == device_id) {
+            if d.group_id == group_id {
+                return;
+            }
+            d.group_id = group_id;
+            cx.notify();
+        }
+        if self.auth.as_ref().is_some_and(|a| a.token == "demo") {
+            return;
+        }
         let Some(auth) = &self.auth else { return };
         let base = self.base_url(cx);
         let tok = auth.token.clone();
@@ -2374,6 +3009,10 @@ impl Client {
         self.agenda_company_in = cx.new(|cx| InputState::new(window, cx).placeholder("Empresa").default_value(company));
         self.agenda_contact_in = cx.new(|cx| InputState::new(window, cx).placeholder("Contacto / Teléfono / Email").default_value(contact));
         self.agenda_notes_in = cx.new(|cx| InputState::new(window, cx).placeholder("Notas / Descripción").default_value(notes));
+        let has_pw = device_id.is_some_and(|did| self.cfg.device_passwords.contains_key(&did.to_string()));
+        let ph = if has_pw { "Guardada · escribí otra para cambiarla" } else { "Contraseña fija del equipo (opcional)" };
+        self.edit_password_in = cx.new(|cx| InputState::new(window, cx).placeholder(ph).masked(true));
+        self.edit_pw_clear = false;
         self.editing_device = Some((device_id, existing.map(|a| a.id).or(agenda_id), label));
         cx.notify();
     }
@@ -2386,12 +3025,18 @@ impl Client {
         };
         let base = self.base_url(cx);
         let tok = auth.token.clone();
-        self.connect_status = format!("Enviando paquete mágico Wake-on-LAN a {hostname}…");
+        self.connect_status = format!("Comprobando si {hostname} ya está encendido…");
         cx.notify();
+        type WolOutcome = (Vec<DeviceDto>, Option<agentdesk_protocol::WolResponse>);
         cx.spawn(async move |this, cx| {
-            let res: Result<agentdesk_protocol::WolResponse, String> = cx
+            let res: Result<WolOutcome, String> = cx
                 .background_executor()
                 .spawn(async move {
+                    // Estado fresco antes de despertar: si ya está en línea no hace falta.
+                    let list = shell::fetch_devices(&base, &tok)?;
+                    if list.iter().any(|d| d.id == device_id && d.status.to_lowercase().contains("online")) {
+                        return Ok((list, None));
+                    }
                     let r = reqwest::blocking::Client::new()
                         .post(format!("{base}/api/v1/devices/{device_id}/wol"))
                         .bearer_auth(tok)
@@ -2406,13 +3051,21 @@ impl Client {
                             .unwrap_or(txt);
                         return Err(msg);
                     }
-                    r.json().map_err(|e| e.to_string())
+                    let resp = r.json().map_err(|e| e.to_string())?;
+                    Ok((list, Some(resp)))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 match res {
-                    Ok(resp) => {
-                        this.connect_status = resp.message;
+                    Ok((list, None)) => {
+                        this.apply_device_list(list, cx);
+                        this.connect_status = format!("{hostname} ya está encendido: no hace falta Wake-on-LAN.");
+                    }
+                    Ok((list, Some(resp))) => {
+                        this.apply_device_list(list, cx);
+                        this.connect_status = format!("{} · Esperando que {hostname} encienda…", resp.message);
+                        this.wol_watch = Some((device_id, hostname.clone(), Instant::now()));
+                        this.last_dev_refresh = Instant::now();
                     }
                     Err(e) => {
                         this.connect_status = format!("Wake-on-LAN: {e}");
@@ -2495,6 +3148,20 @@ impl Client {
             self.edit_icon_kind.clone()
         };
         let accent_color = self.edit_accent_color.clone();
+        if let Some(did) = device_id {
+            let new_pw = self.edit_password_in.read(cx).value().trim().to_string();
+            if !new_pw.is_empty() {
+                self.cfg.set_device_password(did, Some(&new_pw));
+            } else if self.edit_pw_clear {
+                self.cfg.set_device_password(did, None);
+            }
+            let _ = self.cfg.save(&self.config_path);
+            // Se ve al instante, sin esperar la recarga del servidor.
+            if let Some(d) = self.devices.iter_mut().find(|d| d.id == did) {
+                d.icon_kind = icon_kind.clone();
+                d.accent_color = accent_color.clone();
+            }
+        }
         let group_id = self
             .new_agenda_group_idx
             .checked_sub(1)
@@ -2899,6 +3566,9 @@ impl Client {
         let tok = auth.token.clone();
         let k = kind.to_string();
         self.rmm_diag_output = format!("Consultando {kind}…");
+        self.rmm_diag_kind = kind.to_string();
+        self.rmm_diag_device = Some(did);
+        self.rmm_diag_value = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -2924,8 +3594,12 @@ impl Client {
                             this.rmm_hw_snapshot = Some(hw);
                         }
                         this.rmm_diag_output = serde_json::to_string_pretty(&v).unwrap_or_default();
+                        this.rmm_diag_value = Some(v);
                     }
-                    Err(e) => this.rmm_diag_output = format!("Error: {e}"),
+                    Err(e) => {
+                        this.rmm_diag_output = format!("Error: {e}");
+                        this.rmm_diag_value = Some(serde_json::json!({ "ok": false, "error": e }));
+                    }
                 }
                 cx.notify();
             })
@@ -2993,6 +3667,15 @@ impl Client {
         let base = self.base_url(cx);
         let tok = auth.token.clone();
         self.rmm_cmd_output = format!("Ejecutando {cmd}…");
+        self.term_log.push(rmm_views::TermEntry {
+            shell: shell.clone(),
+            cmd: cmd.clone(),
+            out: String::new(),
+            exit: None,
+            ms: 0,
+        });
+        let log_idx = self.term_log.len() - 1;
+        self.term_scroll.scroll_to_bottom();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -3018,6 +3701,19 @@ impl Client {
             this.update(cx, |this, cx| {
                 match res {
                     Ok(c) => {
+                        if let Some(e) = this.term_log.get_mut(log_idx) {
+                            let mut out = c.stdout.trim_end().to_string();
+                            if !c.stderr.trim().is_empty() {
+                                if !out.is_empty() {
+                                    out.push('\n');
+                                }
+                                out.push_str(c.stderr.trim_end());
+                            }
+                            e.out = out;
+                            e.exit = Some(c.exit_code);
+                            e.ms = c.duration_ms;
+                        }
+                        this.term_scroll.scroll_to_bottom();
                         this.rmm_cmd_output = format!(
                             "$ {} ({} ms, exit={})\n{}{}",
                             c.command,
@@ -3031,7 +3727,13 @@ impl Client {
                             }
                         );
                     }
-                    Err(e) => this.rmm_cmd_output = format!("Error: {e}"),
+                    Err(e) => {
+                        if let Some(t) = this.term_log.get_mut(log_idx) {
+                            t.out = format!("Error: {e}");
+                            t.exit = Some(-1);
+                        }
+                        this.rmm_cmd_output = format!("Error: {e}");
+                    }
                 }
                 cx.notify();
             })
@@ -3815,12 +4517,73 @@ impl Client {
         if prompt.is_empty() || self.ai_busy {
             return;
         }
+        self.ai_prompt = cx.new(|cx| InputState::new(window, cx).placeholder("Preguntá sobre un equipo o un problema…"));
+        self.bind_ai_prompt_enter(&self.ai_prompt, window, cx);
+        let _ = auth;
+        self.send_ai_chat(prompt, None, cx);
+    }
+
+    /// Abre el chat de IA (copiloto) en su propia ventana, con el historial al costado.
+    pub fn open_ai_window(&mut self, cx: &mut Context<Self>) {
+        let Some(auth) = &self.auth else { return };
+        let dev = self.ai_device_idx.checked_sub(1).and_then(|i| self.devices.get(i)).cloned();
+        let (target, label, linux, did) = match &dev {
+            Some(d) => (
+                crate::ai_copilot::CopilotTarget::Device(d.id),
+                format!("{} ({})", d.hostname, d.public_code),
+                crate::os_icons::os_family(&d.os_name) != crate::os_icons::OsFamily::Windows || d.kind == "server",
+                Some(d.id),
+            ),
+            None => (crate::ai_copilot::CopilotTarget::General, "Consultas generales".to_string(), false, None),
+        };
+        crate::ai_copilot::open_copilot_window(
+            self.base_url(cx),
+            Some(auth.token.clone()),
+            target,
+            label,
+            linux,
+            self.dark,
+            self.ai_chat_session_id,
+            did,
+            cx,
+        );
+    }
+
+    /// Pide a la IA que lea los logs del equipo (errores, servicios caídos,
+    /// eventos críticos) y explique los problemas con su solución.
+    pub fn analyze_logs_with_ai(&mut self, device_id: Uuid, cx: &mut Context<Self>) {
+        if self.auth.is_none() {
+            self.login_open = true;
+            cx.notify();
+            return;
+        }
+        self.show_ai = true;
+        if !self.is_ai_connected() {
+            self.ai_status = "Conectá un proveedor de IA para analizar los logs.".into();
+            self.open_ai_config(cx);
+            return;
+        }
+        if let Some(i) = self.devices.iter().position(|d| d.id == device_id) {
+            if self.ai_device_idx != i + 1 {
+                self.ai_device_idx = i + 1;
+                self.start_new_ai_session(cx);
+                self.load_ai_chat_sessions(cx);
+            }
+        }
+        if self.ai_busy {
+            return;
+        }
+        self.send_ai_chat(LOGS_ANALYSIS_PROMPT.to_string(), Some("logs"), cx);
+    }
+
+    fn send_ai_chat(&mut self, prompt: String, diagnostic_kind: Option<&'static str>, cx: &mut Context<Self>) {
+        let Some(auth) = &self.auth else { return };
         let device_id = self
             .ai_device_idx
             .checked_sub(1)
             .and_then(|i| self.devices.get(i))
             .map(|d| d.id);
-        let include_diagnostics = self.ai_include_diag && device_id.is_some();
+        let include_diagnostics = (self.ai_include_diag || diagnostic_kind.is_some()) && device_id.is_some();
         let active_model = if self.ai_chat_model.trim().is_empty() {
             self.ai_selected_model.clone()
         } else {
@@ -3834,9 +4597,10 @@ impl Client {
         let chat_session_id = self.ai_chat_session_id;
         let base = self.base_url(cx);
         let tok = auth.token.clone();
-        self.ai_prompt = cx.new(|cx| InputState::new(window, cx).placeholder("Preguntá sobre un equipo o un problema…"));
-        self.bind_ai_prompt_enter(&self.ai_prompt, window, cx);
         self.ai_busy = true;
+        if diagnostic_kind == Some("logs") {
+            self.ai_status = "Leyendo los logs del equipo y analizando con IA…".into();
+        }
         self.ai_reply.clear();
         cx.notify();
         let prompt_sent = prompt.clone();
@@ -3845,7 +4609,7 @@ impl Client {
                 .background_executor()
                 .spawn(async move {
                     let r = reqwest::blocking::Client::builder()
-                        .timeout(Duration::from_secs(90))
+                        .timeout(Duration::from_secs(150))
                         .build()
                         .map_err(|e| e.to_string())?
                         .post(format!("{base}/api/v1/ai/chat"))
@@ -3859,6 +4623,8 @@ impl Client {
                             chat_session_id,
                             model: if active_model.is_empty() { None } else { Some(active_model) },
                             reasoning_effort: if active_effort.is_empty() { None } else { Some(active_effort) },
+                            // Con equipo: diagnóstico de salud (medidores) salvo que se pida otro.
+                            diagnostic_kind: diagnostic_kind.or(if include_diagnostics { Some("health") } else { None }).map(str::to_string),
                         })
                         .send()
                         .map_err(|e| e.to_string())?;
@@ -3890,6 +4656,7 @@ impl Client {
                         });
                         this.ai_status = format!("{} · {} ({})", a.provider_used, a.model_used, a.reasoning_effort);
                         this.load_ai_chat_sessions(cx);
+                        this.load_ai_usage(cx);
                     }
                     Err(e) => this.ai_status = format!("Error IA: {e}"),
                 }
@@ -4087,33 +4854,6 @@ impl Client {
     fn render_ai_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let connected = self.is_ai_connected();
-        let dev_idx = self.ai_device_idx;
-        let dev_label = if dev_idx == 0 {
-            "Equipo: General".to_string()
-        } else {
-            self.devices
-                .get(dev_idx - 1)
-                .map(|d| format!("Equipo: {}", d.hostname))
-                .unwrap_or_else(|| "Equipo: General".into())
-        };
-        let active_model = if self.ai_chat_model.trim().is_empty() {
-            self.ai_selected_model.clone()
-        } else {
-            self.ai_chat_model.clone()
-        };
-        let active_effort = if self.ai_chat_effort.trim().is_empty() {
-            self.ai_reasoning_effort.clone()
-        } else {
-            self.ai_chat_effort.clone()
-        };
-        let current_efforts = self
-            .ai_models_info
-            .iter()
-            .find(|(id, _, _)| id == &active_model)
-            .map(|(_, _, e)| e.clone())
-            .filter(|e| !e.is_empty())
-            .unwrap_or_else(|| vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]);
-
         div()
             .flex()
             .flex_col()
@@ -4138,6 +4878,10 @@ impl Client {
                             .gap_1()
                             .when(connected, |d| {
                                 d.child(
+                                    crate::ui::icon_btn_sm("ai-detach", IconName::ExternalLink, "Abrir el chat en una ventana (con historial)", false, p)
+                                        .on_click(cx.listener(|this, _, _, cx| this.open_ai_window(cx))),
+                                )
+                                .child(
                                     subtle_button("+ Nueva sesión", "ai-new-sess", p)
                                         .id("ai-new-sess")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -4190,8 +4934,7 @@ impl Client {
                                     if this.auth.is_none() {
                                         this.login_open = true;
                                     } else {
-                                        this.page = Page::Ai;
-                                        this.ai_subtab = "oauth";
+                                        this.open_ai_config(cx);
                                     }
                                     cx.notify();
                                 })),
@@ -4202,37 +4945,9 @@ impl Client {
                 let sessions = self.ai_chat_sessions.clone();
                 let msgs = self.ai_chat_messages.clone();
                 let active_sid = self.ai_chat_session_id;
-                let models_info = self.ai_models_info.clone();
-                let picker_open = self.ai_chat_model_picker_open;
+                let controls = self.render_ai_chat_controls(p, cx);
 
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            subtle_button(dev_label, "chat-pick-dev", p)
-                                .id("chat-pick-dev")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    let n = this.devices.len() + 1;
-                                    this.ai_device_idx = (this.ai_device_idx + 1) % n;
-                                    this.start_new_ai_session(cx);
-                                    this.load_ai_chat_sessions(cx);
-                                })),
-                        )
-                        .child(
-                            subtle_button(
-                                if self.ai_include_diag { "Con RMM" } else { "Sin RMM" },
-                                "chat-tog-rmm",
-                                p,
-                            )
-                            .id("chat-tog-rmm")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ai_include_diag = !this.ai_include_diag;
-                                cx.notify();
-                            })),
-                        ),
-                )
+                d.child(controls)
                 .when(!sessions.is_empty(), |d2| {
                     d2.child(
                         div()
@@ -4301,82 +5016,30 @@ impl Client {
                                         .text_color(rgb(p.muted))
                                         .child(format!("{} ({})", m.model_used, m.reasoning_effort)),
                                 )
-                                .child(div().text_sm().child(m.reply))
+                                .child(crate::md::render(
+                                    &match m.reply.find("```agentdesk-actions") {
+                                        Some(i) => m.reply[..i].trim_end().to_string(),
+                                        None => m.reply.clone(),
+                                    },
+                                    p,
+                                ))
                         }))
                         .when(self.ai_busy, |d2| {
                             d2.child(div().text_xs().text_color(rgb(p.accent)).child("Consultando con IA…"))
                         }),
                 )
+                .child(div().text_xs().text_color(rgb(p.muted)).child(self.ai_status.clone()))
                 .child(
                     div()
                         .flex()
-                        .flex_wrap()
                         .items_center()
-                        .gap_1()
+                        .gap(px(6.))
+                        .child(Input::new(&self.ai_prompt).flex_1().min_w_0())
                         .child(
-                            subtle_button(active_model.to_string(), "chat-model-tog", p)
-                                .id("chat-model-tog")
-                                .when(picker_open, |b| b.bg(rgb(p.active)).border_color(rgb(p.accent)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ai_chat_model_picker_open = !this.ai_chat_model_picker_open;
-                                    if this.ai_chat_model_picker_open && this.ai_models_info.is_empty() {
-                                        this.load_ai_models(cx);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .children(current_efforts.into_iter().map(|eff| {
-                            let e_click = eff.clone();
-                            let is_eff = eff == active_effort;
-                            subtle_button(eff.clone(), format!("ceff-{eff}"), p)
-                                .id(SharedString::from(format!("ceff-{eff}")))
-                                .when(is_eff, |b| b.bg(rgb(p.active)).border_color(rgb(p.accent)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.ai_chat_effort = e_click.clone();
-                                    cx.notify();
-                                }))
-                        })),
+                            crate::ui::icon_btn_sm("ai-dictate", IconName::Mic, "Dictar la pregunta (dictado de Windows)", false, p)
+                                .on_click(cx.listener(|this, _, window, cx| this.start_ai_dictation(window, cx))),
+                        ),
                 )
-                .when(picker_open, |d2| {
-                    d2.child(
-                        div()
-                            .id("chat-model-list")
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .max_h(px(140.))
-                            .overflow_y_scrollbar()
-                            .p_2()
-                            .rounded_lg()
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .bg(rgb(p.canvas))
-                            .when(models_info.is_empty(), |m| {
-                                m.child(div().text_xs().text_color(rgb(p.muted)).child("Cargando modelos…"))
-                            })
-                            .children(models_info.into_iter().map(|(id, label, _)| {
-                                let id_c = id.clone();
-                                let is_cur = id == active_model;
-                                div()
-                                    .id(SharedString::from(format!("cm-pick-{id}")))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_md()
-                                    .cursor_pointer()
-                                    .bg(rgb(if is_cur { p.active } else { p.canvas }))
-                                    .hover(|s| s.bg(rgb(p.raised)))
-                                    .text_xs()
-                                    .child(label)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.ai_chat_model = id_c.clone();
-                                        this.ai_chat_model_picker_open = false;
-                                        cx.notify();
-                                    }))
-                            })),
-                    )
-                })
-                .child(div().text_xs().text_color(rgb(p.muted)).child(self.ai_status.clone()))
-                .child(Input::new(&self.ai_prompt))
                 .child(
                     action_button(
                         if self.ai_busy { "Consultando con IA…" } else { "Consultar con IA" },
@@ -4583,7 +5246,11 @@ impl Client {
                             div()
                                 .text_xs()
                                 .text_color(rgb(p.text))
-                                .child("Introducí la contraseña que aparece en el equipo de tu asociado:"),
+                                .child(if pop.managed.is_some() {
+                                    "Ingresá la contraseña del equipo (la personal o la que muestra su pantalla):"
+                                } else {
+                                    "Introducí la contraseña que aparece en el equipo de tu asociado:"
+                                }),
                         )
                         .child(Input::new(&self.connect_auth_pw_input).mask_toggle())
                         .when_some(pop.error.clone(), |b, err| {
@@ -4791,7 +5458,13 @@ impl Client {
 }
 
 impl Render for Client {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.connect_auth_reset) {
+            self.connect_auth_pw_input =
+                cx.new(|cx| InputState::new(window, cx).placeholder("Contraseña del equipo").masked(true));
+            self.bind_connect_auth_pw_enter(window, cx);
+            self.connect_auth_pw_input.update(cx, |st, cx| st.focus(window, cx));
+        }
         let p = self.palette();
         let show_ai = self.show_ai;
         let show_notif = self.show_notifications;
@@ -4799,17 +5472,26 @@ impl Render for Client {
         let search_pop = self.render_search_dropdown(p, cx);
         let acct_pop = self.render_account_menu_overlay(p, cx);
         let reconn_pop = self.render_reconnect_dialog(p, cx);
-        let ctx_pop = self.render_device_context_menu(p, cx);
-        let grp_ctx_pop = self.render_group_context_menu(p, cx);
+        let viewport = window.viewport_size();
+        let ctx_pop = self.render_device_context_menu(p, viewport, cx);
+        let grp_ctx_pop = self.render_group_context_menu(p, viewport, cx);
+        let add_hub_pop = self.render_add_hub(p, cx);
+        let local_pw_pop = self.render_local_pw_dialog(p, cx);
+        let delete_pop = self.render_delete_confirm(p, cx);
         let edit_pop = self.render_edit_device_dialog(p, cx);
         let group_modal_pop = self.render_group_modal(p, cx);
         let share_group_pop = self.render_share_group_modal(p, cx);
         let add_comp_pop = self.render_add_computer_modal(p, cx);
         let add_contact_pop = self.render_add_contact_modal(p, cx);
         let connect_auth_pop = self.render_connect_auth_popup(p, cx);
+        let term_pop = self.render_terminal_popup(window, cx);
         let plus_pop = self.render_plus_menu(p, cx);
         let palette_pop = self.render_command_palette(p, cx);
         let incoming_pop = self.render_incoming_banner(p, cx);
+        let update_pop = self.render_update_popup(cx);
+        let ai_cfg_pop = self.render_ai_config_popup(p, cx);
+        let ssh_pop = self.render_ssh_popup(p, cx);
+        let agent_pop = self.render_agent_install_popup(p, cx);
         let rail = self.render_rail(cx);
         let topbar = self.render_topbar(cx);
         let page = self.render_page(cx);
@@ -4876,11 +5558,30 @@ impl Render for Client {
             .when_some(share_group_pop, |this, pop| this.child(pop))
             .when_some(add_comp_pop, |this, pop| this.child(pop))
             .when_some(add_contact_pop, |this, pop| this.child(pop))
+            .when_some(add_hub_pop, |this, pop| this.child(pop))
+            .when_some(local_pw_pop, |this, pop| this.child(pop))
+            .when_some(delete_pop, |this, pop| this.child(pop))
             .when(self.login_open, |this| this.child(self.render_login_dialog(p, cx)))
             .when(self.change_pw_open, |this| this.child(self.render_change_pw_dialog(p, cx)))
+            .when_some(term_pop, |this, pop| this.child(pop))
             .when_some(connect_auth_pop, |this, pop| this.child(pop))
             .when_some(reconn_pop, |this, pop| this.child(pop))
             .when_some(palette_pop, |this, pop| this.child(pop))
+            .when_some(ai_cfg_pop, |this, pop| this.child(pop))
+            .when_some(ssh_pop, |this, pop| this.child(pop))
+            .when_some(agent_pop, |this, pop| this.child(pop))
+            // Versión instalada, discreta abajo a la derecha.
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(4.))
+                    .right(px(10.))
+                    .text_size(px(10.))
+                    .font_family(crate::ui::MONO)
+                    .text_color(rgb(p.faint))
+                    .child(format!("v{}", updater::CURRENT_VERSION)),
+            )
+            .when_some(update_pop, |this, pop| this.child(pop))
     }
 }
 
@@ -5044,85 +5745,190 @@ impl Client {
         )
     }
 
-    fn render_device_context_menu(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_device_context_menu(
+        &mut self,
+        p: Palette,
+        viewport: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         let menu = self.dev_ctx_menu.clone()?;
+        const MENU_W: f32 = 236.;
+        const SUB_W: f32 = 280.;
+        const ROW: f32 = 32.;
+        const HEAD: f32 = 46.;
         let x: f32 = menu.pos.x.into();
         let y: f32 = menu.pos.y.into();
-        let left_px = x.clamp(16.0, 720.0);
-        let top_px = y.clamp(48.0, 340.0);
+        let vw: f32 = viewport.width.into();
+        let vh: f32 = viewport.height.into();
         let did_opt = menu.device_id;
         let aid_opt = menu.agenda_id;
         let hidx_opt = menu.history_idx;
         let host = menu.hostname.clone();
         let conn_code = menu.connection_id.clone();
+        let dev = did_opt.and_then(|did| self.devices.iter().find(|d| d.id == did).cloned());
+        let online = dev.as_ref().is_some_and(|d| d.status.to_lowercase().contains("online"));
+        let cur_group = dev.as_ref().and_then(|d| d.group_id);
+        let is_local = dev.as_ref().is_some_and(|d| self.is_local_device(d));
+        let n_items = 6 + usize::from(did_opt.is_some()) + usize::from(dev.is_some() && !online) + usize::from(is_local);
+        let menu_h = HEAD + n_items as f32 * ROW + 28.;
+        let left_px = x.min(vw - MENU_W - SUB_W - 12.).max(8.);
+        let top_px = y.min(vh - menu_h - 8.).max(8.);
 
-        let item = |id: &'static str, icon: IconName, label: &'static str, danger: bool| {
+        let item = |id: &'static str, icon: IconName, label: &'static str, danger: bool, sub: bool| {
+            let fg = if danger { p.danger } else { p.text };
             div()
                 .id(id)
                 .flex()
                 .items_center()
-                .justify_between()
-                .px_3()
-                .py(px(6.))
-                .rounded_md()
+                .gap(px(10.))
+                .h(px(ROW - 2.))
+                .px(px(10.))
+                .rounded(px(7.))
                 .cursor_pointer()
-                .text_xs()
-                .text_color(rgb(if danger { p.danger } else { p.text }))
+                .text_sm()
+                .text_color(rgb(fg))
                 .hover(|s| s.bg(rgb(p.raised)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(Icon::new(icon).size(px(15.)).text_color(rgb(if danger { p.danger } else { p.muted })))
-                        .child(label),
-                )
+                .child(Icon::new(icon).size(px(16.)).text_color(rgb(if danger { p.danger } else { p.muted })))
+                .child(div().flex_1().child(label))
+                .when(sub, |d| d.child(Icon::new(IconName::ChevronRight).size(px(14.)).text_color(rgb(p.faint))))
         };
-
-        let mut sub_div: Option<Div> = None;
-        if menu.submenu == Some("move") {
-            let mut move_box = div()
-                .w(px(220.))
+        // Al pasar por una entrada normal se cierra el submenú abierto.
+        let close_sub = |this: &mut Self, hovered: &bool, cx: &mut Context<Self>| {
+            if *hovered {
+                if let Some(m) = &mut this.dev_ctx_menu {
+                    if m.submenu.is_some() {
+                        m.submenu = None;
+                        cx.notify();
+                    }
+                }
+            }
+        };
+        let sub_box = |p: Palette| {
+            div()
+                .w(px(SUB_W))
                 .flex()
                 .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded_lg()
+                .gap(px(2.))
+                .p(px(6.))
+                .rounded(px(10.))
                 .border_1()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.panel))
                 .shadow_lg()
-                .child(
-                    div()
-                        .id("ctx-mv-none")
-                        .px_3()
-                        .py(px(6.))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_xs()
-                        .hover(|s| s.bg(rgb(p.raised)))
-                        .child("Mis dispositivos gestionados (Sin grupo)")
-                        .on_click(cx.listener(move |this, _, _, cx| {
+        };
+
+        let mut sub_div: Option<Div> = None;
+        if menu.submenu == Some("connect") {
+            let (h1, h2, h3, h4) = (host.clone(), host.clone(), host.clone(), host.clone());
+            let c_pw = conn_code.clone();
+            let c_conf = conn_code.clone();
+            sub_div = Some(
+                sub_box(p)
+                    .mt(px(HEAD))
+                    .child(item("ctx-conn-confirm", IconName::MousePointer2, "Control remoto (solicitar confirmación)", false, false).on_click(
+                        cx.listener(move |this, _, window, cx| {
                             this.dev_ctx_menu = None;
                             if let Some(did) = did_opt {
-                                this.move_device_to_group(did, None, cx);
+                                this.start_managed_session_with_panel(did, None, true, h1.clone(), None, cx);
+                            } else if let Some(idx) = hidx_opt {
+                                this.reconnect_from_history(idx, Some(window), cx);
+                            } else {
+                                this.connect_status = format!("Solicitud pendiente en {c_conf}");
                             }
                             cx.notify();
-                        })),
-                );
-            for g in self.groups.iter().filter(|g| g.my_permission != "read_only").cloned() {
+                        }),
+                    ))
+                    .child(item("ctx-conn-pw", IconName::KeyRound, "Con contraseña", false, false).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.dev_ctx_menu = None;
+                            let code = if c_pw.trim().is_empty() { h2.clone() } else { c_pw.clone() };
+                            let code_fill = code.clone();
+                            this.quick_id = cx.new(|cx| {
+                                InputState::new(window, cx)
+                                    .placeholder("ID de equipo (ej: 123 456 789)")
+                                    .default_value(code_fill)
+                            });
+                            this.bind_quick_connect_enter(&this.quick_id, window, cx);
+                            this.bind_quick_id_menu(&this.quick_id, window, cx);
+                            this.initiate_connect_by_id(code, true, Some(window), cx);
+                            cx.notify();
+                        },
+                    )))
+                    .when_some(did_opt, |d, did| {
+                        d.child(item("ctx-conn-view", IconName::Eye, "Solo ver", false, false).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.dev_ctx_menu = None;
+                                this.start_managed_session_with_panel(did, None, false, h3.clone(), None, cx);
+                                cx.notify();
+                            },
+                        )))
+                        .child(item("ctx-files", IconName::FolderUp, "Transferir archivos", false, false).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.dev_ctx_menu = None;
+                                this.start_managed_session_with_panel(did, None, true, h4.clone(), Some("files"), cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(item("ctx-rmm", IconName::SquareTerminal, "Terminal y diagnóstico", false, false).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.dev_ctx_menu = None;
+                                if let Some(idx) = this.devices.iter().position(|d| d.id == did) {
+                                    this.rmm_device_idx = idx;
+                                }
+                                this.page = Page::Monitoring;
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            );
+        } else if menu.submenu == Some("move") {
+            let mine_color = crate::shell::MY_DEVICES_COLOR;
+            let mut move_box = sub_box(p).mt(px(HEAD + 3. * ROW)).child(
+                div()
+                    .id("ctx-mv-none")
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(ROW - 2.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_medium()
+                    .hover(|s| s.bg(rgb(p.raised)))
+                    .child(Icon::new(IconName::House).size(px(16.)).text_color(rgb(mine_color)))
+                    .child(div().flex_1().child(crate::shell::MY_DEVICES))
+                    .when(cur_group.is_none(), |d| d.child(Icon::new(IconName::Check).size(px(14.)).text_color(rgb(p.accent))))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dev_ctx_menu = None;
+                        if let Some(did) = did_opt {
+                            this.move_device_to_group(did, None, cx);
+                        }
+                        cx.notify();
+                    })),
+            );
+            let mut groups: Vec<_> = self.groups.iter().filter(|g| g.my_permission != "read_only").cloned().collect();
+            groups.sort_by_key(|g| (!self.group_is_mine(g), g.name.to_lowercase()));
+            for g in groups {
                 let gid = g.id;
-                let gname = g.name.clone();
+                let color = self.group_color(gid, p);
                 move_box = move_box.child(
                     div()
                         .id(SharedString::from(format!("ctx-mv-{gid}")))
-                        .px_3()
-                        .py(px(6.))
-                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(ROW - 2.))
+                        .px(px(10.))
+                        .rounded(px(7.))
                         .cursor_pointer()
-                        .text_xs()
+                        .text_sm()
                         .hover(|s| s.bg(rgb(p.raised)))
-                        .child(gname)
+                        .child(Icon::new(IconName::Folder).size(px(16.)).text_color(rgb(color)))
+                        .child(div().flex_1().min_w_0().truncate().child(g.name.clone()))
+                        .when(cur_group == Some(gid), |d| {
+                            d.child(Icon::new(IconName::Check).size(px(14.)).text_color(rgb(p.accent)))
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.dev_ctx_menu = None;
                             this.expanded_groups.insert(gid);
@@ -5136,15 +5942,19 @@ impl Client {
             sub_div = Some(move_box);
         }
 
-        let h1 = host.clone();
-        let h2 = host.clone();
-        let h3 = host.clone();
-        let h4 = host.clone();
+        fn open_sub(this: &mut Client, which: &'static str, cx: &mut Context<Client>) {
+            if let Some(m) = &mut this.dev_ctx_menu {
+                if m.submenu != Some(which) {
+                    m.submenu = Some(which);
+                    cx.notify();
+                }
+            }
+        }
         let h_edit = host.clone();
+        let h_det = host.clone();
         let h_msg = host.clone();
         let h_wol = host.clone();
-        let c_pw = conn_code.clone();
-        let c_conf = conn_code.clone();
+        let head_id = if conn_code.trim().is_empty() { String::new() } else { crate::ui::group_id(&conn_code) };
 
         Some(
             div()
@@ -5177,146 +5987,170 @@ impl Client {
                         .top(px(top_px))
                         .flex()
                         .items_start()
-                        .gap_1()
+                        .gap(px(4.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
                         .child(
                             div()
-                                .w(px(250.))
+                                .w(px(MENU_W))
                                 .flex()
                                 .flex_col()
-                                .gap_1()
-                                .p_2()
-                                .rounded_lg()
+                                .gap(px(2.))
+                                .p(px(6.))
+                                .rounded(px(10.))
                                 .border_1()
                                 .border_color(rgb(p.border))
                                 .bg(rgb(p.panel))
                                 .shadow_lg()
-                                .child(item("ctx-conn-confirm", IconName::MousePointer2, "Control remoto (pedir confirmación)", false).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.dev_ctx_menu = None;
-                                        if let Some(did) = did_opt {
-                                            this.start_managed_session_with_panel(did, None, true, h1.clone(), None, cx);
-                                        } else if let Some(idx) = hidx_opt {
-                                            this.reconnect_from_history(idx, Some(window), cx);
-                                        } else {
-                                            this.connect_status = format!("Solicitud pendiente en {c_conf}");
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(item("ctx-conn-pw", IconName::KeyRound, "Control remoto (mediante contraseña)", false).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.dev_ctx_menu = None;
-                                        let code = if c_pw.trim().is_empty() { h2.clone() } else { c_pw.clone() };
-                                        let code_fill = code.clone();
-                                        this.quick_id = cx.new(|cx| {
-                                            InputState::new(window, cx)
-                                                .placeholder("ID de equipo (ej: 123 456 789)")
-                                                .default_value(code_fill)
-                                        });
-                                        this.bind_quick_connect_enter(&this.quick_id, window, cx);
-                                        this.initiate_connect_by_id(code, true, Some(window), cx);
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(item("ctx-conn-view", IconName::Eye, "Presentación (solo vista)", false).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.dev_ctx_menu = None;
-                                        if let Some(did) = did_opt {
-                                            this.start_managed_session_with_panel(did, None, false, h3.clone(), None, cx);
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
-                                .child(item("ctx-msg", IconName::MessageSquare, "Enviar un mensaje de chat", false).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.dev_ctx_menu = None;
-                                        if let Some(did) = did_opt {
-                                            this.start_managed_session_with_panel(did, None, true, h_msg.clone(), Some("chat"), cx);
-                                        } else {
-                                            this.page = Page::Support;
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(item("ctx-files", IconName::FolderUp, "Transferencia de archivos", false).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.dev_ctx_menu = None;
-                                        if let Some(did) = did_opt {
-                                            this.start_managed_session_with_panel(did, None, true, h4.clone(), Some("files"), cx);
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                                .when(did_opt.is_some(), |this| {
-                                    let did = did_opt.unwrap();
-                                    let h_w = h_wol.clone();
-                                    this.child(item("ctx-wol", IconName::Power, "Encender (Wake-on-LAN)", false).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.dev_ctx_menu = None;
-                                            this.trigger_wol(did, h_w.clone(), cx);
-                                        }),
-                                    ))
-                                    .child(item("ctx-rmm", IconName::Activity, "Diagnóstico y Terminal (RMM)", false).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.dev_ctx_menu = None;
-                                            if let Some(idx) = this.devices.iter().position(|d| d.id == did) {
-                                                this.rmm_device_idx = idx;
+                                .child(
+                                    div()
+                                        .h(px(HEAD - 6.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .px(px(10.))
+                                        .mb(px(4.))
+                                        .border_b_1()
+                                        .border_color(rgb(p.border))
+                                        .child(crate::ui::dot(if online { p.success } else { p.faint }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .child(div().text_sm().font_semibold().truncate().child(host.clone()))
+                                                .when(!head_id.is_empty(), |d| {
+                                                    d.child(
+                                                        div()
+                                                            .font_family(crate::ui::MONO)
+                                                            .text_xs()
+                                                            .text_color(rgb(p.faint))
+                                                            .child(head_id.clone()),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    item("ctx-connect", IconName::Cable, "Conectar", false, true)
+                                        .when(menu.submenu == Some("connect"), |d| d.bg(rgb(p.raised)))
+                                        .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                            if *h {
+                                                open_sub(this, "connect", cx);
                                             }
-                                            this.page = Page::Monitoring;
+                                        }))
+                                        .on_click(cx.listener(|this, _, _, cx| open_sub(this, "connect", cx))),
+                                )
+                                .child(
+                                    item("ctx-details", IconName::Info, "Mostrar detalles", false, false)
+                                        .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.dev_ctx_menu = None;
+                                            if let Some(did) = did_opt {
+                                                this.selected_device_id = Some(did);
+                                                this.drawer_tab = "general";
+                                                this.page = Page::Devices;
+                                            } else {
+                                                this.start_edit_device(did_opt, aid_opt, h_det.clone(), window, cx);
+                                            }
                                             cx.notify();
-                                        }),
-                                    ))
-                                    .child(
-                                        item("ctx-move", IconName::Folder, "Mover a grupo", false)
-                                            .child(div().text_xs().text_color(rgb(p.muted)).child("›"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(m) = &mut this.dev_ctx_menu {
-                                                    m.submenu = if m.submenu == Some("move") { None } else { Some("move") };
+                                        })),
+                                )
+                                .child(
+                                    item("ctx-props", IconName::Pencil, "Editar", false, false)
+                                        .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.dev_ctx_menu = None;
+                                            this.start_edit_device(did_opt, aid_opt, h_edit.clone(), window, cx);
+                                        })),
+                                )
+                                .when(did_opt.is_some(), |d| {
+                                    d.child(
+                                        item("ctx-move", IconName::FolderInput, "Mover a", false, true)
+                                            .when(menu.submenu == Some("move"), |d| d.bg(rgb(p.raised)))
+                                            .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                                if *h {
+                                                    open_sub(this, "move", cx);
                                                 }
+                                            }))
+                                            .on_click(cx.listener(|this, _, _, cx| open_sub(this, "move", cx))),
+                                    )
+                                })
+                                .when(is_local, |d| {
+                                    d.child(
+                                        item("ctx-local-pw", IconName::KeyRound, "Fijar contraseña", false, false)
+                                            .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dev_ctx_menu = None;
+                                                this.local_pw_dialog = true;
                                                 cx.notify();
                                             })),
                                     )
                                 })
-                                .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
-                                .child(item("ctx-props", IconName::Settings, "Propiedades", false).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.dev_ctx_menu = None;
-                                        this.start_edit_device(did_opt, aid_opt, h_edit.clone(), window, cx);
-                                    }),
-                                ))
-                                .child(item("ctx-delete", IconName::Trash, "Eliminar", true).on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.dev_ctx_menu = None;
-                                        if let Some(aid) = aid_opt {
-                                            this.delete_agenda_entry(aid, cx);
-                                        } else if let Some(idx) = hidx_opt {
-                                            this.remove_history_entry(idx, cx);
-                                        } else if let Some(did) = did_opt {
-                                            if let Some(ag) = this.agenda.iter().find(|a| a.device_id == Some(did)).map(|a| a.id) {
-                                                this.delete_agenda_entry(ag, cx);
+                                .child(
+                                    item("ctx-msg", IconName::MessageSquare, "Enviar mensaje", false, false)
+                                        .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dev_ctx_menu = None;
+                                            if let Some(did) = did_opt {
+                                                this.start_managed_session_with_panel(did, None, true, h_msg.clone(), Some("chat"), cx);
                                             } else {
-                                                this.move_device_to_group(did, None, cx);
+                                                this.page = Page::Support;
                                             }
-                                        }
-                                        cx.notify();
-                                    },
-                                ))),
+                                            cx.notify();
+                                        })),
+                                )
+                                .when_some(did_opt.filter(|_| dev.is_some() && !online), |d, did| {
+                                    d.child(
+                                        item("ctx-wol", IconName::Power, "Encender (Wake-on-LAN)", false, false)
+                                            .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dev_ctx_menu = None;
+                                                this.trigger_wol(did, h_wol.clone(), cx);
+                                            })),
+                                    )
+                                })
+                                .child(div().my(px(3.)).h(px(1.)).bg(rgb(p.border)))
+                                .child(
+                                    item("ctx-delete", IconName::Trash, "Eliminar", true, false)
+                                        .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dev_ctx_menu = None;
+                                            if let Some(did) = did_opt.filter(|did| this.devices.iter().any(|d| d.id == *did)) {
+                                                this.ask_delete_device(did, cx);
+                                            } else if let Some(aid) = aid_opt {
+                                                this.delete_agenda_entry(aid, cx);
+                                            } else if let Some(idx) = hidx_opt {
+                                                this.remove_history_entry(idx, cx);
+                                            } else if let Some(did) = did_opt {
+                                                if let Some(ag) = this.agenda.iter().find(|a| a.device_id == Some(did)).map(|a| a.id) {
+                                                    this.delete_agenda_entry(ag, cx);
+                                                } else {
+                                                    this.move_device_to_group(did, None, cx);
+                                                }
+                                            }
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                         .when_some(sub_div, |this, sub| this.child(sub)),
                 ),
         )
     }
 
-    fn render_group_context_menu(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_group_context_menu(
+        &mut self,
+        p: Palette,
+        viewport: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         let menu = self.grp_ctx_menu.clone()?;
         let x: f32 = menu.pos.x.into();
         let y: f32 = menu.pos.y.into();
-        let left_px = x.clamp(16.0, 740.0);
-        let top_px = y.clamp(48.0, 380.0);
+        let vw: f32 = viewport.width.into();
+        let vh: f32 = viewport.height.into();
+        let left_px = x.min(vw - 240.).max(8.);
+        let top_px = y.min(vh - 360.).max(8.);
         let gid = menu.group_id;
         let can_write = menu.my_permission != "read_only";
         let is_owner = menu.my_permission == "full_control";
@@ -5397,6 +6231,30 @@ impl Client {
                                     }
                                 )),
                         )
+                        .child({
+                            // Color de la carpeta (preferencia local de este equipo).
+                            let cur = self.group_color(gid, p);
+                            let mut sw = div().flex().flex_wrap().gap(px(6.)).px_3().py(px(6.));
+                            for (i, c) in crate::shell::FOLDER_COLORS.iter().copied().enumerate() {
+                                sw = sw.child(
+                                    div()
+                                        .id(SharedString::from(format!("gctx-color-{i}")))
+                                        .size(px(18.))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(rgb(c))
+                                        .border_2()
+                                        .border_color(rgb(if c == cur { p.text } else { p.panel }))
+                                        .hover(|s| s.border_color(rgb(p.muted)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_group_color(gid, c);
+                                            this.grp_ctx_menu = None;
+                                            cx.notify();
+                                        })),
+                                );
+                            }
+                            sw
+                        })
                         .when(can_write, |this| {
                             this.child(item("gctx-add-comp", IconName::Monitor, "Agregar ordenador", false).on_click(
                                 cx.listener(move |this, _, window, cx| {
@@ -5452,16 +6310,250 @@ impl Client {
     }
 
     fn render_edit_device_dialog(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        use crate::ui::{hex_color, icon_btn, icon_btn_sm, tip, DEVICE_COLORS, MONO};
         let (did_opt, _, label) = self.editing_device.clone()?;
-        let grp_label = self
-            .new_agenda_group_idx
-            .checked_sub(1)
-            .and_then(|i| self.groups.get(i))
-            .map(|g| format!("Grupo: {}", g.name))
-            .unwrap_or_else(|| "Grupo: Sin grupo (General)".into());
+        let dev = did_opt.and_then(|did| self.devices.iter().find(|d| d.id == did).cloned());
         let cur_icon = self.edit_icon_kind.clone();
         let cur_color = self.edit_accent_color.clone();
+        let cur_group = self.new_agenda_group_idx;
+        let has_pw = did_opt.is_some_and(|did| self.cfg.device_passwords.contains_key(&did.to_string())) && !self.edit_pw_clear;
+        let tint = hex_color(&cur_color).unwrap_or(p.accent);
+        let os_name = dev.as_ref().map(|d| d.os_name.clone()).unwrap_or_default();
+        let kind = dev.as_ref().map(|d| d.kind.clone()).unwrap_or_default();
+        let online = dev.as_ref().is_some_and(|d| d.status.to_lowercase().contains("online"));
 
+        let section = |icon: IconName, title: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_xs()
+                .font_semibold()
+                .text_color(rgb(p.muted))
+                .child(Icon::new(icon).size(px(14.)))
+                .child(title)
+        };
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(48.))
+                    .rounded(px(13.))
+                    .bg(rgba((tint << 8) | 0x2E))
+                    .text_color(rgb(tint))
+                    .child(crate::os_icons::device_os_icon(&cur_icon, &os_name, &kind).size(px(24.))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(div().text_base().font_semibold().truncate().child(label.clone()))
+                    .when_some(dev.clone(), |d, dev| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child(div().size(px(7.)).rounded_full().bg(rgb(if online { p.success } else { p.faint })))
+                                .child(div().font_family(MONO).child(dev.public_code.clone()))
+                                .child("·")
+                                .child(div().truncate().child(format!("{} ({})", dev.os_name, dev.os_arch))),
+                        )
+                    }),
+            )
+            .child(icon_btn_sm("ed-close", IconName::X, "Cerrar", false, p).on_click(cx.listener(|this, _, _, cx| {
+                this.editing_device = None;
+                cx.notify();
+            })));
+
+        let data = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(section(IconName::IdCard, "DATOS"))
+            .child(Input::new(&self.agenda_alias_in).prefix(Icon::new(IconName::Tag).size(px(15.))))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(div().flex_1().child(Input::new(&self.agenda_company_in).prefix(Icon::new(IconName::Building2).size(px(15.)))))
+                    .child(div().flex_1().child(Input::new(&self.agenda_contact_in).prefix(Icon::new(IconName::Phone).size(px(15.))))),
+            )
+            .child(Input::new(&self.agenda_notes_in).prefix(Icon::new(IconName::StickyNote).size(px(15.))));
+
+        let password = did_opt.map(|_| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section(IconName::KeyRound, "CONTRASEÑA FIJA"))
+                        .when(has_pw, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_xs()
+                                    .text_color(rgb(p.success))
+                                    .child(Icon::new(IconName::ShieldCheck).size(px(13.)))
+                                    .child("Guardada"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().child(Input::new(&self.edit_password_in).mask_toggle().prefix(Icon::new(IconName::Lock).size(px(15.)))))
+                        .when(has_pw, |d| {
+                            d.child(icon_btn("ed-pw-del", IconName::Trash, "Olvidar la contraseña guardada", false, p).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.edit_pw_clear = true;
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(p.faint))
+                        .child("Si el cliente tiene una contraseña fija, guardala acá: Conectar la usa sin preguntar. Se guarda cifrada solo en esta PC."),
+                )
+        });
+
+        let icons = [
+            ("desktop", IconName::Monitor, "PC"),
+            ("laptop", IconName::Laptop, "Portátil"),
+            ("server", IconName::Server, "Servidor"),
+            ("database", IconName::Database, "Base de datos"),
+            ("network", IconName::Network, "Red / Router"),
+            ("cloud", IconName::Globe, "Nube"),
+            ("camera", IconName::Camera, "Cámara"),
+        ];
+        let mut icon_row = div().flex().flex_wrap().gap(px(6.));
+        for (k, icon, name) in icons {
+            let on = cur_icon == k;
+            icon_row = icon_row.child(
+                div()
+                    .id(SharedString::from(format!("ed-ic-{k}")))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(40.))
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgb(if on { tint } else { p.border }))
+                    .bg(if on { rgba((tint << 8) | 0x26) } else { rgb(p.raised).into() })
+                    .text_color(rgb(if on { tint } else { p.muted }))
+                    .hover(|s| s.text_color(rgb(p.text)))
+                    .tooltip(tip(name))
+                    .child(Icon::new(icon).size(px(19.)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_icon_kind = k.to_string();
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut color_row = div().flex().flex_wrap().items_center().gap(px(10.));
+        for hex in DEVICE_COLORS {
+            let on = cur_color.eq_ignore_ascii_case(hex);
+            let col = hex_color(hex);
+            color_row = color_row.child(
+                div()
+                    .id(SharedString::from(format!("ed-col-{}", if hex.is_empty() { "auto" } else { hex })))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(30.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(rgb(if on { p.text } else { p.panel }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(22.))
+                            .rounded_full()
+                            .when_some(col, |d, c| d.bg(rgb(c)))
+                            .when(col.is_none(), |d| d.border_1().border_color(rgb(p.line2)).text_color(rgb(p.muted)))
+                            .text_color(rgb(0xFFFFFF))
+                            .when(on && col.is_some(), |d| d.child(Icon::new(IconName::Check).size(px(13.))))
+                            .when(col.is_none(), |d| d.text_color(rgb(p.muted)).child(Icon::new(IconName::Ban).size(px(13.)))),
+                    )
+                    .tooltip(tip(if hex.is_empty() { "Sin color (automático)" } else { hex }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.edit_accent_color = hex.to_string();
+                        cx.notify();
+                    })),
+            );
+        }
+        let appearance = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(section(IconName::Palette, "APARIENCIA"))
+            .child(icon_row)
+            .child(color_row);
+
+        let mut group_row = div().flex().flex_wrap().gap(px(6.));
+        let names: Vec<(usize, String)> = std::iter::once((0usize, "Sin grupo".to_string()))
+            .chain(self.groups.iter().enumerate().map(|(i, g)| (i + 1, g.name.clone())))
+            .collect();
+        for (idx, name) in names {
+            let on = cur_group == idx;
+            group_row = group_row.child(
+                div()
+                    .id(SharedString::from(format!("ed-grp-{idx}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_xs()
+                    .border_1()
+                    .border_color(rgb(if on { p.accent } else { p.border }))
+                    .bg(rgb(if on { p.active } else { p.raised }))
+                    .text_color(rgb(if on { p.text } else { p.muted }))
+                    .child(Icon::new(if idx == 0 { IconName::FolderX } else { IconName::Folder }).size(px(13.)))
+                    .child(name)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.new_agenda_group_idx = idx;
+                        cx.notify();
+                    })),
+            );
+        }
+        let folder = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(section(IconName::FolderOpen, "CARPETA"))
+            .child(group_row);
+
+        let sep = || div().h(px(1.)).w_full().bg(rgb(p.border));
         Some(
             div()
                 .absolute()
@@ -5469,122 +6561,46 @@ impl Client {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgba(0x00000088))
+                .bg(rgba(0x0000009A))
                 .child(
                     div()
+                        .id("edit-device-dialog")
                         .flex()
                         .flex_col()
-                        .gap_3()
-                        .w(px(480.))
-                        .p_5()
-                        .rounded_lg()
+                        .w(px(540.))
+                        .max_h(relative(0.92))
+                        .rounded(px(16.))
                         .border_1()
-                        .border_color(rgb(p.border))
+                        .border_color(rgb(p.line2))
                         .bg(rgb(p.panel))
-                        .child(div().font_semibold().child(format!("Propiedades: {label}")))
-                        .when_some(did_opt.and_then(|did| self.devices.iter().find(|d| d.id == did).cloned()), |this, dev| {
-                            this.child(
-                                div()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(rgb(p.raised))
-                                    .text_xs()
-                                    .text_color(rgb(p.muted))
-                                    .child(format!("ID: {} · {} ({}) · {}", dev.public_code, dev.os_name, dev.os_arch, dev.status)),
-                            )
-                        })
-                        .child(Input::new(&self.agenda_alias_in))
-                        .child(Input::new(&self.agenda_company_in))
-                        .child(Input::new(&self.agenda_contact_in))
-                        .child(Input::new(&self.agenda_notes_in))
-                        .child(div().text_xs().font_semibold().text_color(rgb(p.muted)).child("ICONO DEL EQUIPO"))
+                        .shadow_2xl()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(div().px(px(22.)).pt(px(20.)).pb(px(16.)).child(header))
+                        .child(sep())
                         .child(
                             div()
+                                .id("edit-device-body")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
                                 .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .children([
-                                    ("desktop", "PC"),
-                                    ("server", "Servidor"),
-                                    ("laptop", "Portátil"),
-                                    ("database", "Base de datos"),
-                                    ("network", "Red / Router"),
-                                    ("cloud", "Nube"),
-                                    ("camera", "Cámara"),
-                                ].into_iter().map(|(k, lbl)| {
-                                    let ks = k.to_string();
-                                    subtle_button(lbl, SharedString::from(format!("ed-ic-{k}")), p)
-                                        .id(SharedString::from(format!("ed-ic-{k}")))
-                                        .when(cur_icon == k, |b| b.bg(rgb(p.active)).border_color(rgb(p.accent)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.edit_icon_kind = ks.clone();
-                                            cx.notify();
-                                        }))
-                                })),
+                                .flex_col()
+                                .gap(px(18.))
+                                .px(px(22.))
+                                .py(px(18.))
+                                .child(data)
+                                .when_some(password, |d, pw| d.child(pw))
+                                .child(appearance)
+                                .child(folder),
                         )
-                        .child(div().text_xs().font_semibold().text_color(rgb(p.muted)).child("COLOR IDENTIFICADOR"))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .children([
-                                    ("", 0x3B82F6_u32, "Auto"),
-                                    ("#3B82F6", 0x3B82F6_u32, "Azul"),
-                                    ("#10B981", 0x10B981_u32, "Verde"),
-                                    ("#8B5CF6", 0x8B5CF6_u32, "Violeta"),
-                                    ("#F59E0B", 0xF59E0B_u32, "Ámbar"),
-                                    ("#EF4444", 0xEF4444_u32, "Rojo"),
-                                    ("#06B6D4", 0x06B6D4_u32, "Cian"),
-                                    ("#EC4899", 0xEC4899_u32, "Rosa"),
-                                ].into_iter().map(|(hex, preview_rgb, lbl)| {
-                                    let hs = hex.to_string();
-                                    let active = cur_color.eq_ignore_ascii_case(hex);
-                                    div()
-                                        .id(SharedString::from(format!("ed-col-{lbl}")))
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(rgb(if active { p.accent } else { p.border }))
-                                        .bg(rgb(if active { p.active } else { p.raised }))
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .when(!hex.is_empty(), |el| {
-                                            el.child(div().size(px(10.)).rounded_full().bg(rgb(preview_rgb)))
-                                        })
-                                        .child(lbl)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.edit_accent_color = hs.clone();
-                                            cx.notify();
-                                        }))
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    subtle_button(grp_label, "edit-dev-pick-grp", p)
-                                        .id("edit-dev-pick-grp")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let n = this.groups.len() + 1;
-                                            this.new_agenda_group_idx = (this.new_agenda_group_idx + 1) % n;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
+                        .child(sep())
                         .child(
                             div()
                                 .flex()
                                 .justify_end()
                                 .gap_2()
+                                .px(px(22.))
+                                .py(px(14.))
                                 .child(
                                     subtle_button("Cancelar", "cancel-edit-dev", p)
                                         .id("cancel-edit-dev")
@@ -6027,6 +7043,9 @@ fn ws_url_base(base: &str) -> String {
 
 /// Encabezado de página: el título ya está en la barra superior, así que aquí
 /// solo queda la descripción breve (o nada).
+/// Pedido fijo del botón "Analizar logs con IA".
+pub const LOGS_ANALYSIS_PROMPT: &str = "Analizá los logs de este equipo (errores y advertencias recientes, servicios automáticos detenidos, eventos críticos, cierres inesperados de aplicaciones y uso de disco). Listá los problemas reales ordenados por gravedad; para cada uno: qué pasa, causa probable y cómo resolverlo paso a paso. Ignorá el ruido conocido que no afecta al usuario. Si todo está bien, decilo en una línea.";
+
 pub fn page_heading(_title: &'static str, subtitle: &'static str, p: Palette) -> Div {
     div()
         .flex()
@@ -6211,6 +7230,29 @@ fn restore_window_bounds(
 }
 
 fn main() {
+    // Instalador / servicio / ayudante de sesión: antes de todo lo demás (sin ventana ni mutex).
+    #[cfg(windows)]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--service") {
+            winsvc::service::dispatch();
+            return;
+        }
+        if args.iter().any(|a| a == "--session-helper") {
+            winsvc::session_ui::run();
+            return;
+        }
+        if args.iter().any(|a| a == "--install") {
+            std::process::exit(winsvc::install::cli_install(&args));
+        }
+        if args.iter().any(|a| a == "--uninstall") {
+            std::process::exit(winsvc::install::cli_uninstall(&args));
+        }
+        if winsvc::setup_wizard::wanted() {
+            winsvc::setup_wizard::run();
+            return;
+        }
+    }
     startup_log("process started");
     updater::after_update_startup();
     let previous_panic_hook = std::panic::take_hook();
@@ -6219,9 +7261,58 @@ fn main() {
         previous_panic_hook(info);
     }));
 
+    if std::env::args().any(|a| a == "--fs-demo") {
+        file_browser::run_demo(|cx| apply_theme(cx, ThemeMode::Dark));
+        return;
+    }
+    // `--ssh-demo host:puerto usuario`: la terminal SSH integrada por TCP directo (sin servidor AgentDesk).
+    if let Some(i) = std::env::args().position(|a| a == "--ssh-demo") {
+        let args: Vec<String> = std::env::args().collect();
+        let addr = args.get(i + 1).cloned().unwrap_or_else(|| "127.0.0.1:22".into());
+        let user = args.get(i + 2).cloned().unwrap_or_else(|| "root".into());
+        application().with_assets(crate::os_icons::AppAssets).run(move |cx| {
+            gpui_kit::init(cx);
+            let launch = crate::ssh_term::SshLaunch {
+                device_id: Uuid::nil(),
+                hostname: addr.clone(),
+                public_code: "DEMO".into(),
+                user,
+                device_password: None,
+                server_url: format!("tcp://{addr}"),
+                auth_token: String::new(),
+                dark: true,
+                known_fingerprint: None,
+                on_fingerprint: Arc::new(|_, _| {}),
+                password: std::env::var("AGENTDESK_SSH_DEMO_PW").ok(),
+                remember: false,
+                on_password_ok: None,
+            };
+            session_tabs::open_session_window(true, None, "SSH demo".into(), cx, move |window, cx| {
+                vec![session_tabs::Tab::Ssh(cx.new(|cx| crate::ssh_term::SshTerm::new(launch, window, cx)))]
+            });
+        });
+        return;
+    }
+    if std::env::args().any(|a| a == "--copilot-demo") {
+        ai_copilot::run_copilot_demo(std::env::args().any(|a| a == "--linux"));
+        return;
+    }
+    if std::env::args().any(|a| a == "--panel-demo") {
+        run_panel_demo(std::env::args().any(|a| a == "--light"));
+        return;
+    }
+
     #[cfg(windows)]
     let _instance_guard = match acquire_single_instance() {
         Ok(Some(handle)) => handle,
+        // La vista previa del popup de actualización convive con el cliente abierto.
+        Ok(None)
+            if ["AGENTDESK_UPDATE_DEMO", "AGENTDESK_TREE_DEMO"]
+                .iter()
+                .any(|k| std::env::var(k).is_ok_and(|v| v == "1")) =>
+        {
+            Default::default()
+        }
         Ok(None) => {
             startup_log("another AgentDesk instance owns mutex");
             return;
@@ -6232,6 +7323,7 @@ fn main() {
         }
     };
 
+    std::thread::spawn(tray_cleanup::clean_stale_tray_entries);
     let (init_cfg, _) = DesktopConfig::load();
     let init_bounds = restore_window_bounds(
         init_cfg.window_bounds,
@@ -6241,7 +7333,7 @@ fn main() {
     );
 
     application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(crate::os_icons::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             cx.text_system()
@@ -6254,6 +7346,8 @@ fn main() {
                 KeyBinding::new("ctrl-k", shell::TogglePalette, None),
                 KeyBinding::new("escape", shell::CloseOverlays, Some("AgentDeskClient")),
             ]);
+            // Inicio con Windows (`--minimized`): la ventana nace oculta y queda en la bandeja.
+            let start_hidden = cfg!(windows) && std::env::args().any(|a| a == "--minimized");
             open_window(
                 WindowOptions {
                     window_bounds: Some(init_bounds),
@@ -6261,6 +7355,7 @@ fn main() {
                         title: Some("AgentDesk".into()),
                         ..Default::default()
                     }),
+                    show: !start_hidden,
                     ..Default::default()
                 },
                 cx,
@@ -6283,6 +7378,20 @@ fn main() {
                                 this.main_hwnd = Some(hwnd);
                             });
                             spawn_client_tray(hwnd, tray_ready.clone(), allow_quit.clone());
+                            if start_hidden {
+                                // Si la bandeja no aparece, mostrar la ventana igual: nunca
+                                // dejar el cliente abierto e inaccesible.
+                                let ready = tray_ready.clone();
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(std::time::Duration::from_secs(20));
+                                    if !ready.load(Ordering::Relaxed) {
+                                        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+                                        unsafe {
+                                            let _ = ShowWindow(HWND(hwnd as *mut _), SW_SHOW);
+                                        }
+                                    }
+                                });
+                            }
                             window.on_window_should_close(cx, move |window, cx| {
                                 if let Some(sb) = extract_saved_bounds(window) {
                                     let _ = weak_root.update(cx, |this, _| {
@@ -6317,4 +7426,301 @@ fn main() {
             )
             .expect("no se pudo abrir AgentDesk");
         });
+}
+
+/// `agentdesk-desktop-gpui --panel-demo [--light]`: abre el panel de sesión del equipo
+/// controlado sin sesión real. La pizarra local y el micrófono funcionan de verdad (el audio
+/// del micrófono se cuenta y se descarta).
+fn run_panel_demo(light: bool) {
+    use agentdesk_capture::{spawn_voice_capture_worker, WhiteboardOverlay};
+    use session_panel::PanelCommand;
+    application().with_assets(crate::os_icons::AppAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(
+            include_bytes!("../../desktop/assets/fonts/Inter.ttf").as_slice(),
+        )]);
+        apply_theme(cx, if light { ThemeMode::Light } else { ThemeMode::Dark });
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<PanelCommand>();
+        let (ptx, prx) = mpsc::channel::<PanelEvent>();
+        let mic = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (vtx, mut vrx) = tokio::sync::mpsc::channel(32);
+        spawn_voice_capture_worker(stop_rx.clone(), mic.clone(), vtx);
+        let ptx2 = ptx.clone();
+        host::runtime().spawn(async move {
+            let wb = WhiteboardOverlay::new();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let _ = ptx2.send(PanelEvent::Chat { sender: "Juan (técnico)".into(), text: "Hola, ya estoy viendo tu pantalla.".into() });
+            let _ = ptx2.send(PanelEvent::RemoteVoice(true));
+            let mut voice_pkts = 0u64;
+            // Puntero del técnico simulado: da vueltas en el centro de la pantalla.
+            let ptr = agentdesk_capture::RemotePointer::new();
+            let mut show_ptr = std::env::var_os("AGENTDESK_PANEL_DEMO_POINTER").is_some();
+            let mut ptr_t = 0f32;
+            let mut ptr_tick = tokio::time::interval(Duration::from_millis(30));
+            loop {
+                tokio::select! {
+                    Some(cmd) = cmd_rx.recv() => match cmd {
+                        PanelCommand::Chat(t) => { let _ = ptx2.send(PanelEvent::Chat { sender: "Eco".into(), text: t }); }
+                        PanelCommand::Mic(on) => mic.store(on, std::sync::atomic::Ordering::Relaxed),
+                        PanelCommand::Draw(on) => wb.set_local_draw(on),
+                        PanelCommand::ClearBoard => wb.clear(),
+                        PanelCommand::PauseControl(p) => { let _ = ptx2.send(PanelEvent::Toast(if p { "Control en pausa".into() } else { "Control devuelto".into() })); }
+                        PanelCommand::ShowPointer(on) => { show_ptr = on; if !on { ptr.hide(); } }
+                    },
+                    _ = ptr_tick.tick() => {
+                        if show_ptr {
+                            ptr_t += 0.04;
+                            ptr.move_to(0.5 + ptr_t.cos() * 0.18, 0.45 + ptr_t.sin() * 0.18);
+                        }
+                    }
+                    Some(_) = vrx.recv() => {
+                        voice_pkts += 1;
+                        if voice_pkts % 25 == 1 {
+                            let _ = ptx2.send(PanelEvent::Toast(format!("Micrófono: {voice_pkts} paquetes de voz capturados")));
+                        }
+                    }
+                    else => break,
+                }
+            }
+        });
+        FloatingSessionPanel::open(
+            FloatingPanelLaunch {
+                caller_name: "Juan Dolan".into(),
+                allow_control: true,
+                connection_id: "123 456 789".into(),
+                dark: !light,
+                logo: load_brand_logo_image(include_bytes!("../../../logos/agentdesk-icono.png")),
+                stop_tx,
+                stop_rx,
+                chat_tx: cmd_tx,
+                incoming_rx: prx,
+            },
+            cx,
+        );
+        drop(ptx);
+    });
+}
+
+impl Client {
+    /// Datos de ejemplo para ver la libreta en árbol sin servidor (AGENTDESK_TREE_DEMO=1).
+    fn apply_tree_demo(&mut self) {
+        let me = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let org = Uuid::new_v4();
+        let now = chrono::Utc::now();
+        self.auth = serde_json::from_value(serde_json::json!({
+            "token": "demo", "expires_at": now,
+            "user": {"id": me, "organization_id": org, "organization_name": "Demo", "email": "juan@demo", "display_name": "Juan", "role": "technician"}
+        }))
+        .ok();
+        let mut groups = vec![];
+        for (i, (name, owner, shared)) in [("AXION", me, true), ("ALBA", me, false), ("SODECAR", other, false), ("My computers", me, false)].into_iter().enumerate() {
+            let gid = Uuid::from_u128(i as u128 + 1);
+            groups.push(serde_json::json!({
+                "id": gid, "organization_id": org, "name": name, "description": "", "owner_user_id": owner,
+                "owner_email": if owner == me { "juan@demo" } else { "otro@demo" },
+                "my_permission": if owner == me { "full_control" } else { "read_write" }, "device_count": 3,
+                "shares": if shared { serde_json::json!([{"id": Uuid::new_v4(), "group_id": gid, "user_id": other, "user_email": "otro@demo", "user_display_name": "Otro", "permission": "read_write", "created_at": now}]) } else { serde_json::json!([]) },
+                "created_at": now
+            }));
+        }
+        self.groups = serde_json::from_value(serde_json::Value::Array(groups)).unwrap_or_default();
+        let names = ["ADM1", "ADM2", "ISLA 1", "ISLA2", "NOCHERO", "SERVER01", "SHOP", "Milagros Oficina", "PC-SUELTA"];
+        let devs: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                serde_json::json!({
+                    "id": Uuid::new_v4(), "organization_id": org, "public_code": format!("{}", 510_000_000 + i * 7_919_331),
+                    "ed25519_pubkey": "", "hostname": n,
+                    "os_name": match *n { "SERVER01" => "Ubuntu 24.04 LTS", "NOCHERO" => "macOS 15.1", "SHOP" => "Debian GNU/Linux 12", _ => "Windows 11 Pro" },
+                    "os_arch": "x64", "agent_version": "0.1.14",
+                    "kind": if n.starts_with("SERVER") { "server" } else { "desktop" }, "screen_width": 1920, "screen_height": 1080, "private_mem_mb": 0.0,
+                    "status": if i % 3 == 0 { "offline" } else { "online" }, "last_heartbeat_at": now,
+                    "group_id": if i < 8 { Some(Uuid::from_u128((i % 4) as u128 + 1)) } else { None },
+                    "icon_kind": if n.starts_with("SERVER") { "server" } else { "desktop" },
+                    "idle_secs": if *n == "ADM2" { Some(1500u64) } else { None }
+                })
+            })
+            .collect();
+        self.devices = serde_json::from_value(serde_json::Value::Array(devs)).unwrap_or_default();
+        self.cfg.devices_tree = true;
+        self.cfg.group_colors.insert(Uuid::from_u128(2).to_string(), "#F97316".into());
+        // Este equipo: sin guardar en la cuenta (fila con «Guardar»). Si el servicio del host
+        // ya registró este equipo, su evento pisa estos valores con los reales.
+        // AGENTDESK_LOCAL_DEMO=<ID> hace que PC-SUELTA sea este equipo, ya guardado.
+        self.local_device_id = Some(Uuid::new_v4());
+        self.local_connection_id = "931418404".into();
+        if let Ok(code) = std::env::var("AGENTDESK_LOCAL_DEMO") {
+            if let Some(d) = self.devices.iter_mut().find(|d| d.hostname == "PC-SUELTA") {
+                d.public_code = code.clone();
+                self.local_connection_id = code;
+            }
+        }
+        self.page = Page::Devices;
+        // AGENTDESK_DEMO_PAGE=home muestra el inicio con recientes de ejemplo;
+        // AGENTDESK_AI_DEMO=1 abre el popup de configuración IA con modelos falsos.
+        if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "home") {
+            self.page = Page::Home;
+            let now = crate::config::now_unix();
+            self.cfg.connection_history = self
+                .devices
+                .iter()
+                .take(4)
+                .enumerate()
+                .map(|(i, d)| crate::config::ConnectionHistoryEntry {
+                    connection_id: d.public_code.clone(),
+                    hostname: d.hostname.clone(),
+                    last_connected_unix: now - 3600 * (i as i64 + 1),
+                    reconnect_token: None,
+                    reconnect_expires_unix: None,
+                })
+                .collect();
+        }
+        // AGENTDESK_DEMO_PAGE=sshprompt: diálogo SSH con dos usuarios guardados.
+        if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "sshprompt") {
+            if let Some(d) = self.devices.iter().find(|d| d.kind == "server").cloned() {
+                self.ssh_prompt = Some((d.id, d.hostname));
+                self.ssh_creds = vec![
+                    crate::ssh::SshCred { username: "root".into(), has_password: true },
+                    crate::ssh::SshCred { username: "deploy".into(), has_password: false },
+                ];
+            }
+        }
+        // AGENTDESK_DEMO_PAGE=insights: Información de sesión con datos de ejemplo.
+        if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "insights") {
+            self.page = Page::Settings;
+            self.settings_section = "ai";
+            self.ai_subtab = "insights";
+            self.ai_insights = Some(serde_json::json!({
+                "days": 30, "sessions": 47, "session_minutes": 612, "devices_attended": 18, "ai_queries": 33,
+                "script_runs": 9, "script_ok": 41, "script_failed": 3,
+                "problem_types": [{"category": "Impresoras", "count": 12}, {"category": "Rendimiento", "count": 9}, {"category": "Correo", "count": 6}, {"category": "Actualizaciones", "count": 4}, {"category": "Red e internet", "count": 3}],
+                "top_devices": [{"hostname": "ADM1", "os_name": "Windows 11 Pro", "sessions": 9, "minutes": 140.0}, {"hostname": "SERVER01", "os_name": "Ubuntu 24.04 LTS", "sessions": 5, "minutes": 61.0}, {"hostname": "NOCHERO", "os_name": "macOS 15", "sessions": 4, "minutes": 33.0}],
+                "recent_ai": [{"prompt": "La impresora de ADM1 queda en cola y no imprime", "category": "Impresoras", "hostname": "ADM1"}, {"prompt": "Analizá los logs de este equipo", "category": "Errores del sistema", "hostname": "SERVER01"}]
+            }));
+            self.ai_usage = serde_json::from_value(serde_json::json!({
+                "provider": "chat_gpt_o_auth", "requests_5h": 4, "requests_7d": 33,
+                "usage": {"primary": {"used_percent": 23.0, "window_minutes": 300, "resets_in_seconds": 7200}, "secondary": {"used_percent": 8.0, "window_minutes": 10080, "resets_in_seconds": 400000}}
+            })).ok();
+            self.ai_insights_summary = "Las impresoras explican 1 de cada 4 pedidos: conviene programar un script semanal que reinicie la cola de impresión en el grupo AXION.".into();
+            self.health_group = self.groups.first().map(|g| g.id);
+        }
+        // AGENTDESK_DEMO_PAGE=rmm-metrics|rmm-inventory|rmm-services|term|auth: panel del
+        // equipo con datos reales de esta PC, la terminal emergente o el pedido de contraseña.
+        if let Ok(pg) = std::env::var("AGENTDESK_DEMO_PAGE") {
+            if let Some(d) = self.devices.get(1).cloned() {
+                self.selected_device_id = Some(d.id);
+                self.rmm_device_idx = 1;
+                if let Some(tab) = pg.strip_prefix("rmm-") {
+                    let (tab, kind, data) = match tab {
+                        "metrics" => ("metrics", "metrics", agentdesk_rmm::collect_metrics()),
+                        "inventory" => ("inventory", "software", agentdesk_rmm::collect_software()),
+                        _ => ("services", "services_full", agentdesk_rmm::collect_services_full()),
+                    };
+                    self.drawer_tab = tab;
+                    self.rmm_diag_kind = kind.into();
+                    self.rmm_diag_device = Some(d.id);
+                    self.rmm_diag_value = Some(serde_json::json!({ "ok": true, "data": data }));
+                } else if pg == "term" {
+                    self.drawer_tab = "terminal";
+                    self.term_open = true;
+                    self.term_device = Some(d.id);
+                    self.term_log = vec![
+                        rmm_views::TermEntry { shell: "powershell".into(), cmd: "Get-Service Spooler".into(), out: "Status   Name               DisplayName
+------   ----               -----------
+Running  Spooler            Cola de impresión".into(), exit: Some(0), ms: 412 },
+                        rmm_views::TermEntry { shell: "powershell".into(), cmd: "ipconfig /flushdns".into(), out: String::new(), exit: None, ms: 0 },
+                    ];
+                } else if pg == "props" {
+                    if let Some(dd) = self.devices.iter_mut().find(|x| x.id == d.id) {
+                        dd.accent_color = "#10B981".into();
+                    }
+                    self.edit_accent_color = "#10B981".into();
+                    self.edit_icon_kind = "desktop".into();
+                    self.new_agenda_group_idx = 2;
+                    self.editing_device = Some((Some(d.id), None, d.hostname.clone()));
+                } else if pg == "auth" {
+                    self.connect_auth_popup = Some(ConnectAuthPopup {
+                        connection_id: d.public_code.clone(),
+                        hostname: d.hostname.clone(),
+                        allow_control: true,
+                        error: None,
+                        busy: false,
+                        managed: Some(ManagedConnect { device_id: d.id, ticket_id: None, label: d.hostname.clone(), panel: None }),
+                    });
+                }
+            }
+        }
+        // AGENTDESK_DEMO_PAGE=monitor|monitor-open: Monitoreo (con el selector de equipos abierto).
+        if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v.starts_with("monitor")) {
+            self.page = Page::Monitoring;
+            self.monitor_tab = "metrics";
+            self.rmm_dev_menu_open = std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "monitor-open");
+        }
+        // AGENTDESK_DEMO_PAGE=scripts: Automatización con scripts y ejecuciones de ejemplo.
+        if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "scripts") {
+            self.page = Page::Automation;
+            let now = chrono::Utc::now();
+            self.scripts = serde_json::from_value(serde_json::json!([
+                {"id": Uuid::from_u128(11), "name": "Actualizar Chrome", "description": "", "shell": "powershell", "body": "winget upgrade --id Google.Chrome --silent --accept-source-agreements", "timeout_secs": 900, "updated_at": now},
+                {"id": Uuid::from_u128(12), "name": "Limpiar temporales", "description": "", "shell": "powershell", "body": "Remove-Item $env:TEMP\\* -Recurse -Force -ErrorAction SilentlyContinue", "timeout_secs": 600, "updated_at": now},
+                {"id": Uuid::from_u128(13), "name": "Actualizar paquetes (apt)", "description": "", "shell": "bash", "body": "apt-get update && apt-get -y upgrade", "timeout_secs": 1800, "updated_at": now}
+            ])).unwrap_or_default();
+            let d0 = self.devices.first().map(|d| d.id).unwrap_or_default();
+            self.script_runs = serde_json::from_value(serde_json::json!([
+                {"id": Uuid::from_u128(21), "script_id": Uuid::from_u128(11), "script_name": "Actualizar Chrome", "shell": "powershell", "target_label": "grupo AXION", "created_at": now, "finished_at": null, "total": 3, "ok": 1, "failed": 0, "pending": 2},
+                {"id": Uuid::from_u128(22), "script_id": Uuid::from_u128(13), "script_name": "Actualizar paquetes (apt)", "shell": "bash", "target_label": "SERVER01", "created_at": now, "finished_at": now, "total": 1, "ok": 1, "failed": 0, "pending": 0}
+            ])).unwrap_or_default();
+            self.script_run_open = serde_json::from_value(serde_json::json!(
+                {"id": Uuid::from_u128(21), "script_id": Uuid::from_u128(11), "script_name": "Actualizar Chrome", "shell": "powershell", "target_label": "grupo AXION", "created_at": now, "finished_at": null, "total": 3, "ok": 1, "failed": 1, "pending": 1,
+                 "results": [
+                    {"device_id": d0, "hostname": "ADM1", "status": "failed", "exit_code": 1, "stdout": "", "stderr": "No se encontró un paquete que coincida.", "duration_ms": 900},
+                    {"device_id": d0, "hostname": "ADM2", "status": "ok", "exit_code": 0, "stdout": "Instalado correctamente: Google Chrome 131.0", "stderr": "", "duration_ms": 41000},
+                    {"device_id": d0, "hostname": "ISLA 1", "status": "running", "exit_code": null, "stdout": "", "stderr": "", "duration_ms": null}
+                 ]}
+            )).ok();
+            self.script_schedules = serde_json::from_value(serde_json::json!([
+                {"id": Uuid::from_u128(31), "script_id": Uuid::from_u128(12), "script_name": "Limpiar temporales", "target_label": "grupo ALBA", "next_run_at": now, "every_minutes": 1440, "enabled": true}
+            ])).unwrap_or_default();
+            self.script_sel = Some(Uuid::from_u128(11));
+            if let Some(g) = self.groups.first() {
+                self.script_target = crate::scripts_ui::ScriptTarget::Group(g.id);
+            }
+        }
+        let ai_demo = std::env::var("AGENTDESK_AI_DEMO").unwrap_or_default();
+        if ai_demo == "1" || ai_demo == "chat" {
+            self.ai_provider = "chat_gpt_o_auth".into();
+            self.ai_selected_model = "gpt-6-luna".into();
+            self.ai_reasoning_effort = "high".into();
+            self.ai_models_info = ["gpt-6-luna", "gpt-6-sol", "gpt-6-mini", "gpt-5.5-codex", "o5-pro"]
+                .iter()
+                .map(|m| (m.to_string(), m.to_string(), vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]))
+                .collect();
+            if ai_demo == "chat" {
+                // Panel de chat conectado (AGENTDESK_AI_DEMO=chat).
+                self.ai_settings = serde_json::from_value(serde_json::json!({
+                    "provider": "chat_gpt_o_auth", "model": "gpt-6-luna", "base_url": "", "has_api_key": false,
+                    "oauth_client_id": "", "oauth_auth_url": "", "oauth_token_url": "", "oauth_connected": true,
+                    "autonomy_level": "suggest", "redact_pii": true, "reasoning_effort": "high"
+                }))
+                .ok();
+                self.show_ai = true;
+                self.ai_device_idx = 6;
+                self.ai_chat_drop = match std::env::var("AGENTDESK_AI_DROP").as_deref() {
+                    Ok("device") => Some("device"),
+                    Ok("none") => None,
+                    _ => Some("model"),
+                };
+            } else {
+                self.ai_cfg_open = true;
+                self.ai_cfg_drop = match std::env::var("AGENTDESK_AI_DROP").as_deref() {
+                    Ok("effort") => Some("effort"),
+                    Ok("none") => None,
+                    _ => Some("model"),
+                };
+            }
+        }
+    }
 }

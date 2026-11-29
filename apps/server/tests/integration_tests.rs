@@ -195,6 +195,8 @@ async fn end_to_end_control_plane_tenant_isolation_and_blind_relay() {
             allow_control: true,
             allow_clipboard: true,
             allow_files: false,
+            device_password: None,
+            reconnect_token: None,
         })
         .send()
         .await
@@ -247,6 +249,45 @@ async fn end_to_end_control_plane_tenant_isolation_and_blind_relay() {
     assert_eq!(claim2.status(), StatusCode::CONFLICT);
 
     // 8. Create Remote Session & Test Blind E2EE Relay with Noise_XX
+    // La sesión gestionada exige la contraseña del equipo: sin ella, 401.
+    sqlx::query("UPDATE devices SET personal_password_hash = $1 WHERE id = $2")
+        .bind(hash_password("clave-equipo-1234").unwrap())
+        .bind(enrolled.device_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let no_pw = client
+        .post(format!("{base}/api/v1/sessions"))
+        .bearer_auth(&auth_a.token)
+        .json(&CreateSessionRequest {
+            device_id: enrolled.device_id,
+            ticket_id: Some(sup.ticket_id),
+            allow_control: true,
+            allow_clipboard: false,
+            allow_files: false,
+            device_password: None,
+            reconnect_token: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_pw.status(), StatusCode::UNAUTHORIZED);
+    let bad_pw = client
+        .post(format!("{base}/api/v1/sessions"))
+        .bearer_auth(&auth_a.token)
+        .json(&CreateSessionRequest {
+            device_id: enrolled.device_id,
+            ticket_id: Some(sup.ticket_id),
+            allow_control: true,
+            allow_clipboard: false,
+            allow_files: false,
+            device_password: Some("incorrecta".into()),
+            reconnect_token: None,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_pw.status(), StatusCode::UNAUTHORIZED);
     let sess: CreateSessionResponse = client
         .post(format!("{base}/api/v1/sessions"))
         .bearer_auth(&auth_a.token)
@@ -256,6 +297,8 @@ async fn end_to_end_control_plane_tenant_isolation_and_blind_relay() {
             allow_control: true,
             allow_clipboard: false,
             allow_files: false,
+            device_password: Some("clave-equipo-1234".into()),
+            reconnect_token: None,
         })
         .send()
         .await
@@ -263,6 +306,7 @@ async fn end_to_end_control_plane_tenant_isolation_and_blind_relay() {
         .json()
         .await
         .unwrap();
+    assert!(sess.reconnect_token.is_some());
 
     let host_relay_token: String = sqlx::query_scalar(
         "SELECT host_relay_token FROM remote_sessions WHERE id = $1",
@@ -336,6 +380,7 @@ async fn end_to_end_control_plane_tenant_isolation_and_blind_relay() {
             mac_addresses: vec![],
             lan_ips: vec![],
             signed_at_ms,
+            client_kind: None,
             signature,
         })
         .send()

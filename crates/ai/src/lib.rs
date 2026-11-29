@@ -781,6 +781,100 @@ pub struct CopilotResponse {
     pub provider_used: String,
     pub model_used: String,
     pub redacted_context_applied: bool,
+    /// Límites de uso de la cuenta ChatGPT (encabezados `x-codex-*` de la respuesta).
+    #[serde(default)]
+    pub usage: Option<CodexUsage>,
+}
+
+/// Una ventana de uso de ChatGPT (la de 5 h o la semanal).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CodexUsageWindow {
+    pub used_percent: f64,
+    pub window_minutes: Option<i64>,
+    pub resets_in_seconds: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CodexUsage {
+    /// Ventana corta (5 h en los planes Plus/Pro).
+    pub primary: Option<CodexUsageWindow>,
+    /// Ventana larga (semanal).
+    pub secondary: Option<CodexUsageWindow>,
+    #[serde(default)]
+    pub plan_type: Option<String>,
+}
+
+fn header_f64(h: &reqwest::header::HeaderMap, name: &str) -> Option<f64> {
+    h.get(name)?.to_str().ok()?.trim().parse::<f64>().ok()
+}
+
+/// Lee los encabezados `x-codex-{primary,secondary}-*` que manda chatgpt.com.
+pub fn parse_codex_usage_headers(h: &reqwest::header::HeaderMap) -> Option<CodexUsage> {
+    let win = |k: &str| {
+        let used = header_f64(h, &format!("x-codex-{k}-used-percent"))?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let resets = header_f64(h, &format!("x-codex-{k}-reset-after-seconds"))
+            .map(|v| v as i64)
+            .or_else(|| header_f64(h, &format!("x-codex-{k}-reset-at")).map(|at| at as i64 - now));
+        Some(CodexUsageWindow {
+            used_percent: used,
+            window_minutes: header_f64(h, &format!("x-codex-{k}-window-minutes")).map(|v| v as i64),
+            resets_in_seconds: resets.map(|r| r.max(0)),
+        })
+    };
+    let u = CodexUsage {
+        primary: win("primary"),
+        secondary: win("secondary"),
+        plan_type: h.get("x-codex-plan-type").and_then(|v| v.to_str().ok()).map(str::to_string),
+    };
+    (u.primary.is_some() || u.secondary.is_some()).then_some(u)
+}
+
+/// Consulta el uso de la cuenta ChatGPT sin gastar créditos
+/// (`/backend-api/wham/usage`, el mismo que muestra Codex en /status).
+pub async fn fetch_codex_usage(http: &reqwest::Client, access_token: &str) -> anyhow::Result<CodexUsage> {
+    let mut rb = http
+        .get("https://chatgpt.com/backend-api/wham/usage")
+        .bearer_auth(access_token)
+        .header("originator", "opencode");
+    if let Some(acct) = extract_chatgpt_account_id(access_token) {
+        rb = rb.header("chatgpt-account-id", acct);
+    }
+    let resp = rb.send().await?;
+    let headers_usage = parse_codex_usage_headers(resp.headers());
+    if !resp.status().is_success() {
+        if let Some(u) = headers_usage {
+            return Ok(u);
+        }
+        anyhow::bail!("uso no disponible ({})", resp.status());
+    }
+    let v: serde_json::Value = resp.json().await?;
+    parse_codex_usage_json(&v).or(headers_usage).ok_or_else(|| anyhow::anyhow!("respuesta de uso sin datos"))
+}
+
+pub fn parse_codex_usage_json(v: &serde_json::Value) -> Option<CodexUsage> {
+    let rl = v.get("rate_limit").unwrap_or(v);
+    let win = |k: &str| {
+        let w = rl.get(k)?;
+        Some(CodexUsageWindow {
+            used_percent: w.get("used_percent")?.as_f64()?,
+            window_minutes: w
+                .get("limit_window_seconds")
+                .and_then(|x| x.as_i64())
+                .map(|s| s / 60)
+                .or_else(|| w.get("window_minutes").and_then(|x| x.as_i64())),
+            resets_in_seconds: w
+                .get("reset_after_seconds")
+                .and_then(|x| x.as_i64())
+                .or_else(|| w.get("resets_in_seconds").and_then(|x| x.as_i64())),
+        })
+    };
+    let u = CodexUsage {
+        primary: win("primary_window").or_else(|| win("primary")),
+        secondary: win("secondary_window").or_else(|| win("secondary")),
+        plan_type: v.get("plan_type").and_then(|x| x.as_str()).map(str::to_string),
+    };
+    (u.primary.is_some() || u.secondary.is_some()).then_some(u)
 }
 
 const SYSTEM_PROMPT: &str = r#"Eres el Copiloto Técnico de AgentDesk para soporte remoto e infraestructura Windows/Linux.
@@ -912,6 +1006,7 @@ pub async fn ask_copilot(
                 .send()
                 .await?;
 
+            let usage = parse_codex_usage_headers(resp.headers());
             if !resp.status().is_success() {
                 let status = resp.status();
                 let body = resp.text().await.unwrap_or_default();
@@ -933,6 +1028,7 @@ pub async fn ask_copilot(
                 provider_used: "chatgpt_oauth".into(),
                 model_used: model.to_string(),
                 redacted_context_applied: cfg.redact_pii,
+                usage,
             })
         }
         AiProviderKind::OpenAiApi => {
@@ -997,6 +1093,7 @@ pub async fn ask_copilot(
                 provider_used: "openai_api".into(),
                 model_used: model.to_string(),
                 redacted_context_applied: cfg.redact_pii,
+                usage: None,
             })
         }
         AiProviderKind::OllamaLocal => {
@@ -1061,6 +1158,7 @@ pub async fn ask_copilot(
                 provider_used: "ollama_local".into(),
                 model_used: model.to_string(),
                 redacted_context_applied: cfg.redact_pii,
+                usage: None,
             })
         }
         AiProviderKind::Disabled => unreachable!(),
@@ -1154,5 +1252,29 @@ mod tests {
         assert_eq!(normalize_reasoning_effort("xhigh"), "xhigh");
         assert_eq!(normalize_reasoning_effort("low"), "low");
         assert_eq!(normalize_reasoning_effort("unknown"), "high");
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn parses_usage_headers_and_json() {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("x-codex-primary-used-percent", "23.5".parse().unwrap());
+        h.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+        h.insert("x-codex-primary-reset-after-seconds", "3600".parse().unwrap());
+        h.insert("x-codex-secondary-used-percent", "8".parse().unwrap());
+        let u = parse_codex_usage_headers(&h).unwrap();
+        assert_eq!(u.primary.as_ref().unwrap().used_percent, 23.5);
+        assert_eq!(u.primary.as_ref().unwrap().window_minutes, Some(300));
+        assert_eq!(u.secondary.as_ref().unwrap().used_percent, 8.0);
+        assert!(parse_codex_usage_headers(&reqwest::header::HeaderMap::new()).is_none());
+
+        let v = serde_json::json!({"plan_type":"plus","rate_limit":{"primary_window":{"used_percent":40,"limit_window_seconds":18000,"reset_after_seconds":120},"secondary_window":{"used_percent":5,"limit_window_seconds":604800}}});
+        let u = parse_codex_usage_json(&v).unwrap();
+        assert_eq!(u.primary.unwrap().window_minutes, Some(300));
+        assert_eq!(u.plan_type.as_deref(), Some("plus"));
     }
 }

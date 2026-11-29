@@ -610,6 +610,7 @@ impl AgentDeskApp {
                                 chat_session_id: None,
                                 model: None,
                                 reasoning_effort: None,
+                                diagnostic_kind: None,
                             })
                             .send()
                             .await;

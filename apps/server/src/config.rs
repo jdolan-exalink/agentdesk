@@ -148,6 +148,14 @@ impl ServerConfig {
                 cfg.bootstrap_token = Some(v.trim().to_string());
             }
         }
+        // Los instaladores del servidor lo apagan: la primera cuenta se crea en /setup con el
+        // token de un solo uso, nunca con un administrador y contraseña por defecto.
+        if let Ok(v) = std::env::var("AGENTDESK_AUTO_SEED_ADMIN") {
+            let v = v.trim().to_ascii_lowercase();
+            if !v.is_empty() {
+                cfg.auto_seed_admin = !matches!(v.as_str(), "0" | "false" | "no" | "off");
+            }
+        }
         if let Ok(v) = std::env::var("AGENTDESK_PUBLIC_URL") {
             if !v.trim().is_empty() {
                 cfg.public_url = Some(v.trim().trim_end_matches('/').to_string());

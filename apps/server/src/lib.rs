@@ -1,11 +1,21 @@
+pub mod agent_dist;
+pub mod ai_context;
 pub mod api;
 pub mod auth;
+pub mod automation_ai;
 pub mod config;
+pub mod dist;
+pub mod insights;
 pub mod relay;
 pub mod rmm_ai_api;
+pub mod scripts;
+pub mod security;
+pub mod ssh_vault;
 pub mod state;
+pub mod task_templates;
 pub mod stun;
 pub mod web;
+pub mod web_icons;
 
 use crate::state::AppState;
 use axum::routing::{delete, get, patch, post};
@@ -30,6 +40,19 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/downloads", get(api::list_downloads))
         .route("/downloads/file/{filename}", get(api::download_artifact_file))
         .route("/api/v1/updates/{product}", get(api::update_manifest))
+        .route("/api/v1/server-dist", get(dist::server_dist_info))
+        .route("/dist/server/{filename}", get(dist::server_dist_file))
+        .route("/dist/install-server.sh", get(dist::install_script))
+        .route("/dist/install-agent.sh", get(agent_dist::install_agent_script))
+        .route("/dist/agent/{filename}", get(agent_dist::agent_binary))
+        .route("/api/v1/agent-install", post(agent_dist::agent_install))
+        .route("/api/v1/devices/{id}/ssh", post(agent_dist::device_ssh_tunnel))
+        .route(
+            "/api/v1/devices/{id}/ssh-credentials",
+            get(ssh_vault::list_credentials).put(ssh_vault::save_credential),
+        )
+        .route("/api/v1/devices/{id}/ssh-credentials/reveal", post(ssh_vault::reveal_credential))
+        .route("/api/v1/devices/{id}/ssh-credentials/{username}", axum::routing::delete(ssh_vault::delete_credential))
         // Setup & Auth
         .route("/api/v1/setup/status", get(auth::setup_status))
         .route("/api/v1/setup/bootstrap", post(auth::bootstrap))
@@ -43,6 +66,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/devices/enroll", post(api::enroll_device))
         .route("/api/v1/devices/heartbeat", post(api::device_heartbeat))
         .route("/api/v1/devices/assign", post(rmm_ai_api::assign_device))
+        .route("/api/v1/devices/{id}", delete(api::delete_device))
         .route("/api/v1/devices/{id}/group", patch(api::update_device_group))
         .route("/api/v1/devices/{id}/appearance", patch(api::update_device_appearance))
         .route("/api/v1/devices/{id}/wol", post(api::wake_device))
@@ -95,6 +119,32 @@ pub fn build_router(state: AppState) -> Router {
         // AI Copilot (ChatGPT OAuth PKCE / OpenAI / Ollama) & MCP
         .route("/api/v1/ai/settings", get(rmm_ai_api::get_ai_settings).put(rmm_ai_api::update_ai_settings))
         .route("/api/v1/ai/models", get(rmm_ai_api::list_ai_models))
+        .route("/api/v1/ai/usage", get(rmm_ai_api::get_ai_usage))
+        .route("/api/v1/ai/contexts", get(ai_context::get_contexts).put(ai_context::put_contexts))
+        .route("/api/v1/ai/insights", get(insights::get_insights))
+        .route("/api/v1/ai/insights/summary", post(insights::insights_summary))
+        .route("/api/v1/ai/health-check", post(insights::health_check))
+        .route("/api/v1/scripts", get(scripts::list_scripts).post(scripts::create_script))
+        .route("/api/v1/scripts/generate", post(scripts::generate_script))
+        .route("/api/v1/scripts/run", post(scripts::run_script))
+        .route("/api/v1/scripts/{id}", axum::routing::put(scripts::update_script).delete(scripts::delete_script))
+        .route("/api/v1/script-runs", get(scripts::list_runs))
+        .route("/api/v1/script-runs/{id}", get(scripts::get_run))
+        .route("/api/v1/script-schedules", get(scripts::list_schedules))
+        .route("/api/v1/script-schedules/{id}", patch(scripts::update_schedule).delete(scripts::delete_schedule))
+        .route("/api/v1/scripts/{id}/sign", post(scripts::sign_script))
+        .route("/api/v1/task-templates", get(scripts::list_templates))
+        .route("/api/v1/task-signers", get(scripts::list_signers).post(scripts::register_signer))
+        .route("/api/v1/task-signers/{id}/endorse", post(scripts::endorse_signer))
+        .route("/api/v1/task-signers/{id}", delete(scripts::revoke_signer))
+        .route("/api/v1/script-runs/{id}/approve", post(scripts::approve_run))
+        .route("/api/v1/script-runs/{id}/cancel", post(scripts::cancel_run))
+        .route("/api/v1/script-runs/{id}/retry", post(scripts::retry_run))
+        .route("/api/v1/alerts/{id}/remediate", post(scripts::remediate_alert))
+        .route("/api/v1/automation/assistant", post(automation_ai::assistant))
+        .route("/api/v1/automation/brief", get(automation_ai::brief))
+        .route("/api/v1/automation/security", get(security::overview))
+        .route("/api/v1/automation/brief/summary", post(automation_ai::brief_summary))
         .route("/api/v1/ai/oauth/start", get(rmm_ai_api::ai_oauth_start))
         .route("/api/v1/ai/oauth/device/start", post(rmm_ai_api::ai_oauth_device_start))
         .route("/api/v1/ai/oauth/callback", get(rmm_ai_api::ai_oauth_callback))

@@ -139,6 +139,10 @@ pub async fn create_user(
     if !ALLOWED_ROLES.contains(&req.role.as_str()) {
         return Err(ApiError::bad_request("invalid RBAC role"));
     }
+    // Solo el administrador de la instancia puede crear o ascender a otro administrador de instancia.
+    if req.role == "instance_admin" && auth.user.role != "instance_admin" {
+        return Err(ApiError::forbidden("only the instance administrator can grant instance_admin"));
+    }
     if req.password.len() < 8 {
         return Err(ApiError::bad_request(
             "password must be at least 8 characters",
@@ -201,6 +205,10 @@ pub async fn update_user_role(
     }
     if !ALLOWED_ROLES.contains(&req.role.as_str()) {
         return Err(ApiError::bad_request("invalid RBAC role"));
+    }
+    // Solo el administrador de la instancia puede crear o ascender a otro administrador de instancia.
+    if req.role == "instance_admin" && auth.user.role != "instance_admin" {
+        return Err(ApiError::forbidden("only the instance administrator can grant instance_admin"));
     }
     let res = sqlx::query("UPDATE users SET role = $3 WHERE id = $1 AND organization_id = $2")
         .bind(id)
@@ -640,7 +648,7 @@ pub fn spawn_metrics_collector(state: AppState, interval: Duration) {
     });
 }
 
-async fn dispatch_agent_rpc(
+pub(crate) async fn dispatch_agent_rpc(
     state: &AppState,
     org_id: Uuid,
     device_id: Uuid,
@@ -678,7 +686,7 @@ async fn dispatch_agent_rpc(
         return Err(ApiError::conflict("canal del agente cerrado"));
     }
 
-    match tokio::time::timeout(Duration::from_secs(timeout_secs.clamp(3, 60)), rx_wait).await {
+    match tokio::time::timeout(Duration::from_secs(timeout_secs.clamp(3, 3600)), rx_wait).await {
         Ok(Ok(val)) => Ok(val),
         _ => {
             state.pending_agent_requests.write().await.remove(&req_id);
@@ -802,7 +810,7 @@ pub async fn list_device_alerts(
     let rows = sqlx::query(
         "SELECT a.id, a.fingerprint, a.severity, a.status, a.summary, a.current_value,
                 a.threshold, a.unit, a.occurrence_count, a.first_seen_at, a.last_seen_at,
-                a.acknowledged_at, a.resolved_at, u.display_name AS acknowledged_by
+                a.acknowledged_at, a.resolved_at, u.display_name AS acknowledged_by, a.remediation_script_id
          FROM device_alerts a
          LEFT JOIN users u ON u.id = a.acknowledged_by
          WHERE a.organization_id = $1 AND a.device_id = $2
@@ -833,6 +841,7 @@ pub async fn list_device_alerts(
                     "acknowledged_at": row.get::<Option<DateTime<Utc>>, _>("acknowledged_at"),
                     "resolved_at": row.get::<Option<DateTime<Utc>>, _>("resolved_at"),
                     "acknowledged_by": row.get::<Option<String>, _>("acknowledged_by"),
+                    "remediation_script_id": row.get::<Option<Uuid>, _>("remediation_script_id"),
                 })
             })
             .collect(),
@@ -1073,7 +1082,7 @@ fn autonomy_str(a: AiAutonomyLevel) -> &'static str {
     }
 }
 
-async fn load_org_ai_config(pool: &sqlx::PgPool, org_id: Uuid) -> Result<AiConfig, ApiError> {
+pub(crate) async fn load_org_ai_config(pool: &sqlx::PgPool, org_id: Uuid) -> Result<AiConfig, ApiError> {
     let row = sqlx::query(
         "SELECT provider, model, base_url, api_key, oauth_client_id, oauth_auth_url, oauth_token_url, oauth_access_token, oauth_refresh_token, autonomy_level, redact_pii, reasoning_effort
          FROM ai_settings WHERE organization_id = $1",
@@ -1153,7 +1162,7 @@ async fn save_oauth_tokens(
 
 static OAUTH_REFRESH_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
 
-async fn ensure_fresh_oauth_token(
+pub(crate) async fn ensure_fresh_oauth_token(
     state: &AppState,
     org_id: Uuid,
     cfg: &mut AiConfig,
@@ -1697,6 +1706,11 @@ pub async fn ai_chat(
     Json(req): Json<AiChatRequest>,
 ) -> Result<Json<AiChatResponse>, ApiError> {
     let mut cfg = load_org_ai_config(&state.pool, auth.user.organization_id).await?;
+    let diag_kind = match req.diagnostic_kind.as_deref().map(str::trim) {
+        Some("logs") => "logs".to_string(),
+        Some("health") => "health".to_string(),
+        _ => "all".to_string(),
+    };
     let mut diag_snapshot = None;
     let mut screenshot_b64 = None;
     let mut ticket_context = None;
@@ -1797,10 +1811,13 @@ pub async fn ai_chat(
             .await?;
         }
         if req.include_diagnostics {
-            if let Ok(val) = dispatch_agent_rpc(&state, auth.user.organization_id, did, 18, |rid| {
+            let kind = diag_kind.clone();
+            // Juntar logs en Windows puede tardar (Visor de eventos): más margen.
+            let timeout = if kind == "logs" || kind == "health" { 55 } else { 18 };
+            if let Ok(val) = dispatch_agent_rpc(&state, auth.user.organization_id, did, timeout, |rid| {
                 ServerToAgentMessage::RunDiagnostic {
                     request_id: rid,
-                    kind: "all".into(),
+                    kind: kind.clone(),
                 }
             })
             .await
@@ -1826,6 +1843,24 @@ pub async fn ai_chat(
     }
 
     let mut context_sections = Vec::new();
+    // Guía por tipo de equipo (Windows / Linux) y formato de respuesta.
+    if let Some(did) = req.device_id {
+        if let Ok(Some(r)) = sqlx::query("SELECT os_name, kind, hostname FROM devices WHERE id = $1 AND organization_id = $2")
+            .bind(did)
+            .bind(auth.user.organization_id)
+            .fetch_optional(&state.pool)
+            .await
+        {
+            let family = crate::ai_context::family_of(&r.get::<String, _>("os_name"), &r.get::<String, _>("kind"));
+            let guide = crate::ai_context::context_for(&state.pool, auth.user.organization_id, family).await;
+            context_sections.push(format!(
+                "=== EQUIPO: {} ({}) ===\n{guide}",
+                r.get::<String, _>("hostname"),
+                r.get::<String, _>("os_name")
+            ));
+        }
+    }
+    context_sections.push(format!("=== FORMATO DE RESPUESTA ===\n{}", crate::ai_context::RESPONSE_FORMAT));
     if let Some(ticket) = ticket_context {
         context_sections.push(format!("=== CONTEXTO DEL TICKET ===\n{ticket}"));
     }
@@ -1833,7 +1868,18 @@ pub async fn ai_chat(
         .as_ref()
         .map(|d| serde_json::to_string_pretty(d).unwrap_or_default())
     {
-        context_sections.push(format!("=== DIAGNÓSTICO DEL EQUIPO ===\n{diagnostics}"));
+        if diag_kind == "health" {
+            context_sections.push(format!(
+                "=== SALUD DEL EQUIPO (CPU, RAM, discos, red, top 10 apps y servicios, errores de 24 h) ===\n{diagnostics}"
+            ));
+        } else if diag_kind == "logs" {
+            context_sections.push(format!(
+                "=== LOGS DEL EQUIPO (errores y advertencias recientes, agrupados) ===
+{diagnostics}"
+            ));
+        } else {
+            context_sections.push(format!("=== DIAGNÓSTICO DEL EQUIPO ===\n{diagnostics}"));
+        }
     }
     let machine_context = (!context_sections.is_empty()).then(|| context_sections.join("\n\n"));
 
@@ -1899,6 +1945,9 @@ pub async fn ai_chat(
         Err(e) => return Err(ApiError::bad_request(e.to_string())),
     };
 
+    if let Some(u) = resp.usage.clone() {
+        state.ai_usage.lock().unwrap().insert(auth.user.organization_id, (u, Utc::now()));
+    }
     let actions_dto: Vec<AiProposedActionDto> = resp
         .proposed_actions
         .into_iter()
@@ -3166,6 +3215,7 @@ pub async fn assign_device(
         private_mem_mb: dev_row.get("private_mem_mb"),
         status: dev_row.get("status"),
         last_heartbeat_at: dev_row.get("last_heartbeat_at"),
+        idle_secs: None,
         group_id: req.group_id.or_else(|| dev_row.get("group_id")),
         owner_email: owner_email_out,
         has_personal_password: dev_row
@@ -3175,6 +3225,7 @@ pub async fn assign_device(
         accent_color: dev_row.get("accent_color"),
         mac_addresses: dev_row.try_get("mac_addresses").unwrap_or_default(),
         lan_ips: dev_row.try_get("lan_ips").unwrap_or_default(),
+        task_policy: dev_row.try_get("task_policy").ok().flatten(),
     };
 
     record_audit(
@@ -3194,4 +3245,43 @@ pub async fn assign_device(
         device,
         address_book_entry: entry_dto,
     }))
+}
+
+/// Uso de la cuenta ChatGPT (ventana de 5 h y semanal) y consultas recientes.
+pub async fn get_ai_usage(
+    State(state): State<AppState>,
+    auth: AuthContext,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let org = auth.user.organization_id;
+    let mut cfg = load_org_ai_config(&state.pool, org).await?;
+    if cfg.provider == AiProviderKind::ChatGptOAuth && !cfg.oauth_access_token.trim().is_empty() {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .build()
+            .unwrap_or_default();
+        ensure_fresh_oauth_token(&state, org, &mut cfg, &http, false).await;
+        match agentdesk_ai::fetch_codex_usage(&http, &cfg.oauth_access_token).await {
+            Ok(u) => {
+                state.ai_usage.lock().unwrap().insert(org, (u, Utc::now()));
+            }
+            Err(e) => tracing::debug!(error = %e, "uso de ChatGPT no disponible"),
+        }
+    }
+    let snap = state.ai_usage.lock().unwrap().get(&org).cloned();
+    let counts = sqlx::query(
+        "SELECT count(*) FILTER (WHERE created_at > now() - interval '5 hours') AS h5,
+                count(*) FILTER (WHERE created_at > now() - interval '7 days') AS d7
+         FROM ai_conversations WHERE organization_id = $1",
+    )
+    .bind(org)
+    .fetch_one(&state.pool)
+    .await?;
+    Ok(Json(json!({
+        "provider": provider_str(cfg.provider),
+        "available": snap.is_some(),
+        "usage": snap.as_ref().map(|(u, _)| u),
+        "updated_at": snap.map(|(_, t)| t),
+        "requests_5h": counts.get::<i64, _>("h5"),
+        "requests_7d": counts.get::<i64, _>("d7"),
+    })))
 }

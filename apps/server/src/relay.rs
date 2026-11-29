@@ -17,6 +17,9 @@ use uuid::Uuid;
 pub struct AgentWsQuery {
     pub device_id: Uuid,
     pub token: String,
+    /// Versión del agente (el agente Linux la manda al conectar).
+    #[serde(default)]
+    pub v: Option<String>,
 }
 
 pub async fn ws_agent_handler(
@@ -36,6 +39,13 @@ pub async fn ws_agent_handler(
 
     let org_id: Uuid = row.get("organization_id");
     let public_code: String = row.get("public_code");
+    if let Some(v) = q.v.as_deref().filter(|v| v.len() <= 32 && v.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))) {
+        let _ = sqlx::query("UPDATE devices SET agent_version = $2 WHERE id = $1")
+            .bind(q.device_id)
+            .bind(v)
+            .execute(&state.pool)
+            .await;
+    }
 
     Ok(ws.on_upgrade(move |socket| {
         handle_agent_socket(socket, state, q.device_id, org_id, public_code)
@@ -70,6 +80,15 @@ async fn handle_agent_socket(
         device_id.to_string(),
         format!("Equipo {public_code} en línea"),
     );
+
+    // Lo que quedó en cola para este equipo (después de que avise su política de tareas).
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            crate::scripts::on_agent_connected(&st, device_id).await;
+        });
+    }
 
     let _ = tx.send(ServerToAgentMessage::Welcome {
         device_id,
@@ -115,7 +134,14 @@ async fn handle_agent_socket(
                                     private_mem_mb,
                                     mac_addresses,
                                     lan_ips,
+                                    idle_secs,
                                 } => {
+                                    if let Ok(mut idle) = state.agent_idle.lock() {
+                                        match idle_secs {
+                                            Some(v) => idle.insert(device_id, v),
+                                            None => idle.remove(&device_id),
+                                        };
+                                    }
                                     let _ = sqlx::query(
                                         "UPDATE devices
                                          SET status = 'online',
@@ -218,6 +244,16 @@ async fn handle_agent_socket(
                                         %detail,
                                         "peer Wake-on-LAN relay reported"
                                     );
+                                }
+                                AgentToServerMessage::TaskPolicy { policy, signers } => {
+                                    let policy = agentdesk_rmm::tasks::normalize_policy(&policy).unwrap_or("signed");
+                                    let signers: Vec<String> = signers.into_iter().take(32).collect();
+                                    let _ = sqlx::query("UPDATE devices SET task_policy = $2, task_signers = $3 WHERE id = $1")
+                                        .bind(device_id)
+                                        .bind(policy)
+                                        .bind(&signers)
+                                        .execute(&state.pool)
+                                        .await;
                                 }
                                 AgentToServerMessage::Telemetry { role, lines } => {
                                     let role: String = role.chars().take(24).collect();
@@ -581,12 +617,37 @@ async fn handle_relay_socket(
         tot_msgs + win_msgs,
         (tot_bytes + win_bytes) as f64 / 1_048_576.0
     );
-    {
+    let stale = {
         let mut rooms = state.relay_rooms.write().await;
-        if let Some(room) = rooms.get_mut(&session_id) {
-            if cleanup_relay_peer(room, role_is_host, &tx) {
-                rooms.remove(&session_id);
+        match rooms.get_mut(&session_id) {
+            Some(room) => {
+                // Otro socket del mismo rol ya ocupó el lugar (reconexión): no es el fin.
+                let replaced = if role_is_host {
+                    room.host_tx.as_ref().is_some_and(|h| !h.same_channel(&tx))
+                } else {
+                    room.viewer_tx.as_ref().is_some_and(|v| !v.same_channel(&tx))
+                };
+                if cleanup_relay_peer(room, role_is_host, &tx) {
+                    rooms.remove(&session_id);
+                }
+                replaced
             }
+            None => false,
+        }
+    };
+    // El técnico cerró el visor o tocó Desconectar: la sesión terminó (se cuelga también al
+    // equipo). Si se cae el equipo no se cierra acá: el visor se entera y sale él.
+    if !stale && !role_is_host {
+        let _ = sqlx::query(
+            "UPDATE remote_sessions SET status = 'ended', ended_at = now()
+             WHERE id = $1 AND status IN ('pending', 'active')",
+        )
+        .bind(session_id)
+        .execute(&state.pool)
+        .await;
+        let rooms = state.relay_rooms.read().await;
+        if let Some(close) = rooms.get(&session_id).and_then(|r| r.close_tx.as_ref()) {
+            let _ = close.send(true);
         }
     }
 }

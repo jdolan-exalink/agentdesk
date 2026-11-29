@@ -88,6 +88,14 @@ struct Cli {
 
     #[arg(long)]
     quality: Option<u8>,
+
+    /// Tareas automáticas en este equipo: signed (solo firmadas, por defecto) | all | off. Guarda y sale.
+    #[arg(long, value_name = "POLITICA")]
+    script_policy: Option<String>,
+
+    /// Olvida los firmantes de tareas (si se perdió la clave del admin). Guarda y sale.
+    #[arg(long, default_value_t = false)]
+    reset_task_signers: bool,
 }
 
 #[allow(dead_code)]
@@ -404,6 +412,22 @@ async fn run_agent(
         return run_benchmark(frames.max(1), cli.quality.unwrap_or(70));
     }
 
+    let task_dir = agentdesk_rmm::tasks::machine_dir();
+    if let Some(p) = cli.script_policy.as_deref() {
+        let pol = agentdesk_rmm::tasks::TaskTrust::set_policy(&task_dir, p).map_err(anyhow::Error::msg)?;
+        agentdesk_rmm::tasks::harden(&task_dir);
+        println!("Tareas automáticas: {pol} ({})", agentdesk_rmm::tasks::TaskTrust::path(&task_dir).display());
+        return Ok(());
+    }
+    if cli.reset_task_signers {
+        agentdesk_rmm::tasks::TaskTrust::reset_signers(&task_dir)?;
+        agentdesk_rmm::tasks::harden(&task_dir);
+        println!("Firmantes olvidados: el próximo firmante de la organización queda como raíz.");
+        return Ok(());
+    }
+    let _ = agentdesk_rmm::tasks::TaskTrust::load(&task_dir);
+    agentdesk_rmm::tasks::harden(&task_dir);
+
     let (server, identity, mut host_cfg_opt) = match cli.mode {
         AgentMode::Host => {
             let (mut cfg, cfg_path) = HostConfig::load();
@@ -626,6 +650,8 @@ async fn run_agent(
             Ok((ws_stream, _)) => {
                 let (mut ws_tx, mut ws_rx) = ws_stream.split();
                 let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<AgentToServerMessage>();
+                // Política de tareas automáticas de este equipo (0.2.0+).
+                let _ = ctrl_tx.send(agentdesk_rmm::tasks::policy_report(Some(&task_dir)));
 
                 let tx_task = tokio::spawn(async move {
                     while let Some(msg) = ctrl_rx.recv().await {
@@ -650,6 +676,7 @@ async fn run_agent(
                             private_mem_mb: current_process_private_mb(),
                             mac_addresses,
                             lan_ips,
+                            idle_secs: agentdesk_capture::hostdiag::user_idle_secs(),
                         });
                         for (role, lines) in agentdesk_protocol::telemetry::drain_for_server() {
                             let _ = hb_tx.send(AgentToServerMessage::Telemetry { role, lines });
@@ -776,6 +803,31 @@ async fn run_agent(
                                                 });
                                             });
                                         }
+                                        ServerToAgentMessage::RunTask {
+                                            request_id,
+                                            payload,
+                                            signature,
+                                            chain,
+                                            params,
+                                            timeout_secs,
+                                        } => {
+                                            let tx_rep = ctrl_tx.clone();
+                                            let dir = task_dir.clone();
+                                            tokio::task::spawn_blocking(move || {
+                                                tracing::info!(%request_id, task = %payload.name, "tarea automática");
+                                                let _ = tx_rep.send(agentdesk_rmm::tasks::handle_run_task(
+                                                    Some(&dir),
+                                                    request_id,
+                                                    &payload,
+                                                    signature.as_ref(),
+                                                    &chain,
+                                                    &params,
+                                                    timeout_secs,
+                                                ));
+                                            });
+                                        }
+                                        // Túneles SSH: solo los usa el agente de servidores Linux.
+                                        ServerToAgentMessage::OpenTunnel { .. } => {}
                                         ServerToAgentMessage::SendWakeOnLan {
                                             request_id,
                                             mac_addresses,
@@ -838,7 +890,11 @@ fn run_diagnostic_sync(
         "metrics" => (true, agentdesk_rmm::collect_metrics(), None, None),
         "resources" => (true, agentdesk_rmm::collect_hardware_resources(), None, None),
         "services" => (true, agentdesk_rmm::collect_services(), None, None),
+        "services_full" => (true, agentdesk_rmm::collect_services_full(), None, None),
+        "software" => (true, agentdesk_rmm::collect_software(), None, None),
         "events" => (true, agentdesk_rmm::collect_recent_events(), None, None),
+        "logs" => (true, agentdesk_rmm::collect_logs(), None, None),
+        "health" => (true, agentdesk_rmm::collect_health(), None, None),
         "screenshot" => {
             let mut cap = WindowsCapturer::new();
             match cap.capture_rgba().and_then(|raw| encode_frame(&raw, FrameEncoding::Jpeg, 65)) {
@@ -951,6 +1007,9 @@ async fn run_host_session(
     let mut clip_tick = tokio::time::interval(Duration::from_millis(250));
     let mut last_clip_seq = clipboard_sequence_number();
     let mut last_clip_text = read_clipboard_text().unwrap_or_default();
+    // Explorador de archivos v2: solo se activa si el visor saluda con "fs2".
+    let (mut fs, mut fs_out, mut fs_ev) =
+        agentdesk_transport::fs::FsEngine::new(agentdesk_transport::fs::FsRole::Host { allow: allow_control });
 
     loop {
         tokio::select! {
@@ -968,7 +1027,10 @@ async fn run_host_session(
                 if seq != last_clip_seq {
                     last_clip_seq = seq;
                     let files = read_clipboard_files();
-                    if !files.is_empty() {
+                    if !files.is_empty() && fs.peer_ready && allow_control {
+                        // Copia en streaming con progreso en el visor, sin límite de 64 MB.
+                        fs.push(Uuid::new_v4(), files, agentdesk_protocol::FsDest::Clipboard, agentdesk_protocol::FsConflict::Overwrite);
+                    } else if !files.is_empty() {
                         let _ = tunnel.send_files_to_target(&files, FileDropTarget::Clipboard).await;
                     } else if let Some(txt) = read_clipboard_text() {
                         if !txt.is_empty() && txt != last_clip_text {
@@ -1191,6 +1253,12 @@ async fn run_host_session(
                             });
                         }
                     }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == "fs2" => {
+                        fs.accept_hello();
+                    }
+                    Ok(DataPacket::Control(m)) if agentdesk_transport::fs::FsEngine::is_fs_message(&m) => {
+                        fs.handle(m);
+                    }
                     Ok(DataPacket::Control(ControlMessage::SessionAction { action, target_user, delay_secs })) => {
                         if allow_control {
                             match action.as_str() {
@@ -1299,6 +1367,18 @@ async fn run_host_session(
                         break;
                     }
                     _ => {}
+                }
+            }
+            Some(ev) = fs_ev.recv() => {
+                if let agentdesk_transport::fs::FsEvent::Finished { incoming: true, ok: true, dest: agentdesk_protocol::FsDest::Clipboard, top_level, .. } = ev {
+                    let _ = write_clipboard_files(&top_level);
+                    last_clip_seq = clipboard_sequence_number();
+                }
+            }
+            // Último: los bloques de archivo solo usan el hueco que dejan video y entrada.
+            Some(fs_pkt) = fs_out.recv() => {
+                if !matches!(tokio::time::timeout(Duration::from_secs(15), tunnel.send_packet(&fs_pkt)).await, Ok(Ok(()))) {
+                    break;
                 }
             }
         }

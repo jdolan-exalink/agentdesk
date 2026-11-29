@@ -55,6 +55,14 @@ async fn run_server(
         .await?;
 
     sqlx::migrate!("../../migrations").run(&pool).await?;
+    // Al arrancar no hay ningún túnel abierto: las sesiones que quedaron "activas" de una
+    // ejecución anterior ya no existen (aparecían como fantasmas en Sesiones activas).
+    let _ = sqlx::query(
+        "UPDATE remote_sessions SET status = 'ended', ended_at = COALESCE(ended_at, now())
+         WHERE status IN ('pending', 'active')",
+    )
+    .execute(&pool)
+    .await;
 
     let bootstrap_token = cfg
         .bootstrap_token
@@ -109,6 +117,7 @@ async fn run_server(
     let artifacts_dir = cfg.resolve_artifacts_dir();
     tracing::info!(artifacts_dir = %artifacts_dir.display(), "Artifact downloads directory configured");
 
+    agentdesk_server::ssh_vault::init(loaded_from.as_deref(), &artifacts_dir);
     let bind_addr = cfg.bind_addr.clone();
     let state = AppState::new(pool, bootstrap_token, artifacts_dir).with_network_info(
         bind_addr.clone(),
@@ -120,6 +129,9 @@ async fn run_server(
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(300)
         .clamp(60, 86_400);
+    agentdesk_server::scripts::spawn_scheduler(state.clone());
+    agentdesk_server::security::spawn_kev_refresher();
+    agentdesk_server::api::spawn_stale_device_cleanup(state.clone());
     agentdesk_server::rmm_ai_api::spawn_metrics_collector(
         state.clone(),
         Duration::from_secs(metrics_interval_secs),

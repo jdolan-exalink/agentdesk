@@ -4,6 +4,156 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.5 — 2026-11-29
+- Podés eliminar equipos desconectados de la libreta (clic derecho › Eliminar, con confirmación).
+- Limpieza automática: los equipos que no se conectan al servidor hace más de 90 días se borran y liberan su ID; los de QuickSupport, a los 7 días. Si vuelven a abrir AgentDesk, se registran de nuevo con otro ID y sin la contraseña fija.
+- El estado de los equipos se actualiza solo cada 20 segundos, y se ve «Inactivo» cuando nadie usa el equipo hace 10 minutos o más.
+- Wake-on-LAN: antes de mandarlo se fija si el equipo ya está encendido, y te avisa cuando aparece en línea.
+- Pestaña de sesión más compacta: el LED va sobre el logo y el reloj en minutos y segundos; a los 999:59 la sesión se corta y hay que volver a conectarse. Queda 2 px por encima de la barra de tareas.
+
+## 0.2.4 — 2026-11-29
+- Este equipo aparece en Mis Dispositivos marcado como «Este equipo»: lo podés guardar en tu cuenta con un alias, fijarle contraseña y moverlo a un grupo.
+- SSH con varios usuarios: los usuarios que usás en cada servidor Linux quedan guardados y se eligen con un clic.
+- Podés recordar la contraseña de cada usuario Linux: se guarda cifrada en el servidor de AgentDesk, solo para vos, y la próxima vez entra directo.
+- Arreglado: el diálogo de SSH ya no queda abierto (ni vuelve a aparecer) después de abrir la terminal.
+
+## 0.2.3 — 2026-11-29
+- Arreglado: al conectarte a otro equipo ya no aparece "Ya tenés una conexión abierta con…" de una conexión anterior (la reconexión automática seguía intentando aunque ya estuvieras conectado).
+- Diagnóstico completo con medidores: el copiloto muestra CPU, RAM, disco y red en tarjetas, las 10 apps y los 10 servicios que más consumen, y los errores críticos de las últimas 24 h; la IA explica qué está mal debajo.
+- La IA sabe qué revisar según el equipo: un contexto para Windows y otro para Linux (servicios, CPU, RAM, red, eventos del último día), editable en la configuración de AgentDesk AI.
+- Respuestas de la IA más claras: estado con color, problemas ordenados por gravedad y recomendaciones, con títulos, listas y código.
+- Historial de conversaciones estilo ChatGPT: ver las anteriores de cada equipo, retomarlas, empezar una nueva y abrir el chat en su propia ventana.
+
+## 0.2.2 — 2026-11-29
+- Instalador de Windows (recomendado para instalaciones desatendidas): asistente que instala AgentDesk en Program Files con un servicio. Así el técnico ve y acepta el UAC, la pantalla de bloqueo y las ventanas de administrador. Se desinstala desde Aplicaciones instaladas.
+- En Descargas hay tres opciones: el instalador, el cliente portable (se instala después desde Ajustes › «Instalar en este equipo») y QuickSupport.
+- Instalado, el equipo tiene un solo ID (el mismo que tenía) aunque haya un servicio y la ventana abiertos a la vez.
+- Una sola conexión por equipo: si ya hay una abierta, te lleva a esa pestaña y lo avisa dentro de la sesión.
+- La libreta se parece a TeamViewer: «Mis Dispositivos» por defecto, barra con +, diálogo Agregar, menú contextual con submenús y arrastrar equipos entre grupos.
+- El panel de sesión del equipo controlado ya no tapa la marca de la barra de tareas.
+- Se limpian las entradas repetidas de AgentDesk en Configuración › Barra de tareas.
+
+## 0.2.1 — 2026-11-29
+- Actualizaciones de seguridad (Monitoreo › Automatización › Políticas): un chequeo diario en todos los equipos lista los parches que faltan (Windows Update, apt, dnf, zypper) con su gravedad, y los cruza con el catálogo de vulnerabilidades que se están explotando de CISA. Si un equipo tiene una, queda en crítico.
+- Se activa con un botón ("Activar chequeo diario"): crea la tarea, la firma y la programa todos los días a las 07:00 para todos los equipos, incluidos los que se sumen después.
+- El resumen del día muestra los equipos con vulnerabilidades explotadas o parches críticos pendientes, con un botón para instalar las actualizaciones.
+
+## 0.2.0 — 2026-11-29
+- Automatización nueva (Monitoreo › Automatización): tareas listas para usar que completás con un formulario: instalar o desinstalar programas, descargar e instalar desde una dirección, revisar disco, limpiar temporales, salud del equipo, actualizaciones, reiniciar un servicio, destrabar la impresión y reiniciar el equipo. La IA también te escribe tareas nuevas.
+- Ejecutá en muchos equipos a la vez: primero en un grupo de prueba, varios equipos en paralelo y freno automático si fallan demasiados. Los equipos apagados la reciben cuando vuelven (hasta 48 h).
+- Políticas por grupo: una tarea cada X horas, todos los días o cada semana, con ventana de mantenimiento. Los equipos nuevos del grupo la heredan y ves cuántos dieron OK, aviso o crítico.
+- Los chequeos que dan aviso o crítico abren una alerta con un botón para arreglarlo (o se arreglan solos si lo activás en la política).
+- Asistente de administración: le pedís algo en castellano, arma el plan (tarea, equipos y cuándo) y vos lo aprobás. Al lado, el resumen del día con lo que hay que mirar.
+- Seguridad: las tareas las firma un administrador con una clave que queda en su PC, y cada equipo solo ejecuta tareas firmadas. Las peligrosas o para más de 100 equipos las tiene que aprobar otro admin. Después de actualizar, abrí tus scripts y tocá "Guardar y firmar".
+
+## 0.1.27 — 2026-11-29
+- Una sola conexión por equipo: si ya tenés una pestaña abierta con ese equipo (desde la agenda, la lista, el ID o recientes), se trae al frente en vez de abrir otra. Las pestañas de ese equipo que ya se habían cortado se reemplazan.
+
+## 0.1.26 — 2026-11-29
+- Copiloto de la sesión: ya se puede escribir en el chat (el teclado no respondía).
+- Terminal SSH: las teclas van a la terminal solo cuando está seleccionada, así el copiloto abierto encima recibe lo que escribís.
+
+## 0.1.25 — 2026-11-29
+- Actualizar el agente Linux por SSH desde AgentDesk ya no deja la instalación a medias: el agente se reinicia cuando el instalador terminó y la terminal integrada se reconecta sola cuando se corta la conexión.
+- "Actualizar ahora" en el menú del agente corre en segundo plano, así sigue aunque se corte la sesión.
+- AgentDesk muestra la versión real del agente de cada servidor Linux.
+
+## 0.1.24 — 2026-11-29
+- Terminal SSH integrada: conectar a un servidor Linux abre una pestaña dentro de AgentDesk, junto a las de Windows, con una terminal completa (colores, top/htop, nano, historial con la rueda). Copiás seleccionando, pegás con clic derecho o Ctrl+Shift+V. Si tenés una llave SSH en la PC entra solo; si no, te pide la contraseña. "En WezTerm" sigue disponible como alternativa.
+- Copiloto IA dentro de la sesión: el robot de la barra de conexión abre un chat flotante que conoce el equipo conectado. Puede mirar la pantalla, revisar logs y diagnóstico, y proponerte comandos que corren en ese equipo solo cuando apretás "Ejecutar". Funciona en Windows y en las terminales SSH.
+- Monitoreo: el selector de equipos muestra si están en línea o cuándo se vieron por última vez y recarga los datos al cambiar.
+
+## 0.1.23 — 2026-11-28
+- Varias conexiones a la vez se abren como pestañas en una sola ventana; cualquier pestaña se puede sacar a su propia ventana.
+- Si se corta la conexión, se reconecta sola con la contraseña guardada o el acceso de la última hora; solo te pide la contraseña si cambió.
+- Cerrar el visor o tocar Desconectar termina la sesión de verdad: ya no quedan sesiones "activas" fantasma.
+- El aviso del equipo controlado, minimizado, quedó mínimo: logo, punto de estado y tiempo.
+- Ajustes › General: tema con sol y luna, inicio con Windows con un tilde y ahora arranca minimizado en la bandeja.
+- "Usuarios y roles" solo aparece para administradores; tocando "visor abierto" en Inicio traés las conexiones al frente.
+- El botón de AgentDesk AI ahora es un robot junto a la campana de notificaciones.
+
+## 0.1.22 — 2026-11-28
+- Propiedades del equipo: la contraseña queda guardada (cifrada), los colores se eligen en círculos, el cambio de color funciona bien y el diseño está renovado.
+
+## 0.1.21 — 2026-11-28
+- Conectar a un servidor Linux (por ID, desde recientes o la libreta) abre SSH en vez del visor, que daba "403 Forbidden". La terminal se abre en WezTerm si está instalado (aceleración por GPU, copiar y pegar, pestañas) o en Windows Terminal.
+- Agente Linux con menú: en el servidor, "sudo agentdesk-agent" abre un menú con el teclado (flechas y Enter) que muestra el ID y el estado, y permite cambiar o quitar la contraseña, actualizar, ver los mensajes del agente y desinstalar.
+- El instalador del agente pide la contraseña de acceso; si lo reinstalás, Enter mantiene la que ya tenía.
+- Agregar servidor Linux: además del comando, podés escribir el ID de un servidor ya instalado y agregarlo a la carpeta elegida.
+- Cada carpeta de la libreta tiene un botón + para agregar equipos.
+- Visor: la barra queda pegada arriba, se minimiza a una pestaña y se puede fijar con el pin.
+
+## 0.1.20 — 2026-11-28
+- Agregar servidor Linux: la ventana avisa en cuanto el servidor se conecta (con su ID) y tiene botón "Listo".
+- Agente Linux: contraseña de acceso al instalarlo (la pregunta, o con --password); si está puesta, SSH la pide.
+- En el servidor: "agentdesk-agent id" muestra el ID, "password" cambia la contraseña, "update" actualiza y "uninstall" lo desinstala. Además el agente se actualiza solo cuando sale una versión nueva.
+- La documentación de la web explica cómo instalar el agente Linux y sus comandos.
+- Seguridad: conectar a un equipo de la agenda pide su contraseña (verificada en el servidor); después hay reconexión rápida por una hora.
+- Monitoreo: Rendimiento con tarjetas y procesos, Software instalado con buscador y todos los Servicios con filtros; la terminal se abre en una ventana aparte.
+- Visor: se ve cuándo escribe el usuario remoto. El panel del equipo controlado queda pegado a la esquina, sobre la barra de tareas.
+
+## 0.1.19 — 2026-11-28
+- Información de sesión (Ajustes › AgentDesk AI): sesiones, minutos de soporte, equipos más atendidos y principales tipos de problemas de los últimos 7, 30 o 90 días, con el uso de ChatGPT a la vista.
+- "Resumir" con IA: te dice qué problemas dominan, qué equipos piden más atención y qué conviene hacer.
+- Revisión de salud con IA: elegís un grupo y la IA lee los logs de todos sus equipos en línea, marca cuáles tienen problemas y cómo resolverlos.
+- El comando para instalar el agente en servidores Linux usa https.
+
+## 0.1.18 — 2026-11-28
+- Scripts y automatizaciones (en Monitoreo › Automatización): biblioteca de scripts PowerShell, cmd o bash; "Generar con IA" los escribe a partir de lo que querés lograr (ej. "actualizar Chrome en silencio").
+- Ejecutá un script en un equipo, en un servidor Linux o en un grupo entero: corre en paralelo y muestra el resultado y la salida de cada equipo. Los equipos de otro sistema se omiten solos.
+- Programá scripts para una vez, todos los días o cada semana a la hora que elijas. Desde el panel de cada equipo hay un botón para ejecutarle un script.
+- Uso de ChatGPT a la vista: barras con el consumo de la ventana de 5 horas y de la semana, en el chat de IA y en su configuración.
+- Dictado en el chat de IA: el botón de micrófono abre el dictado de Windows y escribe tu pregunta.
+- Panel del equipo controlado: sigue el tema claro u oscuro, deja una pestaña visible al minimizarlo, bordes redondeados limpios y tamaño correcto al abrir el chat.
+- El usuario del equipo controlado puede ver el puntero del técnico en su pantalla.
+- Al hacer clic en el cuadro del ID aparecen tus últimas conexiones; al escribir se filtran por nombre o ID.
+
+## 0.1.17 — 2026-11-28
+- Servidores Linux: en "+" › "Agregar servidor Linux" se genera un comando para pegar en el servidor (curl … | sudo sh). Instala un agente liviano como servicio y el servidor aparece en el grupo elegido con un ícono de terminal.
+- SSH sin abrir puertos: en un servidor Linux, "Conectar" (o el botón de terminal en su panel) abre una terminal con SSH a través del relay de AgentDesk. Recuerda el usuario por servidor.
+- El agente Linux reporta inventario, métricas, servicios y logs (journalctl, systemd, kernel, discos), así que "Analizar logs con IA" y los comandos aprobados también funcionan en servidores.
+
+## 0.1.16 — 2026-11-28
+- Configuración de AgentDesk AI en una ventana propia: proveedor con íconos y desplegables para el modelo y el razonamiento. Nada se sale de su caja.
+- Panel de chat IA más limpio: un solo desplegable "modelo · razonamiento" y el equipo de contexto en otro desplegable.
+- Nuevo: "Analizar logs con IA" en el panel de cada equipo y en el chat. La IA lee errores recientes, servicios caídos, cierres inesperados y discos, y te dice qué problemas hay y cómo resolverlos.
+- Inicio entra completo en la ventana sin barra de desplazamiento: Recientes y Sesiones activas quedan lado a lado (Sesiones activas siempre a la vista).
+- Íconos según el sistema: logo de Windows, macOS y Linux en los equipos, y una terminal para los servidores Linux.
+
+## 0.1.15 — 2026-11-28
+- Libreta en vista árbol (botón de carpetas en Dispositivos): cada grupo es una carpeta con sus equipos adentro, se expande y contrae, con buscador y "Sin grupo" al final.
+- Clic derecho en una carpeta: compartir el grupo, agregar equipos, renombrar y elegir el color de la carpeta.
+- Una nubecita al lado de los grupos compartidos (los que compartiste vos y los que te compartieron).
+- Doble clic en un equipo en línea conecta; clic derecho abre su menú de siempre.
+- Los grupos propios y los compartidos con vos se separan bien en la columna de grupos.
+
+## 0.1.14 — 2026-11-28
+- Panel nuevo en el equipo controlado: quién está conectado, tiempo de sesión y botones de chat, micrófono, pizarra, borrar pizarra, pausar el control y cortar. Se puede minimizar al costado.
+- Voz en la sesión: el técnico abre el micrófono desde la barra de la sesión y el usuario desde su panel. Mientras hay voz no se manda el audio del equipo, para evitar eco (mejor con auriculares).
+- El usuario del equipo puede dibujar en su pantalla (trazos naranjas) y borrar la pizarra; el técnico lo ve en vivo. Clic derecho sale del modo dibujo.
+- "Pausar control": el técnico sigue viendo la pantalla pero no puede mover el mouse ni escribir hasta que el usuario lo devuelva.
+- Explorador de archivos: una carpeta sin permiso ya no cambia la ruta ni acumula subcarpetas; se queda donde estabas y muestra el error.
+- Las funciones nuevas del panel necesitan esta versión en las dos puntas (cliente o QuickSupport).
+
+## 0.1.13 — 2026-11-28
+- Al tocar el aviso de actualización se abre una ventana con la versión nueva, las novedades y el botón "Actualizar y reiniciar".
+- La versión instalada se ve abajo a la derecha del cliente.
+- QuickSupport con tema claro y el mismo diseño que el cliente (riel con íconos a la izquierda). Ya no muestra el nombre del equipo.
+
+## 0.1.12 — 2026-11-28
+- Sitio web nuevo con la misma estética del cliente: página de producto, descargas, asistencia y documentación, con tema claro y oscuro.
+- Descargas públicas: solo el cliente AgentDesk y QuickSupport.
+- QuickSupport con el diseño nuevo: ID y contraseña grandes, acciones con íconos y aviso claro cuando alguien está conectado.
+- El servidor se distribuye aparte: instalador para Windows y una línea de curl para Linux. Solo lo ve el administrador de la instancia en Descargas.
+- Las cuentas nuevas se crean como usuarios normales salvo que el administrador elija otro rol; solo el administrador de la instancia puede crear otro administrador de instancia.
+
+## 0.1.11 — 2026-11-28
+- Explorador de archivos nuevo (botón de carpeta en la barra de la sesión): este equipo a la izquierda y el remoto a la derecha, con unidades, accesos a Escritorio/Documentos/Descargas, selección múltiple y arrastrar y soltar en los dos sentidos.
+- Copias sin límite de tamaño, de carpetas completas, con barra de progreso, velocidad, tiempo restante y botón para cancelar. Si un archivo ya existe, elegís reemplazar, mantener ambos u omitir.
+- Crear carpetas, renombrar y eliminar en los dos equipos. Atajos: F5 copiar, F7 carpeta nueva, F2 renombrar, Supr eliminar, Tab cambiar de panel.
+- Al copiar archivos con Ctrl+C entre los dos equipos aparece un aviso con el progreso ("Recibiendo portapapeles · 58%") y se puede cancelar.
+- El equipo remoto necesita esta versión (cliente, host o QuickSupport) para el explorador nuevo; con versiones anteriores se sigue pudiendo enviar archivos a su Escritorio.
+
 ## 0.1.10 — 2026-11-28
 - Mucho menos delay: el visor mostraba cada imagen con varios segundos de atraso cuando la pantalla remota cambiaba poco. Ahora se ve al instante.
 - Ctrl+C, Ctrl+V y los demás atajos de teclado funcionan en el equipo remoto.

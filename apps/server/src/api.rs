@@ -178,12 +178,17 @@ pub async fn enroll_device(
     if req.ed25519_pubkey.len() != 64 {
         return Err(ApiError::bad_request("invalid ed25519 pubkey hex"));
     }
-    if req.kind != "host" && req.kind != "quicksupport" {
-        return Err(ApiError::bad_request("kind must be host or quicksupport"));
+    if !matches!(req.kind.as_str(), "host" | "quicksupport" | "server") {
+        return Err(ApiError::bad_request("kind must be host, quicksupport or server"));
+    }
+    // Un agente de servidor solo se da de alta con token (no con código de soporte).
+    if req.kind == "server" && req.enrollment_token.is_none() {
+        return Err(ApiError::bad_request("server agents need an enrollment token"));
     }
 
     let mut tx = state.pool.begin().await?;
 
+    let mut enroll_group: Option<Uuid> = None;
     let (org_id, linked_ticket_id): (Uuid, Option<Uuid>) = if let Some(ref etok) =
         req.enrollment_token
     {
@@ -192,12 +197,13 @@ pub async fn enroll_device(
             "UPDATE enrollments
              SET used_count = used_count + 1
              WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > now() AND used_count < max_uses
-             RETURNING organization_id",
+             RETURNING organization_id, group_id",
         )
         .bind(&thash)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| ApiError::unauthorized("invalid, expired, or exhausted enrollment token"))?;
+        enroll_group = erow.get("group_id");
         (erow.get("organization_id"), None)
     } else if let Some(ref scode) = req.support_code {
         let trow = sqlx::query(
@@ -256,8 +262,8 @@ pub async fn enroll_device(
         let did = Uuid::new_v4();
         let pcode = generate_short_code("AD");
         sqlx::query(
-            "INSERT INTO devices (id, organization_id, public_code, ed25519_pubkey, device_token_hash, hostname, os_name, os_arch, agent_version, kind, screen_width, screen_height, private_mem_mb, mac_addresses, lan_ips, status)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'online')",
+            "INSERT INTO devices (id, organization_id, public_code, ed25519_pubkey, device_token_hash, hostname, os_name, os_arch, agent_version, kind, screen_width, screen_height, private_mem_mb, mac_addresses, lan_ips, status, group_id, icon_kind)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'online', $16, $17)",
         )
         .bind(did)
         .bind(org_id)
@@ -274,6 +280,8 @@ pub async fn enroll_device(
         .bind(req.private_mem_mb)
         .bind(&req.mac_addresses)
         .bind(&req.lan_ips)
+        .bind(enroll_group)
+        .bind(if req.kind == "server" { "server" } else { "desktop" })
         .execute(&mut *tx)
         .await?;
         (did, pcode)
@@ -353,7 +361,7 @@ pub async fn list_devices(
         "SELECT d.id, d.organization_id, d.public_code, d.ed25519_pubkey, d.hostname, d.os_name, d.os_arch,
                 d.agent_version, d.kind, d.screen_width, d.screen_height, d.private_mem_mb, d.status,
                 d.last_heartbeat_at, d.personal_password_hash, d.group_id, u.email AS owner_email,
-                d.icon_kind, d.accent_color, d.mac_addresses, d.lan_ips
+                d.icon_kind, d.accent_color, d.mac_addresses, d.lan_ips, d.task_policy
          FROM devices d
          LEFT JOIN users u ON u.id = d.owner_user_id
          LEFT JOIN device_groups g ON g.id = d.group_id AND g.organization_id = d.organization_id
@@ -372,16 +380,15 @@ pub async fn list_devices(
         let agents = state.active_agents.read().await;
         agents.keys().copied().collect()
     };
+    let idle_map = state.agent_idle.lock().map(|m| m.clone()).unwrap_or_default();
 
     Ok(Json(
         rows.into_iter()
             .map(|r| {
                 let id: Uuid = r.get("id");
-                let status = if active_ids.contains(&id) {
-                    "online".to_string()
-                } else {
-                    "offline".to_string()
-                };
+                let online = active_ids.contains(&id);
+                let status = if online { "online".to_string() } else { "offline".to_string() };
+                let idle_secs = if online { idle_map.get(&id).copied() } else { None };
                 DeviceDto {
                     id,
                     organization_id: r.get("organization_id"),
@@ -397,6 +404,7 @@ pub async fn list_devices(
                     private_mem_mb: r.get("private_mem_mb"),
                     status,
                     last_heartbeat_at: r.get("last_heartbeat_at"),
+                    idle_secs,
                     group_id: r.get("group_id"),
                     owner_email: r.get("owner_email"),
                     has_personal_password: r
@@ -406,10 +414,120 @@ pub async fn list_devices(
                     accent_color: r.get("accent_color"),
                     mac_addresses: r.get("mac_addresses"),
                     lan_ips: r.get("lan_ips"),
+                    task_policy: r.get("task_policy"),
                 }
             })
             .collect(),
     ))
+}
+
+/// Elimina un equipo de la organización (solo si está desconectado). Si vuelve a abrir
+/// AgentDesk se registra de nuevo con otro ID y sin la contraseña fija.
+pub async fn delete_device(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(device_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_device_group_access(
+        &state.pool,
+        auth.user.organization_id,
+        auth.user.id,
+        &auth.user.role,
+        device_id,
+        true,
+    )
+    .await?;
+    if state.active_agents.read().await.contains_key(&device_id) {
+        return Err(ApiError::conflict(
+            "El equipo está en línea: solo se pueden eliminar equipos desconectados.",
+        ));
+    }
+    let row = sqlx::query(
+        "DELETE FROM devices WHERE id = $1 AND organization_id = $2 RETURNING hostname, public_code",
+    )
+    .bind(device_id)
+    .bind(auth.user.organization_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError::not_found("equipo no encontrado"))?;
+    let hostname: String = row.get("hostname");
+    let public_code: String = row.get("public_code");
+    if let Ok(mut idle) = state.agent_idle.lock() {
+        idle.remove(&device_id);
+    }
+    record_audit(
+        &state.pool,
+        Some(auth.user.organization_id),
+        Some(auth.user.id),
+        "user",
+        "device.deleted",
+        "device",
+        &device_id.to_string(),
+        "success",
+        json!({ "hostname": hostname, "public_code": public_code }),
+    )
+    .await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Días sin conectarse al servidor tras los cuales un equipo se borra y libera su ID.
+pub const DEVICE_RETENTION_DAYS: i32 = 90;
+/// Lo mismo para AgentDesk QuickSupport: es para soporte puntual, no queda guardado.
+pub const QUICKSUPPORT_RETENTION_DAYS: i32 = 7;
+
+/// Borra equipos sin conexión hace más de [`DEVICE_RETENTION_DAYS`] días, o
+/// [`QUICKSUPPORT_RETENTION_DAYS`] si son QuickSupport (revisa cada 6 h).
+pub fn spawn_stale_device_cleanup(state: AppState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+        loop {
+            tick.tick().await;
+            match purge_stale_devices(&state, DEVICE_RETENTION_DAYS, QUICKSUPPORT_RETENTION_DAYS).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(purged = n, "equipos inactivos eliminados"),
+                Err(e) => tracing::warn!(error = %e, "limpieza de equipos inactivos falló"),
+            }
+        }
+    });
+}
+
+pub async fn purge_stale_devices(state: &AppState, days: i32, quicksupport_days: i32) -> Result<u64, sqlx::Error> {
+    let active: Vec<Uuid> = state.active_agents.read().await.keys().copied().collect();
+    let rows = sqlx::query(
+        "DELETE FROM devices
+         WHERE (last_heartbeat_at < now() - make_interval(days => $1)
+                OR (client_kind = 'quicksupport' AND last_heartbeat_at < now() - make_interval(days => $3)))
+           AND NOT (id = ANY($2))
+         RETURNING id, organization_id, hostname, public_code, last_heartbeat_at, client_kind",
+    )
+    .bind(days)
+    .bind(&active)
+    .bind(quicksupport_days)
+    .fetch_all(&state.pool)
+    .await?;
+    for r in &rows {
+        let id: Uuid = r.get("id");
+        let last: chrono::DateTime<chrono::Utc> = r.get("last_heartbeat_at");
+        record_audit(
+            &state.pool,
+            Some(r.get("organization_id")),
+            None,
+            "system",
+            "device.purged_inactive",
+            "device",
+            &id.to_string(),
+            "success",
+            json!({
+                "hostname": r.get::<String, _>("hostname"),
+                "public_code": r.get::<String, _>("public_code"),
+                "last_heartbeat_at": last,
+                "client_kind": r.get::<String, _>("client_kind"),
+                "retention_days": if r.get::<String, _>("client_kind") == "quicksupport" { quicksupport_days } else { days },
+            }),
+        )
+        .await;
+    }
+    Ok(rows.len() as u64)
 }
 
 pub(crate) async fn ensure_device_group_access(
@@ -1528,7 +1646,8 @@ pub async fn create_session(
         }
     }
     let dev_row = sqlx::query(
-        "SELECT id, ed25519_pubkey, status FROM devices WHERE id = $1 AND organization_id = $2",
+        "SELECT id, ed25519_pubkey, status, public_code, access_password_hash, personal_password_hash
+         FROM devices WHERE id = $1 AND organization_id = $2",
     )
     .bind(req.device_id)
     .bind(auth.user.organization_id)
@@ -1537,6 +1656,33 @@ pub async fn create_session(
     .ok_or_else(|| ApiError::not_found("device not found in organization"))?;
 
     let device_pubkey: String = dev_row.get("ed25519_pubkey");
+
+    // Conectar / Control remoto desde la agenda exige la contraseña del equipo (o un token
+    // de reconexión emitido tras ingresarla), igual que la conexión por ID.
+    let pw = req.device_password.as_deref().map(str::trim).unwrap_or("");
+    let reconnect_tok = req
+        .reconnect_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if pw.is_empty() && reconnect_tok.is_none() {
+        return Err(ApiError::unauthorized("device_password_required"));
+    }
+    let public_code: String = dev_row.get("public_code");
+    let norm = normalize_connection_id(&public_code);
+    connect_rate_check(&state, &norm)?;
+    verify_device_secret(
+        &state,
+        req.device_id,
+        &norm,
+        dev_row.get("access_password_hash"),
+        dev_row.get("personal_password_hash"),
+        pw,
+        reconnect_tok,
+    )
+    .await?;
+    let (reconnect_token, reconnect_expires_at) =
+        issue_reconnect_grant(&state, req.device_id, &auth.user.display_name).await;
 
     let session_id = Uuid::new_v4();
     let host_relay_token = generate_high_entropy_token();
@@ -1615,6 +1761,8 @@ pub async fn create_session(
         viewer_relay_token,
         relay_ws_path,
         device_pubkey,
+        reconnect_token,
+        reconnect_expires_at,
     }))
 }
 
@@ -1700,6 +1848,10 @@ pub async fn quick_register_client(
 
     let device_token = generate_high_entropy_token();
     let device_token_hash = sha256_hex(device_token.as_bytes());
+    let client_kind = match req.client_kind.as_deref().map(str::trim) {
+        Some("quicksupport") => "quicksupport",
+        _ => "desktop",
+    };
 
     let mut tx = state.pool.begin().await?;
     let existing = sqlx::query(
@@ -1721,6 +1873,7 @@ pub async fn quick_register_client(
              owner_user_id = COALESCE($12, owner_user_id),
              mac_addresses = CASE WHEN cardinality($13::text[]) > 0 THEN $13 ELSE mac_addresses END,
              lan_ips = CASE WHEN cardinality($14::text[]) > 0 THEN $14 ELSE lan_ips END,
+             client_kind = $15,
              status = 'online', last_heartbeat_at = now()
              WHERE id = $1",
         )
@@ -1738,6 +1891,7 @@ pub async fn quick_register_client(
         .bind(owner_user_id)
         .bind(&req.mac_addresses)
         .bind(&req.lan_ips)
+        .bind(client_kind)
         .execute(&mut *tx)
         .await?;
         (did, pcode)
@@ -1756,8 +1910,8 @@ pub async fn quick_register_client(
             chosen_code = generate_numeric_connection_id();
         }
         sqlx::query(
-            "INSERT INTO devices (id, organization_id, public_code, ed25519_pubkey, device_token_hash, access_password_hash, personal_password_hash, owner_user_id, hostname, os_name, os_arch, agent_version, kind, screen_width, screen_height, private_mem_mb, mac_addresses, lan_ips, status)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'desktop', $13, $14, $15, $16, $17, 'online')",
+            "INSERT INTO devices (id, organization_id, public_code, ed25519_pubkey, device_token_hash, access_password_hash, personal_password_hash, owner_user_id, hostname, os_name, os_arch, agent_version, kind, screen_width, screen_height, private_mem_mb, mac_addresses, lan_ips, status, client_kind)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'desktop', $13, $14, $15, $16, $17, 'online', $18)",
         )
         .bind(did)
         .bind(org_id)
@@ -1776,6 +1930,7 @@ pub async fn quick_register_client(
         .bind(req.private_mem_mb)
         .bind(&req.mac_addresses)
         .bind(&req.lan_ips)
+        .bind(client_kind)
         .execute(&mut *tx)
         .await?;
         (did, chosen_code)
@@ -1975,62 +2130,21 @@ fn connect_rate_fail(state: &AppState, norm_id: &str) {
     entry.0 += 1;
 }
 
-pub async fn connect_by_id(
-    State(state): State<AppState>,
-    Json(req): Json<DirectConnectRequest>,
-) -> Result<Json<DirectConnectResponse>, ApiError> {
-    let t_req = std::time::Instant::now();
-    let norm = normalize_connection_id(&req.connection_id);
-    if norm.is_empty() {
-        return Err(ApiError::bad_request("connection_id requerido"));
-    }
-    let reconnect_tok = req
-        .reconnect_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let raw_pw = req.password.trim();
-    if raw_pw.is_empty() && reconnect_tok.is_none() {
-        return Err(ApiError::bad_request(
-            "contraseña o token de reconexión requerido",
-        ));
-    }
-
-    // Brute-force guard: an 8-char random password (or a 4+ char personal one) must not be
-    // guessable by hammering this endpoint.
-    connect_rate_check(&state, &norm)?;
-
-    let row = sqlx::query(
-        "SELECT id, organization_id, hostname, public_code, ed25519_pubkey, access_password_hash, personal_password_hash
-         FROM devices
-         WHERE regexp_replace(UPPER(public_code), '[^A-Z0-9]', '', 'g') = $1
-         LIMIT 1",
-    )
-    .bind(&norm)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| ApiError::unauthorized("ID o contraseña incorrectos"))?;
-
-    let device_id: Uuid = row.get("id");
-    let org_id: Uuid = row.get("organization_id");
-    let target_hostname: String = row.get("hostname");
-    let target_connection_id: String = row.get("public_code");
-    let device_pubkey: String = row.get("ed25519_pubkey");
-
-    // Checked before the password so a single-use password isn't burned for a host that
-    // can't receive the session.
-    let agent_tx = {
-        let agents = state.active_agents.read().await;
-        agents.get(&device_id).cloned()
-    }
-    .ok_or_else(|| ApiError::conflict("El equipo destino no está conectado al servidor"))?;
-
+/// Verifica la contraseña del equipo (la aleatoria de un solo uso o la personal) o un token
+/// de reconexión vigente. Lo comparten la conexión por ID y las sesiones gestionadas desde
+/// la agenda/lista de equipos: un técnico autenticado tampoco entra sin la contraseña.
+async fn verify_device_secret(
+    state: &AppState,
+    device_id: Uuid,
+    norm: &str,
+    access_hash: Option<String>,
+    personal_hash: Option<String>,
+    raw_pw: &str,
+    reconnect_tok: Option<&str>,
+) -> Result<(), ApiError> {
     let mut authenticated = false;
     if !raw_pw.is_empty() {
-        let access_hash: Option<String> = row.get("access_password_hash");
-        let personal_hash: Option<String> = row.get("personal_password_hash");
-        // Argon2 is deliberately slow: run it off the async workers and stop at the first match
-        // (it used to always hash twice on the request path).
+        // Argon2 is deliberately slow: run it off the async workers and stop at the first match.
         let pw = raw_pw.to_string();
         let access_for_check = access_hash.clone();
         let matched = tokio::task::spawn_blocking(move || {
@@ -2067,7 +2181,7 @@ pub async fn connect_by_id(
             authenticated = matched.is_some();
         }
         if !authenticated {
-            connect_rate_fail(&state, &norm);
+            connect_rate_fail(state, norm);
         }
     } else if let Some(tok) = reconnect_tok {
         let thash = sha256_hex(tok.as_bytes());
@@ -2081,16 +2195,115 @@ pub async fn connect_by_id(
         .await?;
         authenticated = valid.is_some();
         if !authenticated {
-            connect_rate_fail(&state, &norm);
+            connect_rate_fail(state, norm);
             return Err(ApiError::unauthorized(
                 "La ventana de reconexión de 1 hora expiró. Ingresá la contraseña.",
             ));
         }
     }
-
     if !authenticated {
         return Err(ApiError::unauthorized("ID o contraseña incorrectos"));
     }
+    Ok(())
+}
+
+/// Emite un token de reconexión de 1 hora (se guarda solo el hash).
+async fn issue_reconnect_grant(
+    state: &AppState,
+    device_id: Uuid,
+    caller_label: &str,
+) -> (Option<String>, Option<chrono::DateTime<Utc>>) {
+    let _ = sqlx::query("DELETE FROM direct_reconnect_grants WHERE expires_at < now()")
+        .execute(&state.pool)
+        .await;
+    let token = generate_high_entropy_token();
+    let expires_at = Utc::now() + Duration::hours(1);
+    let ok = sqlx::query(
+        "INSERT INTO direct_reconnect_grants (id, device_id, token_hash, caller_label, expires_at)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(device_id)
+    .bind(sha256_hex(token.as_bytes()))
+    .bind(caller_label)
+    .bind(expires_at)
+    .execute(&state.pool)
+    .await
+    .is_ok();
+    if ok {
+        (Some(token), Some(expires_at))
+    } else {
+        (None, None)
+    }
+}
+
+pub async fn connect_by_id(
+    State(state): State<AppState>,
+    Json(req): Json<DirectConnectRequest>,
+) -> Result<Json<DirectConnectResponse>, ApiError> {
+    let t_req = std::time::Instant::now();
+    let norm = normalize_connection_id(&req.connection_id);
+    if norm.is_empty() {
+        return Err(ApiError::bad_request("connection_id requerido"));
+    }
+    let reconnect_tok = req
+        .reconnect_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_pw = req.password.trim();
+    if raw_pw.is_empty() && reconnect_tok.is_none() {
+        return Err(ApiError::bad_request(
+            "contraseña o token de reconexión requerido",
+        ));
+    }
+
+    // Brute-force guard: an 8-char random password (or a 4+ char personal one) must not be
+    // guessable by hammering this endpoint.
+    connect_rate_check(&state, &norm)?;
+
+    let row = sqlx::query(
+        "SELECT id, organization_id, hostname, public_code, ed25519_pubkey, access_password_hash, personal_password_hash, kind
+         FROM devices
+         WHERE regexp_replace(UPPER(public_code), '[^A-Z0-9]', '', 'g') = $1
+         LIMIT 1",
+    )
+    .bind(&norm)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError::unauthorized("ID o contraseña incorrectos"))?;
+
+    let device_id: Uuid = row.get("id");
+    let org_id: Uuid = row.get("organization_id");
+    let target_hostname: String = row.get("hostname");
+    let target_connection_id: String = row.get("public_code");
+    let device_pubkey: String = row.get("ed25519_pubkey");
+    if row.get::<String, _>("kind") == "server" {
+        return Err(ApiError::bad_request(
+            "Es un servidor Linux sin pantalla: conectate con SSH desde su panel en Dispositivos",
+        ));
+    }
+
+    // Checked before the password so a single-use password isn't burned for a host that
+    // can't receive the session.
+    let agent_tx = {
+        let agents = state.active_agents.read().await;
+        agents.get(&device_id).cloned()
+    }
+    .ok_or_else(|| ApiError::conflict("El equipo destino no está conectado al servidor"))?;
+
+    let access_hash: Option<String> = row.get("access_password_hash");
+    let personal_hash: Option<String> = row.get("personal_password_hash");
+    verify_device_secret(
+        &state,
+        device_id,
+        &norm,
+        access_hash,
+        personal_hash,
+        raw_pw,
+        reconnect_tok,
+    )
+    .await?;
 
     let session_id = Uuid::new_v4();
     let host_relay_token = generate_high_entropy_token();
@@ -2119,23 +2332,8 @@ pub async fn connect_by_id(
     .await?;
 
     // Emitir token efímero de 1 hora para reconexiones rápidas / Reboot & Reconnect sin guardar contraseñas en disco
-    let _ = sqlx::query("DELETE FROM direct_reconnect_grants WHERE expires_at < now()")
-        .execute(&state.pool)
-        .await;
-    let fresh_reconnect_token = generate_high_entropy_token();
-    let fresh_reconnect_hash = sha256_hex(fresh_reconnect_token.as_bytes());
-    let reconnect_expires_at = Utc::now() + Duration::hours(1);
-    let _ = sqlx::query(
-        "INSERT INTO direct_reconnect_grants (id, device_id, token_hash, caller_label, expires_at)
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(device_id)
-    .bind(&fresh_reconnect_hash)
-    .bind(&caller_label)
-    .bind(reconnect_expires_at)
-    .execute(&state.pool)
-    .await;
+    let (fresh_reconnect_token, fresh_reconnect_expires) =
+        issue_reconnect_grant(&state, device_id, &caller_label).await;
 
     let relay_ws_path = format!("/ws/relay/{session_id}");
     tracing::info!(
@@ -2184,8 +2382,8 @@ pub async fn connect_by_id(
         target_hostname,
         target_connection_id,
         device_pubkey,
-        reconnect_token: Some(fresh_reconnect_token),
-        reconnect_expires_at: Some(reconnect_expires_at),
+        reconnect_token: fresh_reconnect_token,
+        reconnect_expires_at: fresh_reconnect_expires,
     }))
 }
 
@@ -2307,26 +2505,28 @@ pub async fn sse_events(
 pub async fn list_downloads(State(state): State<AppState>) -> Json<Vec<DownloadArtifactDto>> {
     let version = env!("CARGO_PKG_VERSION");
     let desktop_file = format!("agentdesk-desktop-v{version}-x64.exe");
-    let host_file = format!("agentdesk-host-v{version}-x64.exe");
     let quicksupport_file = format!("agentdesk-quicksupport-v{version}-x64.exe");
+    let setup_file = format!("agentdesk-setup-v{version}-x64.exe");
     let candidates = [
+        // Descargas públicas: instalador, cliente portable y QuickSupport. El servidor se
+        // distribuye aparte (dist.rs) y solo lo ve el administrador de la instancia.
         (
-            "desktop",
-            "AgentDesk Desktop Client",
-            desktop_file.as_str(),
-            "Consola nativa de técnicos + visor remoto wgpu",
+            "setup",
+            "AgentDesk · Instalador (recomendado)",
+            setup_file.as_str(),
+            "Recomendado para instalaciones desatendidas: asistente de Windows que instala AgentDesk en Program Files con un servicio. El técnico puede ver y aceptar el UAC, la pantalla de bloqueo y las ventanas de administrador. Se desinstala desde Aplicaciones instaladas.",
         ),
         (
-            "host",
-            "AgentDesk Host Agent",
-            host_file.as_str(),
-            "Agente residente Windows para acceso desatendido y captura DXGI",
+            "desktop",
+            "AgentDesk portable",
+            desktop_file.as_str(),
+            "Se abre sin instalar: conectarse a equipos, explorador de archivos, chat y pizarra, y deja este equipo accesible. Desde Ajustes → «Instalar en este equipo» se puede instalar después.",
         ),
         (
             "quicksupport",
-            "AgentDesk QuickSupport (Portable)",
+            "AgentDesk QuickSupport",
             quicksupport_file.as_str(),
-            "Ejecutable portable sin instalación, inicia directamente en modo QuickSupport",
+            "Para quien recibe ayuda: se abre sin instalar y muestra un ID y una contraseña para compartir.",
         ),
     ];
     let mut out = Vec::new();
@@ -2386,6 +2586,7 @@ pub async fn download_artifact_file(
         format!("agentdesk-desktop-v{version}-x64.exe"),
         format!("agentdesk-host-v{version}-x64.exe"),
         format!("agentdesk-quicksupport-v{version}-x64.exe"),
+        format!("agentdesk-setup-v{version}-x64.exe"),
     ];
     if !allowed.iter().any(|candidate| candidate == &filename) {
         return Err(ApiError::not_found("artifact not found"));

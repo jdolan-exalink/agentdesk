@@ -2,10 +2,11 @@ pub mod audio;
 pub mod h264;
 pub mod hostdiag;
 pub mod printing;
+pub mod remote_pointer;
 pub mod stream;
 pub mod whiteboard;
 
-pub use audio::{spawn_audio_capture_worker, AudioPlayer};
+pub use audio::{is_voice_packet, spawn_audio_capture_worker, spawn_voice_capture_worker, AudioPlayer, VOICE_SEQ_FLAG};
 pub use h264::{MfH264Decoder, MfH264Encoder};
 pub use printing::{enumerate_printers, print_file_to_printer};
 pub use stream::{
@@ -13,6 +14,7 @@ pub use stream::{
     spawn_capture_worker, AbrController, HostStreamEncoder, StreamConfig, ViewerFrameCanvas,
 };
 pub use whiteboard::WhiteboardOverlay;
+pub use remote_pointer::RemotePointer;
 
 use agentdesk_protocol::{CursorShape, FrameEncoding, InputEvent, MonitorInfo, MouseBtn};
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
