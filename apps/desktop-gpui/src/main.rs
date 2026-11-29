@@ -326,7 +326,7 @@ impl Page {
             Self::Support => "Soporte",
             Self::Sessions => "Historial de sesiones",
             Self::Agenda => "Ordenadores y contactos",
-            Self::Monitoring => "Monitoreo",
+            Self::Monitoring => "Alertas y terminal",
             Self::Automation => "Automatización",
             Self::Ai => "AgentDesk AI",
             Self::Reports => "Informes",
@@ -661,6 +661,10 @@ pub struct Client {
     pub server_status: String,
     pub connect_status: String,
     pub report_status: String,
+    /// Resultado de "Forzar actualización" en Informes (no es un error).
+    pub update_notice: String,
+    /// Última versión del cliente que publica el servidor (llega con cada informe).
+    pub latest_client_version: String,
     pub auth: Option<AuthResponse>,
     pub devices: Vec<DeviceDto>,
     pub agenda: Vec<AddressBookEntryDto>,
@@ -948,6 +952,8 @@ impl Client {
             server_status: "Verificando servidor…".into(),
             connect_status: String::new(),
             report_status: String::new(),
+            update_notice: String::new(),
+            latest_client_version: String::new(),
             auth: None,
             devices: Vec::new(),
             agenda: Vec::new(),
@@ -971,7 +977,7 @@ impl Client {
             delete_confirm: None,
             devices_filter: shell::DevFilter::All,
             drawer_tab: "general",
-            monitor_tab: "metrics",
+            monitor_tab: "alerts",
             connect_mode: 0,
             pending_viewer_panel: None,
             updater: updater::Updater::default(),
@@ -4803,11 +4809,7 @@ impl Client {
             Page::Monitoring => self.render_monitoring(cx),
             Page::Automation => self.render_automation(cx),
             Page::Reports => self.render_reports(cx),
-            Page::Ai => {
-                self.settings_section = "ai";
-                self.page = Page::Settings;
-                self.render_settings(cx)
-            }
+            Page::Ai => self.render_ai_page(cx),
             Page::UsersMfa => {
                 self.settings_section = "users";
                 self.page = Page::Settings;
@@ -5841,6 +5843,7 @@ impl Client {
                                 if let Some(idx) = this.devices.iter().position(|d| d.id == did) {
                                     this.rmm_device_idx = idx;
                                 }
+                                this.monitor_tab = "terminal";
                                 this.page = Page::Monitoring;
                                 cx.notify();
                             }),

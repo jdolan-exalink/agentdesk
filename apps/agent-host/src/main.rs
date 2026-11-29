@@ -643,7 +643,7 @@ async fn run_agent(
         server.clone()
     };
 
-    let agent_ws_url = format!("{ws_base}/ws/agent?device_id={device_id}&token={device_token}");
+    let agent_ws_url = format!("{ws_base}/ws/agent?device_id={device_id}&token={device_token}&v={}", env!("CARGO_PKG_VERSION"));
 
     loop {
         match connect_ws(&agent_ws_url).await {

@@ -116,6 +116,34 @@ fn get_json(url: String, tok: String) -> Result<Value, String> {
     }
 }
 
+/// POST sin cuerpo con espera larga (la actualización de un servidor Linux tarda hasta 60 s).
+fn post_slow(url: String, tok: String) -> Result<Value, String> {
+    let r = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|e| e.to_string())?
+        .post(url)
+        .bearer_auth(tok)
+        .send()
+        .map_err(|e| e.to_string())?;
+    let ok = r.status().is_success();
+    let v: Value = r.json().map_err(|e| e.to_string())?;
+    if ok {
+        Ok(v)
+    } else {
+        Err(v.get("error").and_then(Value::as_str).unwrap_or("error del servidor").to_string())
+    }
+}
+
+/// `a` es más vieja que `b` ("0.2.5" < "0.2.8").
+pub(crate) fn version_older(a: &str, b: &str) -> bool {
+    let parse = |v: &str| -> (u64, u64, u64) {
+        let n: Vec<u64> = v.trim().trim_start_matches('v').split(['.', '-', '+']).take(3).map(|x| x.parse().unwrap_or(0)).collect();
+        (n.first().copied().unwrap_or(0), n.get(1).copied().unwrap_or(0), n.get(2).copied().unwrap_or(0))
+    };
+    !a.trim().is_empty() && !b.trim().is_empty() && parse(a) < parse(b)
+}
+
 fn ago(t: DateTime<Utc>) -> String {
     let s = (Utc::now() - t).num_seconds().max(0);
     match s {
@@ -291,6 +319,9 @@ impl Client {
                 if this.report_device == Some(did) {
                     match res {
                         Ok(v) => {
+                            if let Some(lv) = v.pointer("/device/latest_version").and_then(Value::as_str) {
+                                this.latest_client_version = lv.to_string();
+                            }
                             this.report_data = Some(v);
                             this.report_status.clear();
                         }
@@ -298,6 +329,69 @@ impl Client {
                     }
                 }
                 cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Versión que deberían tener los equipos: la que publica el servidor o, si todavía no se
+    /// sabe, la de este cliente.
+    pub fn target_client_version(&self) -> String {
+        let mine = crate::updater::CURRENT_VERSION;
+        if self.latest_client_version.is_empty() || version_older(&self.latest_client_version, mine) {
+            mine.to_string()
+        } else {
+            self.latest_client_version.clone()
+        }
+    }
+
+    /// Equipos en línea con una versión más vieja que la publicada.
+    pub fn outdated_online_devices(&self) -> Vec<Uuid> {
+        let target = self.target_client_version();
+        self.devices
+            .iter()
+            .filter(|d| d.status == "online" && version_older(&d.agent_version, &target))
+            .map(|d| d.id)
+            .collect()
+    }
+
+    /// Pide al servidor que actualice estos equipos ya, sin abrir sesión.
+    pub fn force_update_devices(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
+        let Some(auth) = &self.auth else { return };
+        if ids.is_empty() {
+            self.update_notice = "Todos los equipos en línea ya tienen la última versión.".into();
+            cx.notify();
+            return;
+        }
+        let base = self.base_url(cx);
+        let tok = auth.token.clone();
+        let n = ids.len();
+        self.update_notice = if n == 1 { "Pidiendo la actualización…".into() } else { format!("Pidiendo la actualización de {n} equipos…") };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    ids.into_iter()
+                        .map(|did| {
+                            post_slow(format!("{base}/api/v1/devices/{did}/force-update"), tok.clone())
+                                .map(|v| v.get("message").and_then(Value::as_str).unwrap_or("actualizando").to_string())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let lines: Vec<String> = res.into_iter().map(|r| r.unwrap_or_else(|e| e)).collect();
+                this.update_notice = lines.join("\n");
+                cx.notify();
+            })
+            .ok();
+            // El equipo vuelve con la versión nueva en menos de un minuto: refrescar la lista.
+            cx.background_executor().timer(Duration::from_secs(45)).await;
+            this.update(cx, |this, cx| {
+                this.load_devices(cx);
+                this.load_device_report(cx);
             })
             .ok();
         })
@@ -470,6 +564,7 @@ impl Client {
         let resolved = a.status == "resolved";
         let icon = rule_icon(a.rule.as_deref(), &a.fingerprint);
         let title = if show_host { a.hostname.clone() } else { String::new() };
+        let os_name = self.devices.iter().find(|d| d.id == did).map(|d| d.os_name.clone()).filter(|o| !o.is_empty());
         let meta = format!(
             "{}{}{}",
             ago(a.last_seen_at),
@@ -516,7 +611,21 @@ impl Client {
                             .gap(px(2.))
                             .when(show_host, |d| d.cursor_pointer())
                             .when(show_host && !title.is_empty(), |d| {
-                                d.child(div().text_xs().font_semibold().text_color(rgb(p.text)).truncate().child(title))
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(div().flex_1().min_w_0().text_xs().font_semibold().text_color(rgb(p.text)).truncate().child(title))
+                                        .when_some(os_name.clone(), |d, os| {
+                                            d.child(
+                                                crate::os_icons::os_logo(&os)
+                                                    .flex_none()
+                                                    .size(px(13.))
+                                                    .text_color(rgb(p.muted)),
+                                            )
+                                        }),
+                                )
                             })
                             .child(div().text_xs().text_color(rgb(if resolved { p.muted } else { p.text })).child(a.summary.clone()))
                             .child(div().text_xs().text_color(rgb(p.faint)).child(meta))
@@ -747,6 +856,7 @@ impl Client {
         let known: std::collections::HashSet<Uuid> = groups.iter().map(|g| g.0).collect();
         groups.push((Uuid::nil(), "Sin grupo".into()));
         let selected = self.report_device;
+        let outdated = self.outdated_online_devices();
         let mut list = div().flex().flex_col().gap(px(2.));
         for (gid, gname) in groups {
             let mut devs: Vec<_> = self
@@ -810,8 +920,14 @@ impl Client {
                         .cursor_pointer()
                         .when(on, |s| s.bg(rgb(p.active)))
                         .hover(move |s| if on { s } else { s.bg(rgb(p.raised)) })
-                        .child(device_os_icon(&d.icon_kind, &d.os_name, &d.kind).size(px(15.)).text_color(rgb(if on { p.accent } else { p.muted })))
+                        .child(crate::os_icons::device_kind_icon(&d.icon_kind, &d.os_name, &d.kind).size(px(15.)).text_color(rgb(if on { p.accent } else { p.muted })))
                         .child(div().flex_1().min_w_0().truncate().text_sm().text_color(rgb(if on { p.accent } else { p.text })).child(d.hostname.clone()))
+                        .child(
+                            crate::os_icons::os_logo(&d.os_name)
+                                .flex_none()
+                                .size(px(13.))
+                                .text_color(rgb(p.faint)),
+                        )
                         .when_some(al, |s, (n, crit)| {
                             s.child(
                                 div()
@@ -851,6 +967,19 @@ impl Client {
                     .child(icon_btn_sm("rt-overview", IconName::ChartNoAxesColumn, "Resumen de la organización", selected.is_none(), p).on_click(
                         cx.listener(|this, _, _, cx| this.select_report_device(None, cx)),
                     ))
+                    .when(!outdated.is_empty(), |d| {
+                        let ids = outdated.clone();
+                        d.child(
+                            icon_btn_sm(
+                                "rt-update-all",
+                                IconName::ArrowDownToLine,
+                                format!("Actualizar ahora los {} equipos con versión vieja", ids.len()),
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| this.force_update_devices(ids.clone(), cx))),
+                        )
+                    })
                     .child(icon_btn_sm("rt-refresh", IconName::RefreshCw, "Actualizar", false, p).on_click(cx.listener(|this, _, _, cx| {
                         this.load_alert_feed(cx);
                         this.load_device_report(cx);
@@ -987,6 +1116,7 @@ impl Client {
         let online = dev.as_ref().map(|d| d.status == "online").unwrap_or(false);
         let ignores = report.get("ignores").and_then(Value::as_array).cloned().unwrap_or_default();
         let s = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        let target = self.target_client_version();
 
         let header = div()
             .flex()
@@ -1031,6 +1161,12 @@ impl Client {
                     cx.listener(move |this, _, _, cx| this.clear_ignores(did, cx)),
                 ))
             })
+            .when(online && version_older(&s(&rd, "agent_version"), &target), |d| {
+                d.child(
+                    icon_btn("rp-force-update", IconName::ArrowDownToLine, format!("Actualizar este equipo a la {target} ahora"), false, p)
+                        .on_click(cx.listener(move |this, _, _, cx| this.force_update_devices(vec![did], cx))),
+                )
+            })
             .child(icon_btn("rp-refresh", IconName::RefreshCw, "Actualizar informe", false, p).on_click(cx.listener(|this, _, _, cx| {
                 this.load_device_report(cx);
                 this.live_error.clear();
@@ -1038,6 +1174,9 @@ impl Client {
             })));
 
         let mut root = div().w_full().flex().flex_col().gap_4().child(header);
+        if !self.update_notice.is_empty() {
+            root = root.child(div().text_xs().text_color(rgb(p.accent)).child(self.update_notice.clone()));
+        }
         if !self.report_status.is_empty() {
             root = root.child(div().text_xs().text_color(rgb(p.danger)).child(self.report_status.clone()));
         }

@@ -277,7 +277,7 @@ async fn handle_request(req: PipeRequest, server: String, tx: std::sync::mpsc::S
 
 /// Busca la versión nueva, la descarga y verifica (firma ed25519 del manifiesto + SHA-256) y
 /// la pone en lugar del exe instalado. Devuelve la versión instalada.
-fn apply_update(server: &str) -> Result<Option<String>, String> {
+pub(crate) fn apply_update(server: &str) -> Result<Option<String>, String> {
     let Some(info) = crate::updater::fetch_update(server)? else { return Ok(None) };
     let dir = data_dir().join("updates");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -294,7 +294,7 @@ fn apply_update(server: &str) -> Result<Option<String>, String> {
 
 /// Un servicio no puede arrancarse a sí mismo: deja un proceso aparte que lo vuelve a iniciar
 /// cuando este termine, y se detiene.
-fn restart_self() {
+pub(crate) fn restart_self() {
     use std::os::windows::process::CommandExt;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;

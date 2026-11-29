@@ -712,8 +712,8 @@ impl Client {
                                             if let Some(idx) = this.devices.iter().position(|d| d.id == did) {
                                                 this.rmm_device_idx = idx;
                                             }
-                                            this.page = crate::Page::Monitoring;
-                                            this.run_rmm_diagnostic(did, "resources", cx);
+                                            this.page = crate::Page::Reports;
+                                            this.select_report_device(Some(did), cx);
                                             cx.notify();
                                         })),
                                 )
@@ -1371,8 +1371,8 @@ impl Client {
                                         if let Some(idx) = this.devices.iter().position(|x| x.id == did) {
                                             this.rmm_device_idx = idx;
                                         }
-                                        this.page = crate::Page::Monitoring;
-                                        this.run_rmm_diagnostic(did, "resources", cx);
+                                        this.page = crate::Page::Reports;
+                                        this.select_report_device(Some(did), cx);
                                         cx.notify();
                                     })),
                             ),
@@ -2877,6 +2877,7 @@ impl Client {
                                     if let Some(idx) = this.devices.iter().position(|x| x.id == did) {
                                         this.rmm_device_idx = idx;
                                     }
+                                    this.monitor_tab = "terminal";
                                     this.page = crate::Page::Monitoring;
                                     cx.notify();
                                 })),
@@ -3231,12 +3232,12 @@ impl Client {
     pub fn render_monitoring(&mut self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
         let mut root = div().flex().flex_col().gap_4().child(page_heading(
-            "Monitoreo RMM y Terminal Remota",
-            "Recursos HW (CPU/RAM/Disco/GPU), alertas con umbrales y terminal PowerShell/CMD auditable.",
+            if self.monitor_tab == "terminal" { "Terminal remota" } else { "Alertas y umbrales" },
+            "Umbrales de alerta por equipo y terminal PowerShell/CMD auditable. La salud de cada equipo está en Informes.",
             p,
         ));
         if self.auth.is_none() {
-            return root.child(self.auth_required_panel("Monitoreo RMM", p, cx));
+            return root.child(self.auth_required_panel("Alertas y terminal", p, cx));
         }
         if self.devices.is_empty() {
             return root.child(
@@ -3614,10 +3615,8 @@ impl Client {
                 cx.notify();
             })))
             .child(nav_sec("ai", IconName::Sparkles, "AgentDesk AI").on_click(cx.listener(|this, _, _, cx| {
-                this.settings_section = "ai";
-                if this.auth.is_some() {
-                    this.load_ai_settings(cx);
-                }
+                // Se mudó a "IA y automatización".
+                this.go(crate::Page::Ai, cx);
                 cx.notify();
             })))
             .child(div().px_3().pt_3().pb_1().text_xs().font_bold().text_color(rgb(p.muted)).child("APLICACIÓN"))
@@ -3907,6 +3906,24 @@ impl Client {
                 p,
             ))
             .child(div().flex().items_start().gap_4().child(left_nav).child(div().flex_1().min_w_0().child(right_content)))
+    }
+
+    /// Pestaña "Configuración de IA" de IA y automatización (antes en Ajustes).
+    pub fn render_ai_page(&mut self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        if self.auth.is_none() {
+            return div().child(self.auth_required_panel("Configuración de IA", p, cx));
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(page_heading(
+                "Configuración de IA",
+                "Proveedor y modelos, contexto que recibe la IA y uso. Los scripts y las automatizaciones que arma están en la primera pestaña.",
+                p,
+            ))
+            .child(self.render_ai_settings_full(cx))
     }
 
     pub fn render_ai_settings_full(&mut self, cx: &mut Context<Self>) -> Div {

@@ -89,6 +89,30 @@ pub fn device_os_icon(icon_kind: &str, os_name: &str, kind: &str) -> Icon {
     }
 }
 
+/// Tipo de equipo sin el sistema (escritorio, servidor o el icono elegido a mano): para listas
+/// que muestran el logo del sistema aparte, a la derecha.
+pub fn device_kind_icon(icon_kind: &str, os_name: &str, kind: &str) -> Icon {
+    match icon_kind.trim().to_ascii_lowercase().as_str() {
+        "laptop" | "notebook" => Icon::new(IconName::Laptop),
+        "network" => Icon::new(IconName::Network),
+        "cloud" => Icon::new(IconName::Globe),
+        "camera" => Icon::new(IconName::Camera),
+        "database" => Icon::new(IconName::Database),
+        _ if is_server(icon_kind, os_name, kind) => Icon::new(IconName::Server),
+        _ => Icon::new(IconName::Monitor),
+    }
+}
+
+/// Solo el logo del sistema operativo (Windows, macOS o Linux), sin importar el tipo de equipo:
+/// va a la derecha en listas donde el icono de la izquierda dice otra cosa.
+pub fn os_logo(os_name: &str) -> Icon {
+    match os_family(os_name) {
+        OsFamily::Windows => Icon::empty().path(P_WINDOWS),
+        OsFamily::MacOs => Icon::empty().path(P_MACOS),
+        OsFamily::Linux => Icon::empty().path(P_LINUX),
+    }
+}
+
 pub fn os_label_short(os_name: &str) -> &'static str {
     match os_family(os_name) {
         OsFamily::Windows => "Windows",

@@ -44,6 +44,7 @@ pub enum PalAction {
     AddComputer,
     NewGroup,
     Go(Page),
+    GoTerminal,
     ToggleTheme,
 }
 
@@ -104,8 +105,10 @@ impl Page {
         match self {
             Page::Agenda => Page::Devices,
             Page::Sessions => Page::Support,
-            Page::Automation => Page::Monitoring,
-            Page::UsersMfa | Page::Ai => Page::Settings,
+            // "IA y automatización" reemplazó a Monitoreo (0.2.8): ahí viven los scripts,
+            // las automatizaciones, la configuración de IA, las alertas y la terminal.
+            Page::Monitoring | Page::Ai => Page::Automation,
+            Page::UsersMfa => Page::Settings,
             other => other,
         }
     }
@@ -134,7 +137,14 @@ impl Client {
         match page {
             Page::Support if self.auth.is_some() => self.load_tickets(cx),
             Page::Sessions if self.auth.is_some() => self.load_sessions(cx),
-            Page::Monitoring if self.auth.is_some() => self.load_device_alerts(cx),
+            Page::Monitoring if self.auth.is_some() => {
+                // La vista de métricas se fue con Monitoreo: la salud de cada equipo está en Informes.
+                if self.monitor_tab == "metrics" {
+                    self.monitor_tab = "alerts";
+                }
+                self.load_device_alerts(cx)
+            }
+            Page::Ai if self.auth.is_some() => self.load_ai_settings(cx),
             Page::Automation if self.auth.is_some() => {
                 self.load_calendar_docs(cx);
                 self.load_scripts(cx);
@@ -201,7 +211,7 @@ impl Client {
             (Page::Home, IconName::House, "Inicio"),
             (Page::Devices, IconName::Monitor, "Dispositivos"),
             (Page::Support, IconName::LifeBuoy, "Soporte"),
-            (Page::Monitoring, IconName::Activity, "Monitoreo"),
+            (Page::Automation, IconName::Sparkles, "IA y automatización"),
             (Page::Reports, IconName::ChartNoAxesColumn, "Informes"),
         ];
 
@@ -299,7 +309,7 @@ impl Client {
             Page::Home => "Inicio",
             Page::Devices => "Dispositivos",
             Page::Support => "Soporte",
-            Page::Monitoring => "Monitoreo",
+            Page::Automation => "IA y automatización",
             Page::Reports => "Informes",
             _ => "Ajustes",
         }
@@ -313,10 +323,10 @@ impl Client {
                 (Page::Support, "", IconName::Inbox, "Tickets y chat"),
                 (Page::Sessions, "", IconName::RotateCcwClock, "Historial de sesiones"),
             ],
-            Page::Monitoring => vec![
-                (Page::Monitoring, "metrics", IconName::Activity, "Métricas y diagnósticos"),
+            Page::Automation => vec![
+                (Page::Automation, "", IconName::Workflow, "Scripts, automatizaciones y calendario"),
+                (Page::Ai, "", IconName::Sparkles, "Configuración de IA"),
                 (Page::Monitoring, "alerts", IconName::Bell, "Alertas y umbrales"),
-                (Page::Automation, "", IconName::Workflow, "Automatización y calendario"),
                 (Page::Monitoring, "terminal", IconName::SquareTerminal, "Terminal remota"),
             ],
             _ => return None,
@@ -661,9 +671,10 @@ impl Client {
             (IconName::BookUser, "Ordenadores y contactos", PalAction::Go(Page::Agenda)),
             (IconName::LifeBuoy, "Soporte · tickets", PalAction::Go(Page::Support)),
             (IconName::RotateCcwClock, "Soporte · historial de sesiones", PalAction::Go(Page::Sessions)),
-            (IconName::Activity, "Monitoreo · alertas", PalAction::Go(Page::Monitoring)),
-            (IconName::SquareTerminal, "Terminal remota", PalAction::Go(Page::Monitoring)),
-            (IconName::Workflow, "Automatización y calendario", PalAction::Go(Page::Automation)),
+            (IconName::Workflow, "IA y automatización · scripts y calendario", PalAction::Go(Page::Automation)),
+            (IconName::Sparkles, "IA y automatización · configuración de IA", PalAction::Go(Page::Ai)),
+            (IconName::Bell, "Alertas y umbrales", PalAction::Go(Page::Monitoring)),
+            (IconName::SquareTerminal, "Terminal remota", PalAction::GoTerminal),
             (IconName::ChartNoAxesColumn, "Informes", PalAction::Go(Page::Reports)),
             (IconName::Settings, "Ajustes · servidor", PalAction::Go(Page::Settings)),
             (IconName::Users, "Ajustes · usuarios y MFA", PalAction::Go(Page::UsersMfa)),
@@ -719,9 +730,13 @@ impl Client {
             }
             PalAction::Go(page) => {
                 if page == Page::Monitoring {
-                    self.monitor_tab = "metrics";
+                    self.monitor_tab = "alerts";
                 }
                 self.go(page, cx)
+            }
+            PalAction::GoTerminal => {
+                self.monitor_tab = "terminal";
+                self.go(Page::Monitoring, cx)
             }
             PalAction::ToggleTheme => self.toggle_theme(cx),
         }
