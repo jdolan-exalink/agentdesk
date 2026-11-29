@@ -4,6 +4,13 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.6 — 2026-11-29
+- Notificaciones del último día de todos los equipos de tus grupos (también los compartidos), con iconos para marcar como vista, ignorar (1 día, 1 semana, 1 mes o siempre) y borrar; se pueden borrar todas o solo las resueltas.
+- Alertas preventivas con muestras de cada minuto de las últimas 24 h: CPU o RAM altas sostenidas 15 minutos, disco casi lleno (cada unidad) y disco que se llena rápido (aviso si se llena en menos de 7 días).
+- El agente avisa errores SMART (falla anunciada, errores, temperatura, desgaste), pantallazos azules y kernel panic, apagados inesperados, errores de hardware, errores de lectura/escritura de disco, memoria agotada y reinicio pendiente hace más de 7 días.
+- Informes nuevo: árbol de equipos por grupo con sus alertas; al elegir uno ves su salud en vivo (CPU, RAM, disco y GPU cada 1 segundo), gráficos de las últimas 24 h, alertas, actividad (sesiones, comandos y tareas), auditoría y alertas ignoradas, con un botón para volver a avisar todo.
+- Para el panel en vivo y las alertas nuevas, los equipos tienen que tener AgentDesk 0.2.6 o posterior.
+
 ## 0.2.5 — 2026-11-29
 - Podés eliminar equipos desconectados de la libreta (clic derecho › Eliminar, con confirmación).
 - Limpieza automática: los equipos que no se conectan al servidor hace más de 90 días se borran y liberan su ID; los de QuickSupport, a los 7 días. Si vuelven a abrir AgentDesk, se registran de nuevo con otro ID y sin la contraseña fija.
