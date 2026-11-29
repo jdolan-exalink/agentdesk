@@ -3117,9 +3117,99 @@ impl Client {
         )
     }
 
+    /// Acciones del equipo seleccionado, como la barra de TeamViewer (Conectar, Mostrar
+    /// detalles, Editar, Mover a, Enviar mensaje, Eliminar). `None` si no hay selección.
+    fn render_selected_actions(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let did = self.selected_device_id?;
+        let d = self.devices.iter().find(|d| d.id == did)?.clone();
+        let online = d.status.to_lowercase().contains("online");
+        let aid = self.agenda.iter().find(|a| a.device_id == Some(did)).map(|a| a.id);
+        let label = self
+            .agenda
+            .iter()
+            .find(|a| a.device_id == Some(did))
+            .map(|a| a.alias.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| d.hostname.clone());
+        let code = d.public_code.clone();
+        let menu_at = move |pos: Point<Pixels>, sub: Option<&'static str>, label: String, code: String| crate::DeviceContextMenu {
+            pos,
+            device_id: Some(did),
+            agenda_id: aid,
+            history_idx: None,
+            hostname: label,
+            connection_id: code,
+            submenu: sub,
+        };
+        let (l1, l2, l3, l4, l5) = (label.clone(), label.clone(), label.clone(), label.clone(), label.clone());
+        let (c1, c2) = (code.clone(), code.clone());
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(
+                    icon_btn_sm("sel-connect", IconName::Cable, format!("Conectar a {label}"), false, p).on_click(cx.listener(
+                        move |this, ev: &ClickEvent, _, cx| {
+                            if online {
+                                this.start_managed_session(did, None, true, l1.clone(), cx);
+                            } else {
+                                this.grp_ctx_menu = None;
+                                this.dev_ctx_menu = Some(menu_at(ev.position(), Some("connect"), l2.clone(), c1.clone()));
+                                cx.notify();
+                            }
+                        },
+                    )),
+                )
+                .child(
+                    icon_btn_sm("sel-details", IconName::Info, "Mostrar detalles", false, p).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.drawer_tab = "general";
+                            this.selected_device_id = Some(did);
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    icon_btn_sm("sel-edit", IconName::Pencil, "Editar", false, p).on_click(cx.listener(
+                        move |this, _, window, cx| this.start_edit_device(Some(did), aid, l3.clone(), window, cx),
+                    )),
+                )
+                .child(
+                    icon_btn_sm("sel-move", IconName::FolderInput, "Mover a", false, p).on_click(cx.listener(
+                        move |this, ev: &ClickEvent, _, cx| {
+                            this.grp_ctx_menu = None;
+                            this.dev_ctx_menu = Some(menu_at(ev.position(), Some("move"), l4.clone(), c2.clone()));
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    icon_btn_sm("sel-msg", IconName::MessageSquare, "Enviar mensaje", false, p).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.start_managed_session_with_panel(did, None, true, l5.clone(), Some("chat"), cx);
+                        },
+                    )),
+                )
+                .child(
+                    icon_btn_sm("sel-delete", IconName::Trash, "Eliminar", false, p).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            if let Some(aid) = aid {
+                                this.delete_agenda_entry(aid, cx);
+                            } else {
+                                this.move_device_to_group(did, None, cx);
+                            }
+                            cx.notify();
+                        },
+                    )),
+                ),
+        )
+    }
+
     fn render_device_tree(&mut self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
         let q = self.tree_filter_in.read(cx).value().trim().to_lowercase();
+        let sel_actions = self.render_selected_actions(p, cx);
 
         // Barra de herramientas arriba de todos los grupos.
         let toolbar = div()
@@ -3168,6 +3258,7 @@ impl Client {
                     },
                 )),
             )
+            .when_some(sel_actions, |d, a| d.child(vsep(p)).child(a))
             .child(div().flex_1())
             .child(div().text_xs().text_color(rgb(p.faint)).child(format!(
                 "{} grupos · {} equipos",
@@ -3193,6 +3284,52 @@ impl Client {
             .px(px(12.))
             .pb_4()
             .overflow_y_scrollbar();
+
+        // «Todos los grupos» encabeza el árbol, con su + (como en TeamViewer).
+        let all_collapsed = !self.cfg.tree_collapsed.is_empty();
+        tree = tree.child(
+            div()
+                .id("tree-all-groups")
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(36.))
+                .px(px(8.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(p.raised)))
+                .child(
+                    Icon::new(if all_collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
+                        .size(px(14.))
+                        .text_color(rgb(p.faint)),
+                )
+                .child(Icon::new(IconName::Folders).size(px(18.)).text_color(rgb(0xF5A524)))
+                .child(div().text_sm().font_semibold().child("Todos los grupos"))
+                .child(div().flex_1())
+                .child(
+                    icon_btn_sm("tree-all-add", IconName::Plus, "Agregar grupo, dispositivo o usuario", false, p)
+                        .text_color(rgb(p.success))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_add_hub(None, cx);
+                        })),
+                )
+                .child(div().text_xs().text_color(rgb(p.faint)).child(format!(
+                    "{}/{}",
+                    self.devices.iter().filter(|d| d.status.to_lowercase().contains("online")).count(),
+                    self.devices.len()
+                )))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if all_collapsed {
+                        this.cfg.tree_collapsed.clear();
+                    } else {
+                        this.cfg.tree_collapsed = this.groups.iter().map(|g| g.id.to_string()).collect();
+                        this.cfg.tree_collapsed.push("none".into());
+                    }
+                    let _ = this.cfg.save(&this.config_path);
+                    cx.notify();
+                })),
+        );
 
         // Orden: «Mis Dispositivos» (sin grupo) siempre primero, después mis grupos por
         // nombre y al final los compartidos conmigo.
@@ -3257,6 +3394,7 @@ impl Client {
                 .gap(px(8.))
                 .h(px(36.))
                 .px(px(8.))
+                .ml(px(18.))
                 .mt(px(2.))
                 .rounded(px(8.))
                 .border_1()
@@ -3349,7 +3487,7 @@ impl Client {
             }
             if devs.is_empty() {
                 tree = tree.child(
-                    div().pl(px(52.)).py(px(6.)).text_xs().text_color(rgb(p.faint)).child(if is_mine_default {
+                    div().pl(px(70.)).py(px(6.)).text_xs().text_color(rgb(p.faint)).child(if is_mine_default {
                         "Arrastrá equipos acá para sacarlos de su grupo"
                     } else {
                         "Sin equipos · arrastrá uno acá"
@@ -3374,7 +3512,7 @@ impl Client {
                         .items_center()
                         .gap(px(10.))
                         .h(px(36.))
-                        .pl(px(44.))
+                        .pl(px(62.))
                         .pr(px(8.))
                         .rounded(px(8.))
                         .cursor_pointer()

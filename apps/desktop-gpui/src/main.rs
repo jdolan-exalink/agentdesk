@@ -5626,7 +5626,7 @@ impl Client {
     ) -> Option<impl IntoElement> {
         let menu = self.dev_ctx_menu.clone()?;
         const MENU_W: f32 = 236.;
-        const SUB_W: f32 = 230.;
+        const SUB_W: f32 = 280.;
         const ROW: f32 = 32.;
         const HEAD: f32 = 46.;
         let x: f32 = menu.pos.x.into();
@@ -5697,7 +5697,7 @@ impl Client {
             sub_div = Some(
                 sub_box(p)
                     .mt(px(HEAD))
-                    .child(item("ctx-conn-confirm", IconName::MousePointer2, "Control remoto", false, false).on_click(
+                    .child(item("ctx-conn-confirm", IconName::MousePointer2, "Control remoto (solicitar confirmación)", false, false).on_click(
                         cx.listener(move |this, _, window, cx| {
                             this.dev_ctx_menu = None;
                             if let Some(did) = did_opt {
@@ -5914,7 +5914,7 @@ impl Client {
                                         .on_click(cx.listener(|this, _, _, cx| open_sub(this, "connect", cx))),
                                 )
                                 .child(
-                                    item("ctx-details", IconName::Info, "Detalles", false, false)
+                                    item("ctx-details", IconName::Info, "Mostrar detalles", false, false)
                                         .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.dev_ctx_menu = None;
