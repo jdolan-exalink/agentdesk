@@ -4,6 +4,13 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.3 — 2026-11-29
+- Arreglado: al conectarte a otro equipo ya no aparece "Ya tenés una conexión abierta con…" de una conexión anterior (la reconexión automática seguía intentando aunque ya estuvieras conectado).
+- Diagnóstico completo con medidores: el copiloto muestra CPU, RAM, disco y red en tarjetas, las 10 apps y los 10 servicios que más consumen, y los errores críticos de las últimas 24 h; la IA explica qué está mal debajo.
+- La IA sabe qué revisar según el equipo: un contexto para Windows y otro para Linux (servicios, CPU, RAM, red, eventos del último día), editable en la configuración de AgentDesk AI.
+- Respuestas de la IA más claras: estado con color, problemas ordenados por gravedad y recomendaciones, con títulos, listas y código.
+- Historial de conversaciones estilo ChatGPT: ver las anteriores de cada equipo, retomarlas, empezar una nueva y abrir el chat en su propia ventana.
+
 ## 0.2.2 — 2026-11-29
 - Instalador de Windows (recomendado para instalaciones desatendidas): asistente que instala AgentDesk en Program Files con un servicio. Así el técnico ve y acepta el UAC, la pantalla de bloqueo y las ventanas de administrador. Se desinstala desde Aplicaciones instaladas.
 - En Descargas hay tres opciones: el instalador, el cliente portable (se instala después desde Ajustes › «Instalar en este equipo») y QuickSupport.
