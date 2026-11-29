@@ -1039,7 +1039,7 @@ mod tests {
                             tx.send(Cmd::Data(b"echo AGENTDESK_$((40+2))\r".to_vec())).unwrap();
                         }
                     }
-                    Ev::Closed(e) | Ev::AuthFailed(e) => panic!("{e}"),
+                    Ev::Closed(e) | Ev::Lost(e) | Ev::AuthFailed(e) => panic!("{e}"),
                     Ev::Status(_) => {}
                 }
                 let text: String = term
