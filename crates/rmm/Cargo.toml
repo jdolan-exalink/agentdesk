@@ -13,3 +13,7 @@ agentdesk-protocol.workspace = true
 base64.workspace = true
 ed25519-dalek.workspace = true
 uuid.workspace = true
+sysinfo = { version = "0.31", default-features = false, features = ["system", "disk", "network"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_System_Performance"] }

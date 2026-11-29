@@ -6,6 +6,7 @@ pub mod automation_ai;
 pub mod config;
 pub mod dist;
 pub mod insights;
+pub mod preventive;
 pub mod relay;
 pub mod rmm_ai_api;
 pub mod scripts;
@@ -111,6 +112,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/devices/{id}/telemetry", get(rmm_ai_api::list_device_telemetry))
         .route("/api/v1/devices/{id}/alerts", get(rmm_ai_api::list_device_alerts))
         .route("/api/v1/alerts/{id}/acknowledge", post(rmm_ai_api::acknowledge_device_alert))
+        .route("/api/v1/alerts/feed", get(preventive::alerts_feed))
+        .route("/api/v1/alerts/delete", post(preventive::delete_alerts))
+        .route("/api/v1/alerts/{id}/ignore", post(preventive::ignore_alert))
+        .route("/api/v1/devices/{id}/alert-ignores", get(preventive::list_alert_ignores).delete(preventive::clear_alert_ignores))
+        .route("/api/v1/devices/{id}/live", get(preventive::device_live))
+        .route("/api/v1/devices/{id}/report", get(preventive::device_report))
         .route("/api/v1/rmm/alert-settings", get(rmm_ai_api::get_rmm_alert_settings).put(rmm_ai_api::update_rmm_alert_settings))
         .route(
             "/api/v1/devices/{id}/command",

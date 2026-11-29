@@ -496,7 +496,9 @@ dependencies = [
  "hostname",
  "serde",
  "serde_json",
+ "sysinfo",
  "uuid",
+ "windows 0.58.0",
 ]
 
 [[package]]

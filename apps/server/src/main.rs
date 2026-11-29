@@ -127,8 +127,8 @@ async fn run_server(
     let metrics_interval_secs = std::env::var("AGENTDESK_RMM_METRICS_INTERVAL_SECS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(300)
-        .clamp(60, 86_400);
+        .unwrap_or(60)
+        .clamp(30, 86_400);
     agentdesk_server::scripts::spawn_scheduler(state.clone());
     agentdesk_server::security::spawn_kev_refresher();
     agentdesk_server::api::spawn_stale_device_cleanup(state.clone());
