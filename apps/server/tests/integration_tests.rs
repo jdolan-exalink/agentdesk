@@ -380,6 +380,7 @@ async fn end_to_end_control_plane_tenant_isolation_and_blind_relay() {
             mac_addresses: vec![],
             lan_ips: vec![],
             signed_at_ms,
+            client_kind: None,
             signature,
         })
         .send()

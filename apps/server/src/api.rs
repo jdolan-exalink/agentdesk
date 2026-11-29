@@ -470,16 +470,19 @@ pub async fn delete_device(
     Ok(Json(json!({ "ok": true })))
 }
 
-/// Días sin conectarse tras los cuales un equipo se borra y libera su ID.
+/// Días sin conectarse al servidor tras los cuales un equipo se borra y libera su ID.
 pub const DEVICE_RETENTION_DAYS: i32 = 90;
+/// Lo mismo para AgentDesk QuickSupport: es para soporte puntual, no queda guardado.
+pub const QUICKSUPPORT_RETENTION_DAYS: i32 = 7;
 
-/// Borra equipos sin conexión hace más de [`DEVICE_RETENTION_DAYS`] días (revisa cada 6 h).
+/// Borra equipos sin conexión hace más de [`DEVICE_RETENTION_DAYS`] días, o
+/// [`QUICKSUPPORT_RETENTION_DAYS`] si son QuickSupport (revisa cada 6 h).
 pub fn spawn_stale_device_cleanup(state: AppState) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
         loop {
             tick.tick().await;
-            match purge_stale_devices(&state, DEVICE_RETENTION_DAYS).await {
+            match purge_stale_devices(&state, DEVICE_RETENTION_DAYS, QUICKSUPPORT_RETENTION_DAYS).await {
                 Ok(0) => {}
                 Ok(n) => tracing::info!(purged = n, "equipos inactivos eliminados"),
                 Err(e) => tracing::warn!(error = %e, "limpieza de equipos inactivos falló"),
@@ -488,16 +491,18 @@ pub fn spawn_stale_device_cleanup(state: AppState) {
     });
 }
 
-pub async fn purge_stale_devices(state: &AppState, days: i32) -> Result<u64, sqlx::Error> {
+pub async fn purge_stale_devices(state: &AppState, days: i32, quicksupport_days: i32) -> Result<u64, sqlx::Error> {
     let active: Vec<Uuid> = state.active_agents.read().await.keys().copied().collect();
     let rows = sqlx::query(
         "DELETE FROM devices
-         WHERE last_heartbeat_at < now() - make_interval(days => $1)
+         WHERE (last_heartbeat_at < now() - make_interval(days => $1)
+                OR (client_kind = 'quicksupport' AND last_heartbeat_at < now() - make_interval(days => $3)))
            AND NOT (id = ANY($2))
-         RETURNING id, organization_id, hostname, public_code, last_heartbeat_at",
+         RETURNING id, organization_id, hostname, public_code, last_heartbeat_at, client_kind",
     )
     .bind(days)
     .bind(&active)
+    .bind(quicksupport_days)
     .fetch_all(&state.pool)
     .await?;
     for r in &rows {
@@ -516,7 +521,8 @@ pub async fn purge_stale_devices(state: &AppState, days: i32) -> Result<u64, sql
                 "hostname": r.get::<String, _>("hostname"),
                 "public_code": r.get::<String, _>("public_code"),
                 "last_heartbeat_at": last,
-                "retention_days": days,
+                "client_kind": r.get::<String, _>("client_kind"),
+                "retention_days": if r.get::<String, _>("client_kind") == "quicksupport" { quicksupport_days } else { days },
             }),
         )
         .await;
@@ -1842,6 +1848,10 @@ pub async fn quick_register_client(
 
     let device_token = generate_high_entropy_token();
     let device_token_hash = sha256_hex(device_token.as_bytes());
+    let client_kind = match req.client_kind.as_deref().map(str::trim) {
+        Some("quicksupport") => "quicksupport",
+        _ => "desktop",
+    };
 
     let mut tx = state.pool.begin().await?;
     let existing = sqlx::query(
@@ -1863,6 +1873,7 @@ pub async fn quick_register_client(
              owner_user_id = COALESCE($12, owner_user_id),
              mac_addresses = CASE WHEN cardinality($13::text[]) > 0 THEN $13 ELSE mac_addresses END,
              lan_ips = CASE WHEN cardinality($14::text[]) > 0 THEN $14 ELSE lan_ips END,
+             client_kind = $15,
              status = 'online', last_heartbeat_at = now()
              WHERE id = $1",
         )
@@ -1880,6 +1891,7 @@ pub async fn quick_register_client(
         .bind(owner_user_id)
         .bind(&req.mac_addresses)
         .bind(&req.lan_ips)
+        .bind(client_kind)
         .execute(&mut *tx)
         .await?;
         (did, pcode)
@@ -1898,8 +1910,8 @@ pub async fn quick_register_client(
             chosen_code = generate_numeric_connection_id();
         }
         sqlx::query(
-            "INSERT INTO devices (id, organization_id, public_code, ed25519_pubkey, device_token_hash, access_password_hash, personal_password_hash, owner_user_id, hostname, os_name, os_arch, agent_version, kind, screen_width, screen_height, private_mem_mb, mac_addresses, lan_ips, status)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'desktop', $13, $14, $15, $16, $17, 'online')",
+            "INSERT INTO devices (id, organization_id, public_code, ed25519_pubkey, device_token_hash, access_password_hash, personal_password_hash, owner_user_id, hostname, os_name, os_arch, agent_version, kind, screen_width, screen_height, private_mem_mb, mac_addresses, lan_ips, status, client_kind)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'desktop', $13, $14, $15, $16, $17, 'online', $18)",
         )
         .bind(did)
         .bind(org_id)
@@ -1918,6 +1930,7 @@ pub async fn quick_register_client(
         .bind(req.private_mem_mb)
         .bind(&req.mac_addresses)
         .bind(&req.lan_ips)
+        .bind(client_kind)
         .execute(&mut *tx)
         .await?;
         (did, chosen_code)

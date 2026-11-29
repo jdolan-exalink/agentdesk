@@ -621,6 +621,10 @@ pub struct QuickRegisterRequest {
     /// Hex ed25519 signature over [`register_proof_message`].
     #[serde(default)]
     pub signature: String,
+    /// "quicksupport" para AgentDesk QuickSupport (se borra a los 7 días sin conexión);
+    /// vacío o "desktop" para el cliente.
+    #[serde(default)]
+    pub client_kind: Option<String>,
 }
 
 /// Message a host signs to prove it owns `ed25519_pubkey` when it calls `/clients/register`.

@@ -169,6 +169,7 @@ pub fn start_embedded_host(
                     mac_addresses,
                     lan_ips,
                     signed_at_ms,
+                    client_kind: Some("quicksupport".into()),
                     signature,
                 })
                 .send()

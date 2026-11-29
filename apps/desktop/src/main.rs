@@ -808,6 +808,7 @@ impl AgentDeskApp {
                         mac_addresses,
                         lan_ips,
                         signed_at_ms,
+                        client_kind: None,
                         signature: hex::encode(identity.sign(
                             agentdesk_protocol::register_proof_message(
                                 &identity.public_key_hex(),
