@@ -4,6 +4,12 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.7 — 2026-11-29
+- Una sola pestaña por equipo: si la conexión se corta y se reconecta, ya no queda una pestaña congelada al lado de la nueva.
+- Si un equipo deja de responder (20 segundos sin imagen), la conexión se reconecta sola y reemplaza la pestaña colgada.
+- Un doble clic en Conectar ya no abre dos sesiones al mismo equipo.
+- Tener abiertas pestañas de otros equipos ya no cancela la reconexión automática.
+
 ## 0.2.6 — 2026-11-29
 - Notificaciones del último día de todos los equipos de tus grupos (también los compartidos), con iconos para marcar como vista, ignorar (1 día, 1 semana, 1 mes o siempre) y borrar; se pueden borrar todas o solo las resueltas.
 - Alertas preventivas con muestras de cada minuto de las últimas 24 h: CPU o RAM altas sostenidas 15 minutos, disco casi lleno (cada unidad) y disco que se llena rápido (aviso si se llena en menos de 7 días).
