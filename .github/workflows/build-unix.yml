@@ -1,0 +1,88 @@
+# Compila el cliente de escritorio y el agente para Linux, y prueba que el
+# código compile en macOS. No toca el workflow de Windows (build-windows.yml),
+# que es el que usa SignPath para firmar.
+name: build-unix
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths: ['apps/**', 'crates/**', 'vendor/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/build-unix.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dependencias del sistema (GPUI, X11/Wayland, PipeWire, ffmpeg, PulseAudio)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake clang \
+            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-xkb-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libfontconfig1-dev libfreetype-dev \
+            libvulkan-dev libasound2-dev libssl-dev \
+            libavcodec-dev libavutil-dev libpulse-dev libpipewire-0.3-dev libspa-0.2-dev \
+            libxrandr-dev libxfixes-dev libxtst-dev libxdamage-dev libcups2-dev libdbus-1-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-${{ hashFiles('Cargo.lock') }}
+          restore-keys: linux-
+
+      - name: Tests de las crates compartidas
+        run: cargo test --locked -p agentdesk-identity -p agentdesk-protocol
+
+      - name: Build
+        run: cargo build --release --locked -p agentdesk-desktop-gpui -p agentdesk-agent --bin agentdesk-desktop-gpui --bin agentdesk-agent
+
+      - name: Binarios con versión
+        run: |
+          V=$(grep -m1 -E '^version\s*=' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          mkdir -p dist
+          cp target/release/agentdesk-desktop-gpui "dist/agentdesk-desktop-v$V-linux-x64"
+          cp target/release/agentdesk-agent "dist/agentdesk-agent-v$V-linux-x64"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentdesk-linux-x64
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    # Experimental: el cliente para macOS todavía está en desarrollo, así que
+    # este job informa si compila pero no bloquea el PR.
+    runs-on: macos-14
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: macos-${{ hashFiles('Cargo.lock') }}
+          restore-keys: macos-
+
+      - name: Tests de las crates compartidas
+        run: cargo test --locked -p agentdesk-identity -p agentdesk-protocol
+
+      - name: Check del cliente y el agente
+        run: cargo check --locked -p agentdesk-desktop-gpui -p agentdesk-agent
