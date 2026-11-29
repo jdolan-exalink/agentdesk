@@ -657,6 +657,8 @@ pub struct Client {
     pub plus_menu_open: bool,
     /// Diálogo «Agregar» de la libreta (grupo, dispositivo o usuario); lleva el grupo de contexto.
     pub add_hub: Option<Option<Uuid>>,
+    /// Diálogo para fijar la contraseña de este equipo (desde la libreta).
+    pub local_pw_dialog: bool,
     pub devices_filter: shell::DevFilter,
     pub drawer_tab: &'static str,
     pub monitor_tab: &'static str,
@@ -917,6 +919,7 @@ impl Client {
             palette_sel: 0,
             plus_menu_open: false,
             add_hub: None,
+            local_pw_dialog: false,
             devices_filter: shell::DevFilter::All,
             drawer_tab: "general",
             monitor_tab: "metrics",
@@ -5424,6 +5427,7 @@ impl Render for Client {
         let ctx_pop = self.render_device_context_menu(p, viewport, cx);
         let grp_ctx_pop = self.render_group_context_menu(p, viewport, cx);
         let add_hub_pop = self.render_add_hub(p, cx);
+        let local_pw_pop = self.render_local_pw_dialog(p, cx);
         let edit_pop = self.render_edit_device_dialog(p, cx);
         let group_modal_pop = self.render_group_modal(p, cx);
         let share_group_pop = self.render_share_group_modal(p, cx);
@@ -5505,6 +5509,7 @@ impl Render for Client {
             .when_some(add_comp_pop, |this, pop| this.child(pop))
             .when_some(add_contact_pop, |this, pop| this.child(pop))
             .when_some(add_hub_pop, |this, pop| this.child(pop))
+            .when_some(local_pw_pop, |this, pop| this.child(pop))
             .when(self.login_open, |this| this.child(self.render_login_dialog(p, cx)))
             .when(self.change_pw_open, |this| this.child(self.render_change_pw_dialog(p, cx)))
             .when_some(term_pop, |this, pop| this.child(pop))
@@ -5712,7 +5717,8 @@ impl Client {
         let dev = did_opt.and_then(|did| self.devices.iter().find(|d| d.id == did).cloned());
         let online = dev.as_ref().is_some_and(|d| d.status.to_lowercase().contains("online"));
         let cur_group = dev.as_ref().and_then(|d| d.group_id);
-        let n_items = 6 + usize::from(did_opt.is_some()) + usize::from(dev.is_some() && !online);
+        let is_local = dev.as_ref().is_some_and(|d| self.is_local_device(d));
+        let n_items = 6 + usize::from(did_opt.is_some()) + usize::from(dev.is_some() && !online) + usize::from(is_local);
         let menu_h = HEAD + n_items as f32 * ROW + 28.;
         let left_px = x.min(vw - MENU_W - SUB_W - 12.).max(8.);
         let top_px = y.min(vh - menu_h - 8.).max(8.);
@@ -6017,6 +6023,17 @@ impl Client {
                                                 }
                                             }))
                                             .on_click(cx.listener(|this, _, _, cx| open_sub(this, "move", cx))),
+                                    )
+                                })
+                                .when(is_local, |d| {
+                                    d.child(
+                                        item("ctx-local-pw", IconName::KeyRound, "Fijar contraseña", false, false)
+                                            .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.dev_ctx_menu = None;
+                                                this.local_pw_dialog = true;
+                                                cx.notify();
+                                            })),
                                     )
                                 })
                                 .child(
@@ -7473,6 +7490,17 @@ impl Client {
         self.devices = serde_json::from_value(serde_json::Value::Array(devs)).unwrap_or_default();
         self.cfg.devices_tree = true;
         self.cfg.group_colors.insert(Uuid::from_u128(2).to_string(), "#F97316".into());
+        // Este equipo: sin guardar en la cuenta (fila con «Guardar»). Si el servicio del host
+        // ya registró este equipo, su evento pisa estos valores con los reales.
+        // AGENTDESK_LOCAL_DEMO=<ID> hace que PC-SUELTA sea este equipo, ya guardado.
+        self.local_device_id = Some(Uuid::new_v4());
+        self.local_connection_id = "931418404".into();
+        if let Ok(code) = std::env::var("AGENTDESK_LOCAL_DEMO") {
+            if let Some(d) = self.devices.iter_mut().find(|d| d.hostname == "PC-SUELTA") {
+                d.public_code = code.clone();
+                self.local_connection_id = code;
+            }
+        }
         self.page = Page::Devices;
         // AGENTDESK_DEMO_PAGE=home muestra el inicio con recientes de ejemplo;
         // AGENTDESK_AI_DEMO=1 abre el popup de configuración IA con modelos falsos.

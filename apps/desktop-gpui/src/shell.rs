@@ -2284,6 +2284,7 @@ impl Client {
                 fmt_elapsed(secs).replacen("hace", "Hace", 1)
             };
             let cpu = if rmm_dev == Some(did) && online { cpu_now } else { None };
+            let is_local = self.is_local_device(&d);
             let rowg = SharedString::from(format!("drow-{did}"));
             let (h1, h2, h3, h4, h5) = (label.clone(), label.clone(), label.clone(), label.clone(), label.clone());
             let code1 = d.public_code.clone();
@@ -2338,7 +2339,15 @@ impl Client {
                                     .flex()
                                     .flex_col()
                                     .min_w_0()
-                                    .child(div().text_sm().font_semibold().truncate().child(label.clone()))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .min_w_0()
+                                            .child(div().text_sm().font_semibold().truncate().child(label.clone()))
+                                            .when(is_local, |d| d.child(local_badge(p))),
+                                    )
                                     .child(div().text_xs().text_color(rgb(p.muted)).truncate().child(owner)),
                             ),
                     )
@@ -2938,6 +2947,153 @@ impl Client {
         let _ = self.cfg.save(&self.config_path);
     }
 
+    /// Es el equipo donde corre este cliente.
+    pub fn is_local_device(&self, d: &agentdesk_protocol::DeviceDto) -> bool {
+        Some(d.id) == self.local_device_id
+            || (!self.local_connection_id.is_empty()
+                && normalize_conn_code(&d.public_code) == normalize_conn_code(&self.local_connection_id))
+    }
+
+    /// Este equipo ya está registrado (tiene ID) pero no figura en la cuenta: se ofrece guardarlo.
+    fn local_unsaved(&self) -> bool {
+        self.auth.is_some()
+            && self.local_device_id.is_some()
+            && self.local_connection_id.chars().any(|c| c.is_ascii_digit())
+            && !self.devices.iter().any(|d| self.is_local_device(d))
+    }
+
+    /// Abre «Agregar dispositivo» con el ID y el nombre de este equipo ya cargados.
+    pub fn save_local_device(&mut self, group: Option<Uuid>, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_add_computer_modal(group, window, cx);
+        let (cid, host) = (self.local_connection_id.clone(), local_hostname());
+        self.assign_conn_id.update(cx, |st, cx| st.set_value(cid, window, cx));
+        self.assign_alias.update(cx, |st, cx| st.set_value(host, window, cx));
+    }
+
+    /// Diálogo «Contraseña fija de este equipo» (usa la contraseña personal del host).
+    pub fn render_local_pw_dialog(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        if !self.local_pw_dialog {
+            return None;
+        }
+        let has_pw = self.cfg.personal_password_set;
+        Some(
+            div()
+                .id("local-pw-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000088))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.local_pw_dialog = false;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .w(px(420.))
+                        .p(px(20.))
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.panel))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(Icon::new(IconName::KeyRound).size(px(18.)).text_color(rgb(p.accent)))
+                                .child(div().text_base().font_semibold().child("Contraseña fija de este equipo"))
+                                .child(div().flex_1())
+                                .child(icon_btn_sm("local-pw-close", IconName::X, "Cerrar", false, p).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.local_pw_dialog = false;
+                                        cx.notify();
+                                    },
+                                ))),
+                        )
+                        .child(div().text_xs().text_color(rgb(p.muted)).child(if has_pw {
+                            "Ya tiene una contraseña fija. Escribí otra para cambiarla o quitala."
+                        } else {
+                            "Con una contraseña fija podés conectarte a este equipo más tarde sin que alguien acepte."
+                        }))
+                        .child(Input::new(&self.personal_pw_input).mask_toggle())
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .when(has_pw, |d| {
+                                    d.child(ghost_btn("local-pw-clear", Some(IconName::Trash), "Quitar", p).on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.local_pw_dialog = false;
+                                            this.set_personal_password(false, Some(window), cx);
+                                        },
+                                    )))
+                                })
+                                .child(primary_btn("local-pw-save", Some(IconName::Check), "Guardar", p).on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        if this.personal_pw_input.read(cx).value().trim().len() < 4 {
+                                            this.connect_status = "La contraseña fija debe tener al menos 4 caracteres".into();
+                                            cx.notify();
+                                            return;
+                                        }
+                                        this.local_pw_dialog = false;
+                                        this.set_personal_password(true, Some(window), cx);
+                                    },
+                                ))),
+                        ),
+                ),
+        )
+    }
+
+    /// Fila de «Este equipo» cuando todavía no está guardado en la cuenta.
+    fn render_local_unsaved_row(&mut self, indent: f32, p: Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let host = local_hostname();
+        div()
+            .id("tree-local-unsaved")
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(36.))
+            .pl(px(indent))
+            .pr(px(8.))
+            .rounded(px(8.))
+            .bg(rgba((p.accent << 8) | 0x10))
+            .child(dot(p.success))
+            .child(Icon::new(IconName::MonitorSmartphone).size(px(16.)).text_color(rgb(p.accent)))
+            .child(div().text_sm().truncate().child(host))
+            .child(local_badge(p))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .font_family(MONO)
+                    .text_xs()
+                    .text_color(rgb(p.faint))
+                    .child(group_id(&self.local_connection_id)),
+            )
+            .child(
+                icon_btn_sm("tree-local-save", IconName::BookmarkPlus, "Guardar en mi cuenta (elegís grupo y nombre)", false, p)
+                    .text_color(rgb(p.accent))
+                    .on_click(cx.listener(|this, _, window, cx| this.save_local_device(None, window, cx))),
+            )
+            .child(
+                icon_btn_sm("tree-local-pw", IconName::KeyRound, "Fijar contraseña", false, p)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.local_pw_dialog = true;
+                        cx.notify();
+                    })),
+            )
+    }
+
     /// Equipos sin grupo (o con un grupo que ya no veo): van a «Mis Dispositivos».
     pub fn is_ungrouped(&self, d: &agentdesk_protocol::DeviceDto) -> bool {
         d.group_id.is_none_or(|g| !self.groups.iter().any(|x| x.id == g))
@@ -3342,9 +3498,11 @@ impl Client {
             (Some(g), devs)
         }));
 
+        let local_unsaved = self.local_unsaved();
+        let mut local_row = local_unsaved.then(|| self.render_local_unsaved_row(62., p, cx));
         for (g, mut devs) in sections {
             let key = g.as_ref().map(|g| g.id.to_string()).unwrap_or_else(|| "none".into());
-            devs.sort_by_key(|d| (!d.status.to_lowercase().contains("online"), d.hostname.to_lowercase()));
+            devs.sort_by_key(|d| (!self.is_local_device(d), !d.status.to_lowercase().contains("online"), d.hostname.to_lowercase()));
             let label_of = |d: &agentdesk_protocol::DeviceDto| {
                 self.agenda
                     .iter()
@@ -3485,7 +3643,12 @@ impl Client {
             if collapsed {
                 continue;
             }
-            if devs.is_empty() {
+            if is_mine_default {
+                if let Some(r) = local_row.take() {
+                    tree = tree.child(r);
+                }
+            }
+            if devs.is_empty() && !(is_mine_default && local_unsaved) {
                 tree = tree.child(
                     div().pl(px(70.)).py(px(6.)).text_xs().text_color(rgb(p.faint)).child(if is_mine_default {
                         "Arrastrá equipos acá para sacarlos de su grupo"
@@ -3503,6 +3666,7 @@ impl Client {
                 let (l1, l2, l3, l4) = (label.clone(), label.clone(), label.clone(), label.clone());
                 let code = d.public_code.clone();
                 let rowg = SharedString::from(format!("trow-{did}"));
+                let is_local = self.is_local_device(&d);
                 let drag = DevDrag { device_id: did, label: label.clone(), online, p };
                 tree = tree.child(
                     div()
@@ -3525,6 +3689,7 @@ impl Client {
                                 .text_color(rgb(hex_color(&d.accent_color).unwrap_or(p.muted))),
                         )
                         .child(div().text_sm().truncate().text_color(rgb(if online { p.text } else { p.muted })).child(label))
+                        .when(is_local, |d| d.child(local_badge(p)))
                         .child(div().flex_1())
                         .child(
                             div()
@@ -3678,4 +3843,27 @@ fn my_devices_row(id: &'static str, count: usize, on: bool, p: Palette) -> State
         .child(Icon::new(IconName::House).size(px(16.)))
         .child(div().flex_1().min_w_0().truncate().child(MY_DEVICES))
         .child(div().text_xs().font_normal().text_color(rgb(p.faint)).child(count.to_string()))
+}
+
+/// Nombre de este equipo (el mismo que muestra la tarjeta del inicio).
+pub fn local_hostname() -> String {
+    hostname::get().ok().and_then(|h| h.into_string().ok()).unwrap_or_else(|| "Este equipo".into())
+}
+
+/// Marca «Este equipo» junto al nombre del equipo local.
+fn local_badge(p: Palette) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.))
+        .px(px(6.))
+        .py(px(1.))
+        .rounded(px(5.))
+        .bg(rgba((p.accent << 8) | 0x22))
+        .text_color(rgb(p.accent))
+        .text_xs()
+        .font_medium()
+        .child(Icon::new(IconName::MonitorSmartphone).size(px(11.)))
+        .child("Este equipo")
 }
