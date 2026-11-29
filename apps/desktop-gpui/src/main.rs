@@ -19,6 +19,7 @@ mod ssh_term;
 mod theme;
 mod os_icons;
 mod quick_menu;
+mod reports_ui;
 mod rmm_views;
 mod ui;
 mod updater;
@@ -520,6 +521,19 @@ pub struct Client {
     pub term_focus_pending: bool,
     pub term_scroll: ScrollHandle,
     pub device_alerts: Vec<DeviceAlertDto>,
+    /// Bandeja: alertas del último día de los equipos visibles por grupos.
+    pub alert_feed: Vec<reports_ui::FeedAlert>,
+    pub alert_ignore_menu: Option<Uuid>,
+    /// Informes: equipo elegido en el árbol, su informe y el panel en vivo.
+    pub report_device: Option<Uuid>,
+    pub report_data: Option<serde_json::Value>,
+    pub report_loading: bool,
+    pub report_tab: &'static str,
+    pub report_collapsed: HashSet<Uuid>,
+    pub live: std::collections::VecDeque<reports_ui::LiveSample>,
+    pub live_error: String,
+    pub live_running: Option<Uuid>,
+    pub live_gen: u64,
     pub cal_title_in: Entity<InputState>,
     pub cal_client_in: Entity<InputState>,
     pub new_user_email_in: Entity<InputState>,
@@ -815,6 +829,17 @@ impl Client {
             term_focus_pending: false,
             term_scroll: ScrollHandle::new(),
             device_alerts: Vec::new(),
+            alert_feed: Vec::new(),
+            alert_ignore_menu: None,
+            report_device: None,
+            report_data: None,
+            report_loading: false,
+            report_tab: "alerts",
+            report_collapsed: HashSet::new(),
+            live: reports_ui::new_live(),
+            live_error: String::new(),
+            live_running: None,
+            live_gen: 0,
             cal_title_in: mk(window, cx, "Título mantenimiento", "", false),
             cal_client_in: mk(window, cx, "Cliente", "", false),
             new_user_email_in: mk(window, cx, "nuevo@empresa.com", "", false),
@@ -982,6 +1007,13 @@ impl Client {
                     })
                     .detach();
                 });
+            }
+            // AGENTDESK_DEMO_PAGE=reports|reports-org|notif: Informes / bandeja con datos de ejemplo
+            // y el panel en vivo con muestras reales de esta PC.
+            if let Ok(pg) = std::env::var("AGENTDESK_DEMO_PAGE") {
+                if pg.starts_with("reports") || pg == "notif" {
+                    cx.defer_in(window, move |this, _, cx| this.demo_reports(&pg, cx));
+                }
             }
             if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "tabs") {
                 cx.defer_in(window, |this, _, cx| {
@@ -2587,6 +2619,7 @@ impl Client {
                     this.apply_device_list(d, cx);
                     this.last_dev_refresh = Instant::now();
                     this.load_device_alerts(cx);
+                    this.load_alert_feed(cx);
                 }
                 cx.notify();
             })
@@ -4708,126 +4741,6 @@ impl Client {
         .detach();
     }
 
-    fn render_notifications_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette();
-        let open_tickets: Vec<_> = self
-            .tickets
-            .iter()
-            .filter(|t| t.status != "resolved" && t.status != "closed")
-            .take(8)
-            .cloned()
-            .collect();
-        let alerts = self.device_alerts.clone();
-        let has_items = !alerts.is_empty() || !open_tickets.is_empty();
-
-        div()
-            .flex()
-            .flex_col()
-            .w(px(300.))
-            .h_full()
-            .p_4()
-            .gap_3()
-            .border_l_1()
-            .border_color(rgb(p.border))
-            .bg(rgb(p.panel))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_sm().font_semibold().child("No leídas"))
-                    .child(
-                        div()
-                            .id("close-notif-panel")
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(28.))
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_color(rgb(p.muted))
-                            .hover(|s| s.bg(rgb(p.raised)))
-                            .child(Icon::new(IconName::X).size(px(16.)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_notifications = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .when(!has_items, |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap_3()
-                        .p_4()
-                        .rounded_xl()
-                        .bg(rgb(p.canvas))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .child(Icon::new(IconName::Inbox).size(px(34.)).text_color(rgb(p.muted)))
-                        .child(div().text_sm().font_semibold().child("Todavía no hay notificaciones"))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(p.muted))
-                                .child("Las alertas y solicitudes de los últimos 30 días aparecerán aquí."),
-                        ),
-                )
-            })
-            .when(has_items, |d| {
-                d.child(
-                    div()
-                        .id("notif-scroll")
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .gap_2()
-                        .overflow_y_scrollbar()
-                        .children(alerts.into_iter().map(|al| {
-                            div()
-                                .p_3()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(rgb(p.border))
-                                .bg(rgb(p.canvas))
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(div().text_xs().font_semibold().text_color(rgb(p.danger)).child(al.severity.to_uppercase()))
-                                .child(div().text_xs().child(al.summary))
-                        }))
-                        .children(open_tickets.into_iter().map(|t| {
-                            let tid = t.id;
-                            div()
-                                .id(SharedString::from(format!("nf-tk-{tid}")))
-                                .p_3()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(rgb(p.border))
-                                .bg(rgb(p.canvas))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(p.raised)))
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(div().text_xs().font_semibold().text_color(rgb(p.accent)).child(format!("Ticket {}", t.public_code)))
-                                .child(div().text_xs().child(format!("{} · {}", t.requester_name, t.description)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected_ticket_id = Some(tid);
-                                    this.page = Page::Support;
-                                    this.show_notifications = false;
-                                    cx.notify();
-                                }))
-                        })),
-                )
-            })
-    }
-
     fn render_page(&mut self, cx: &mut Context<Self>) -> Div {
         match self.page {
             Page::Home => self.render_home_v2(cx),
@@ -5468,7 +5381,7 @@ impl Render for Client {
         let p = self.palette();
         let show_ai = self.show_ai;
         let show_notif = self.show_notifications;
-        let full_bleed = self.page.rail_page() == Page::Devices;
+        let full_bleed = matches!(self.page.rail_page(), Page::Devices | Page::Reports);
         let search_pop = self.render_search_dropdown(p, cx);
         let acct_pop = self.render_account_menu_overlay(p, cx);
         let reconn_pop = self.render_reconnect_dialog(p, cx);
