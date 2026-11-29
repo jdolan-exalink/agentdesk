@@ -21,6 +21,7 @@ mod ui;
 mod updater;
 mod viewer;
 mod winsvc;
+mod tray_cleanup;
 #[cfg(windows)]
 mod install_ui;
 
@@ -7042,6 +7043,7 @@ fn main() {
         }
     };
 
+    std::thread::spawn(tray_cleanup::clean_stale_tray_entries);
     let (init_cfg, _) = DesktopConfig::load();
     let init_bounds = restore_window_bounds(
         init_cfg.window_bounds,
