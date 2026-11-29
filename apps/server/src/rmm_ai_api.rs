@@ -589,7 +589,12 @@ pub async fn run_device_diagnostic(
     {
         tracing::warn!(%error, %device_id, "failed to persist device telemetry sample");
     }
-    if kind.eq_ignore_ascii_case("metrics") {
+    if kind == "preventive" {
+        if let Err(error) = crate::preventive::apply_preventive_report(&state, auth.user.organization_id, device_id, &payload).await {
+            tracing::warn!(error = %error.message, %device_id, "failed to apply preventive report");
+        }
+    }
+    if kind.eq_ignore_ascii_case("metrics") || kind == "live" {
         if let Err(error) = evaluate_metric_alerts(
             &state,
             auth.user.organization_id,

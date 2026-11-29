@@ -45,19 +45,20 @@ function Ev($ids, $providers) {
   @(Get-WinEvent -FilterHashtable $flt -MaxEvents 50)
 }
 function Pack($evs) {
+  # Una función que devuelve una lista vacía da $null y @($null).Count es 1: filtrar nulos.
+  $evs = @($evs | Where-Object { $_ -ne $null -and $_.Level -le 3 })
   $f = $evs | Select-Object -First 1
-  [ordered]@{ count = @($evs).Count; last = if ($f) { $f.TimeCreated.ToUniversalTime().ToString('o') } else { $null }; message = if ($f) { Short $f.Message } else { '' } }
+  [ordered]@{ count = $evs.Count; last = if ($f) { $f.TimeCreated.ToUniversalTime().ToString('o') } else { $null }; message = if ($f) { Short $f.Message } else { '' } }
 }
 $bsod = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1001; ProviderName = 'Microsoft-Windows-WER-SystemErrorReporting'; StartTime = $since } -MaxEvents 20)
 $bsod += @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 1001; ProviderName = 'BugCheck'; StartTime = $since } -MaxEvents 20)
-$crashes = @($bsod | Sort-Object TimeCreated -Descending | Select-Object -First 5 | ForEach-Object {
+$crashes = @($bsod | Where-Object { $_ -ne $null } | Sort-Object TimeCreated -Descending | Select-Object -First 5 | ForEach-Object {
   $code = if ($_.Message -match '(0x[0-9a-fA-F]{8})') { $Matches[1] } else { '' }
   [ordered]@{ time = $_.TimeCreated.ToUniversalTime().ToString('o'); kind = 'bsod'; code = $code; message = Short $_.Message }
 })
 $shut = Ev @(41, 6008) @('Microsoft-Windows-Kernel-Power', 'EventLog')
 $whea = Ev $null @('Microsoft-Windows-WHEA-Logger')
-$whea = @($whea | Where-Object { $_.Level -le 3 })
-$disk = Ev @(7, 11, 51, 153, 55, 98) @('disk', 'Ntfs', 'stornvme', 'storahci', 'Microsoft-Windows-Ntfs')
+$disk = Ev @(7, 11, 51, 153, 55) @('disk', 'Ntfs', 'stornvme', 'storahci', 'Microsoft-Windows-Ntfs')
 $oom = Ev @(2004) @('Microsoft-Windows-Resource-Exhaustion-Detector')
 $os = Get-CimInstance Win32_OperatingSystem
 $pending = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')

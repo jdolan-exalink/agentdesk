@@ -331,19 +331,19 @@ pub async fn apply_preventive_report(state: &AppState, organization_id: Uuid, de
 
     let (n, msg) = count_of(v, "unexpected_shutdowns");
     sync_alert(state, organization_id, device_id, "unexpected_shutdown", "unexpected_shutdown",
-        (n > 0 && !had_crash).then(|| Hit { critical: n >= 3, summary: format!("{n} apagado(s) inesperado(s) en 24 h{}", short(&msg)), value: n as f64, threshold: 0.0, unit: "eventos" })).await?;
+        (n > 0 && !had_crash).then(|| Hit { critical: n >= 3, summary: format!("{n} {} en 24 h{}", if n == 1 { "apagado inesperado" } else { "apagados inesperados" }, short(&msg)), value: n as f64, threshold: 0.0, unit: "eventos" })).await?;
 
     let (n, msg) = count_of(v, "hardware_errors");
     sync_alert(state, organization_id, device_id, "hardware_errors", "hardware_errors",
-        (n > 0).then(|| Hit { critical: n >= 10, summary: format!("{n} error(es) de hardware en 24 h (WHEA/MCE){}", short(&msg)), value: n as f64, threshold: 0.0, unit: "eventos" })).await?;
+        (n > 0).then(|| Hit { critical: n >= 10, summary: format!("{n} {} de hardware en 24 h (WHEA/MCE){}", if n == 1 { "error" } else { "errores" }, short(&msg)), value: n as f64, threshold: 0.0, unit: "eventos" })).await?;
 
     let (n, msg) = count_of(v, "disk_errors");
     sync_alert(state, organization_id, device_id, "disk_errors", "disk_errors",
-        (n > 0).then(|| Hit { critical: n >= 20, summary: format!("{n} error(es) de lectura/escritura de disco en 24 h{}", short(&msg)), value: n as f64, threshold: 0.0, unit: "eventos" })).await?;
+        (n > 0).then(|| Hit { critical: n >= 20, summary: format!("{n} {} de lectura/escritura de disco en 24 h{}", if n == 1 { "error" } else { "errores" }, short(&msg)), value: n as f64, threshold: 0.0, unit: "eventos" })).await?;
 
     let (n, msg) = count_of(v, "out_of_memory");
     sync_alert(state, organization_id, device_id, "out_of_memory", "out_of_memory",
-        (n > 0).then(|| Hit { critical: n >= 5, summary: format!("Sin memoria {n} vez/veces en 24 h: se cerraron programas{}", short(&msg)), value: n as f64, threshold: 0.0, unit: "eventos" })).await?;
+        (n > 0).then(|| Hit { critical: n >= 5, summary: format!("Memoria agotada {} en 24 h{}", if n == 1 { "1 vez".to_string() } else { format!("{n} veces") }, short(&msg)), value: n as f64, threshold: 0.0, unit: "eventos" })).await?;
 
     let pending = v.get("pending_reboot").and_then(Value::as_bool).unwrap_or(false);
     let uptime = f(v, "uptime_days").unwrap_or(0.0);

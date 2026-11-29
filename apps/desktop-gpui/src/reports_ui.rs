@@ -1450,7 +1450,7 @@ impl Client {
             mk(2, "disk_trend", "disk_trend:C:", "warning", "open", "Disco C: se llena rápido: 6.2 GB/día, lleno en ~3.4 días", 45),
             mk(2, "cpu_sustained", "cpu_sustained", "warning", "acknowledged", "Uso de CPU alto sostenido: media 91% en 15 min (umbral 85%)", 80),
             mk(0, "ram_sustained", "ram_sustained", "critical", "open", "Uso de RAM alto sostenido: media 97% en 15 min (umbral 95%)", 5),
-            mk(0, "hardware_errors", "hardware_errors", "warning", "resolved", "2 error(es) de hardware en 24 h (WHEA/MCE)", 300),
+            mk(0, "hardware_errors", "hardware_errors", "warning", "resolved", "2 errores de hardware en 24 h (WHEA/MCE)", 300),
         ]);
         self.alert_feed = serde_json::from_value(feed.clone()).unwrap_or_default();
         if page == "notif" {
