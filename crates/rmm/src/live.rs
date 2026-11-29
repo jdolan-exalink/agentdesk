@@ -52,6 +52,12 @@ fn keep_disk(mount: &str, fs: &str, removable: bool, total: u64) -> bool {
     if cfg!(windows) {
         return true;
     }
+    #[cfg(target_os = "macos")]
+    {
+        if mount.starts_with("/System/Volumes/") || mount.starts_with("/private/") || mount == "/dev" {
+            return false;
+        }
+    }
     let fs = fs.to_ascii_lowercase();
     if ["squashfs", "overlay", "tmpfs", "devtmpfs", "iso9660", "ramfs"].contains(&fs.as_str()) {
         return false;

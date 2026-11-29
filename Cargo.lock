@@ -304,6 +304,7 @@ name = "agentdesk-capture"
 version = "0.2.7"
 dependencies = [
  "agentdesk-protocol",
+ "cc",
  "chrono",
  "image",
  "jpeg-encoder",
@@ -416,9 +417,11 @@ version = "0.2.7"
 dependencies = [
  "argon2 0.5.3",
  "base64 0.22.1",
+ "chacha20poly1305",
  "ed25519-dalek 2.2.0",
  "hex",
  "rand 0.8.8",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -494,6 +497,7 @@ dependencies = [
  "agentdesk-protocol",
  "chacha20poly1305",
  "futures-util",
+ "libc",
  "rand 0.8.8",
  "rustls",
  "sha2 0.10.9",

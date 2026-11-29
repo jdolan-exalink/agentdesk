@@ -359,7 +359,55 @@ $ips = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Whe
             "disks": disks,
         })
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        use sysinfo::{Disks, System};
+        let sh = |c: &str| execute_shell_command("sh", c, 10).stdout.trim().to_string();
+        let host = hostname::get()
+            .ok()
+            .and_then(|s| s.into_string().ok())
+            .unwrap_or_else(|| "macOS".into());
+        let ver = sh("sw_vers -productVersion 2>/dev/null");
+        let build = sh("sw_vers -buildVersion 2>/dev/null");
+        let cpu = sh("sysctl -n machdep.cpu.brand_string 2>/dev/null");
+        let logical = sh("sysctl -n hw.ncpu 2>/dev/null").parse::<usize>().unwrap_or(1);
+        let total_ram_gb = sh("sysctl -n hw.memsize 2>/dev/null")
+            .parse::<f64>()
+            .map(|b| (b / 1073741824.0 * 100.0).round() / 100.0)
+            .unwrap_or(0.0);
+        let uptime_h = (System::uptime() as f64 / 360.0).round() / 10.0;
+        let ipv4: Vec<String> = sh("ifconfig 2>/dev/null | awk '/inet / && $2 != \"127.0.0.1\" {print $2}'")
+            .lines()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.starts_with("169.254."))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut disks = Vec::new();
+        for d in Disks::new_with_refreshed_list().list() {
+            let m = d.mount_point().to_string_lossy().to_string();
+            if m.starts_with("/System/Volumes/") || m.starts_with("/private/") || d.total_space() < 1_000_000_000 || !seen.insert(m.clone()) {
+                continue;
+            }
+            disks.push(json!({
+                "mount": m,
+                "total_gb": (d.total_space() as f64 / 1e9 * 100.0).round() / 100.0,
+                "free_gb": (d.available_space() as f64 / 1e9 * 100.0).round() / 100.0,
+            }));
+        }
+        json!({
+            "hostname": host,
+            "os_caption": if ver.is_empty() { "macOS".to_string() } else { format!("macOS {ver}") },
+            "os_version": if build.is_empty() { sh("uname -r") } else { build },
+            "arch": std::env::consts::ARCH,
+            "cpu": cpu,
+            "logical_processors": logical,
+            "total_ram_gb": total_ram_gb,
+            "uptime_hours": uptime_h,
+            "ipv4": ipv4,
+            "disks": disks,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let host = hostname::get()
             .ok()
@@ -443,7 +491,53 @@ $topProcs = Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -
             "top_processes": top,
         })
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        use sysinfo::{Disks, System};
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        let total = sys.total_memory() as f64 / 1_048_576.0;
+        let used = sys.used_memory() as f64 / 1_048_576.0;
+        let free = (total - used).max(0.0);
+        let root_free = Disks::new_with_refreshed_list()
+            .list()
+            .iter()
+            .find(|d| d.mount_point() == std::path::Path::new("/"))
+            .filter(|d| d.total_space() > 0)
+            .map(|d| (d.available_space() as f64 * 1000.0 / d.total_space() as f64).round() / 10.0)
+            .unwrap_or(0.0);
+        let sh = |c: &str| execute_shell_command("sh", c, 10).stdout;
+        let top: Vec<serde_json::Value> = sh("ps -eo comm,pid,rss -r 2>/dev/null | tail -n +2 | head -6")
+            .lines()
+            .filter_map(|l| {
+                let c: Vec<&str> = l.split_whitespace().collect();
+                if c.len() < 3 {
+                    return None;
+                }
+                let rss_kb = c.last()?.parse::<f64>().ok()?;
+                let pid = c[c.len() - 2].parse::<u32>().unwrap_or(0);
+                let name = c[..c.len() - 2].join(" ");
+                let short = name.rsplit('/').next().unwrap_or(&name).to_string();
+                Some(json!({ "name": short, "pid": pid, "ram_mb": (rss_kb / 102.4).round() / 10.0 }))
+            })
+            .collect();
+        let proc_count = sh("ps -e -o pid= 2>/dev/null | wc -l")
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(0);
+        json!({
+            "hostname": System::host_name().unwrap_or_default(),
+            "cpu_load_pct": (sys.global_cpu_usage() as f64 * 10.0).round() / 10.0,
+            "ram_total_mb": total.round(),
+            "ram_used_mb": used.round(),
+            "ram_free_mb": free.round(),
+            "c_drive_free_pct": root_free,
+            "process_count": proc_count,
+            "top_processes": top,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         json!({ "os": std::env::consts::OS, "status": "ok" })
     }
@@ -475,7 +569,43 @@ $stoppedAuto = Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND State
             .collect();
         json!({ "key_services": key, "stopped_auto_services": failed })
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let sh = |c: &str| execute_shell_command("sh", c, 10).stdout;
+        let out = sh("launchctl list 2>/dev/null | tail -n +2");
+        let mut key = Vec::new();
+        let mut failed = Vec::new();
+        for l in out.lines() {
+            let c: Vec<&str> = l.split_whitespace().collect();
+            if c.len() < 3 {
+                continue;
+            }
+            let pid = c[0];
+            let status_code = c[1].parse::<i32>().unwrap_or(0);
+            let label = c[2];
+            let lower = label.to_ascii_lowercase();
+            let running = pid != "-";
+            if lower.contains("agentdesk")
+                || lower.contains("ssh")
+                || lower.contains("docker")
+                || lower.contains("postgres")
+                || lower.contains("cups")
+                || lower.contains("screensharing")
+                || lower.contains("ollama")
+            {
+                key.push(json!({
+                    "name": label,
+                    "display": label,
+                    "status": if running { "Running" } else { "Stopped" },
+                }));
+            }
+            if !running && status_code != 0 && failed.len() < 10 {
+                failed.push(json!({ "name": label, "display": label, "state": format!("exit {status_code}") }));
+            }
+        }
+        json!({ "key_services": key, "stopped_auto_services": failed })
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         json!({ "key_services": [] })
     }
@@ -540,7 +670,56 @@ $apps = Get-ItemProperty $paths -ErrorAction SilentlyContinue | Where-Object { $
             .collect();
         json!({ "software": list })
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let mut list = Vec::new();
+        if let Ok(rd) = std::fs::read_dir("/Applications") {
+            let mut apps: Vec<_> = rd.flatten().collect();
+            apps.sort_by_key(|e| e.file_name());
+            for e in apps {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("app") {
+                    continue;
+                }
+                let name = p
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let plist = p.join("Contents").join("Info.plist");
+                let ver = if plist.exists() {
+                    std::process::Command::new("defaults")
+                        .args(["read", &plist.to_string_lossy(), "CFBundleShortVersionString"])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                list.push(json!({
+                    "name": name,
+                    "version": ver,
+                    "publisher": "macOS App",
+                }));
+                if list.len() >= 300 {
+                    break;
+                }
+            }
+        }
+        let brew = execute_shell_command("sh", "command -v brew >/dev/null 2>&1 && brew list --versions 2>/dev/null | head -100", 12).stdout;
+        for l in brew.lines() {
+            if list.len() >= 400 {
+                break;
+            }
+            let mut it = l.split_whitespace();
+            let Some(name) = it.next() else { continue };
+            let ver = it.next().unwrap_or("");
+            list.push(json!({ "name": name, "version": ver, "publisher": "Homebrew" }));
+        }
+        json!({ "software": list })
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         json!({ "software": [] })
     }
@@ -592,7 +771,32 @@ $svc = Get-CimInstance Win32_Service | Sort-Object DisplayName | ForEach-Object 
             .collect();
         json!({ "services": list })
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        let out = execute_shell_command("sh", "launchctl list 2>/dev/null | tail -n +2 | head -300", 10).stdout;
+        let list: Vec<serde_json::Value> = out
+            .lines()
+            .filter_map(|l| {
+                let c: Vec<&str> = l.split_whitespace().collect();
+                if c.len() < 3 {
+                    return None;
+                }
+                let running = c[0] != "-";
+                let code = c[1].parse::<i32>().unwrap_or(0);
+                let name = c[2];
+                let status = if running {
+                    "Running"
+                } else if code != 0 {
+                    "Failed"
+                } else {
+                    "Stopped"
+                };
+                Some(json!({ "name": name, "display": name, "status": status, "start": "Auto" }))
+            })
+            .collect();
+        json!({ "services": list })
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         json!({ "services": [] })
     }
@@ -825,7 +1029,74 @@ try {
 "#;
         run_ps_json(ps)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use sysinfo::{Disks, System};
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        let sh = |c: &str| execute_shell_command("sh", c, 10).stdout.trim().to_string();
+        let cpu_name = sh("sysctl -n machdep.cpu.brand_string 2>/dev/null");
+        let logical = sh("sysctl -n hw.ncpu 2>/dev/null")
+            .parse::<u64>()
+            .unwrap_or(sys.cpus().len() as u64);
+        let physical = sh("sysctl -n hw.physicalcpu 2>/dev/null")
+            .parse::<u64>()
+            .unwrap_or(logical);
+        let load = (sys.global_cpu_usage() as f64 * 10.0).round() / 10.0;
+
+        let total_gb = (sys.total_memory() as f64 / 1073741824.0 * 100.0).round() / 100.0;
+        let used_gb = (sys.used_memory() as f64 / 1073741824.0 * 100.0).round() / 100.0;
+        let free_gb = (total_gb - used_gb).max(0.0);
+        let ram_pct = if total_gb > 0.0 {
+            ((used_gb / total_gb) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+
+        let mut seen = std::collections::HashSet::new();
+        let mut disks = Vec::new();
+        for d in Disks::new_with_refreshed_list().list() {
+            let m = d.mount_point().to_string_lossy().to_string();
+            let tot = d.total_space();
+            if m.starts_with("/System/Volumes/")
+                || m.starts_with("/private/")
+                || tot < 1_000_000_000
+                || !seen.insert(m.clone())
+            {
+                continue;
+            }
+            let av = d.available_space();
+            let tg = (tot as f64 / 1e9 * 10.0).round() / 10.0;
+            let fg = (av as f64 / 1e9 * 10.0).round() / 10.0;
+            let up = ((tot - av) as f64 * 1000.0 / tot as f64).round() / 10.0;
+            disks.push(json!({ "mount": m, "total_gb": tg, "free_gb": fg, "used_pct": up }));
+        }
+
+        let gpu_raw = sh("system_profiler SPDisplaysDataType 2>/dev/null");
+        let mut gpus = Vec::new();
+        for line in gpu_raw.lines() {
+            if let Some(name) = line.trim().strip_prefix("Chipset Model:") {
+                gpus.push(json!({ "name": name.trim(), "load_pct": null }));
+            }
+        }
+        let users: Vec<String> = sh("who | awk '{print $1}' | sort -u")
+            .lines()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        json!({
+            "hostname": System::host_name().unwrap_or_default(),
+            "cpu": { "name": cpu_name, "cores": physical, "logical_processors": logical, "load_pct": load },
+            "ram": { "total_gb": total_gb, "used_gb": used_gb, "free_gb": free_gb, "load_pct": ram_pct },
+            "disks": disks,
+            "gpus": gpus,
+            "windows_users": users,
+            "windows_sessions": []
+        })
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         json!({
             "hostname": "unknown",
@@ -851,14 +1122,21 @@ pub fn trigger_reboot(delay_secs: u64) -> CommandExecResult {
             10,
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "sleep {delay}; (osascript -e 'tell application \"System Events\" to restart' >/dev/null 2>&1 || shutdown -r now) &"
+        );
+        execute_shell_command("sh", &script, 10)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = delay;
         CommandExecResult {
             ok: false,
             exit_code: -1,
             stdout: String::new(),
-            stderr: "reboot solo soportado en Windows".into(),
+            stderr: "reboot solo soportado en Windows y macOS".into(),
             duration_ms: 0,
         }
     }
@@ -869,13 +1147,17 @@ pub fn lock_workstation() -> CommandExecResult {
     {
         execute_shell_command("powershell", "rundll32.exe user32.dll,LockWorkStation", 10)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        execute_shell_command("sh", "pmset displaysleepnow", 10)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         CommandExecResult {
             ok: false,
             exit_code: -1,
             stdout: String::new(),
-            stderr: "lock solo soportado en Windows".into(),
+            stderr: "lock solo soportado en Windows y macOS".into(),
             duration_ms: 0,
         }
     }
@@ -890,14 +1172,23 @@ pub fn sign_out_windows_user(session_id: Option<&str>) -> CommandExecResult {
         };
         execute_shell_command("powershell", &cmd, 10)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = session_id;
+        execute_shell_command(
+            "sh",
+            "osascript -e 'tell application \"System Events\" to log out'",
+            10,
+        )
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = session_id;
         CommandExecResult {
             ok: false,
             exit_code: -1,
             stdout: String::new(),
-            stderr: "signout solo soportado en Windows".into(),
+            stderr: "signout solo soportado en Windows y macOS".into(),
             duration_ms: 0,
         }
     }
@@ -926,12 +1217,29 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     fn collect_hardware_resources_has_cpu_ram_and_disks() {
         let hw = collect_hardware_resources();
         assert!(hw.get("cpu").is_some());
         assert!(hw.get("ram").and_then(|r| r.get("total_gb")).and_then(|v| v.as_f64()).unwrap_or(0.0) > 0.0);
         assert!(hw.get("disks").and_then(|d| d.as_array()).map(|a| !a.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_rmm_collectors_return_valid_json() {
+        let inv = collect_inventory();
+        assert!(inv["total_ram_gb"].as_f64().unwrap_or(0.0) > 0.0, "{inv}");
+        let met = collect_metrics();
+        assert!(met["ram_total_mb"].as_f64().unwrap_or(0.0) > 0.0, "{met}");
+        let svcs = collect_services();
+        assert!(svcs["key_services"].is_array(), "{svcs}");
+        let sw = collect_software();
+        assert!(sw["software"].is_array(), "{sw}");
+        let h = health::collect_health();
+        assert_eq!(h["os_family"], "macos", "{h}");
+        let prev = preventive::collect_preventive();
+        assert_eq!(prev["os_family"], "macos", "{prev}");
     }
 }
 

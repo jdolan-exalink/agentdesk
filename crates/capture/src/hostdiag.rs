@@ -11,10 +11,30 @@ pub fn log_dir_path() -> std::path::PathBuf {
 }
 
 fn log_path() -> std::path::PathBuf {
+    #[cfg(windows)]
     let base = std::env::var("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir());
-    base.join("AgentDesk").join("logs").join("host-session.log")
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("AgentDesk");
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Library")
+        .join("Application Support")
+        .join("AgentDesk");
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join(".config")
+        })
+        .join("agentdesk");
+    base.join("logs").join("host-session.log")
 }
 
 /// Appends one timestamped line to the host session log (best effort, capped at ~2 MB).
@@ -40,12 +60,22 @@ pub struct HostEnvironment {
     pub thread_desktop: String,
     /// `None` when the input desktop cannot even be opened (secure desktop, other session).
     pub input_desktop: Option<String>,
+    /// macOS TCC Screen Recording permission (`None` on other OSes).
+    pub screen_recording_ok: Option<bool>,
+    /// macOS TCC Accessibility permission (`None` on other OSes).
+    pub accessibility_ok: Option<bool>,
 }
 
 impl HostEnvironment {
     /// Human-readable problems that stop remote input/whiteboard, if any.
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if self.screen_recording_ok == Some(false) {
+            out.push("falta el permiso de Grabación de pantalla en macOS".into());
+        }
+        if self.accessibility_ok == Some(false) {
+            out.push("falta el permiso de Accesibilidad en macOS (para controlar mouse y teclado)".into());
+        }
         if self.process_session != self.console_session {
             out.push(format!(
                 "AgentDesk corre en la sesión {} pero la pantalla física es la sesión {} (¿quedó abierto desde Escritorio remoto o como servicio?)",
@@ -65,8 +95,14 @@ impl HostEnvironment {
 
     pub fn summary(&self) -> String {
         format!(
-            "proc_session={} console_session={} elevated={:?} thread_desktop={} input_desktop={:?}",
-            self.process_session, self.console_session, self.elevated, self.thread_desktop, self.input_desktop
+            "proc_session={} console_session={} elevated={:?} thread_desktop={} input_desktop={:?} screen_rec={:?} accessibility={:?}",
+            self.process_session,
+            self.console_session,
+            self.elevated,
+            self.thread_desktop,
+            self.input_desktop,
+            self.screen_recording_ok,
+            self.accessibility_ok
         )
     }
 }
@@ -136,13 +172,25 @@ pub fn host_environment() -> HostEnvironment {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn host_environment() -> HostEnvironment {
+    let perms = crate::check_platform_permissions();
+    HostEnvironment {
+        thread_desktop: "Aqua".into(),
+        input_desktop: Some("Aqua".into()),
+        screen_recording_ok: Some(perms.screen_recording),
+        accessibility_ok: Some(perms.accessibility),
+        ..Default::default()
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn host_environment() -> HostEnvironment {
     HostEnvironment { thread_desktop: "Default".into(), input_desktop: Some("Default".into()), ..Default::default() }
 }
 
-/// Seconds since the last keyboard or mouse input in this process's Windows session.
-/// `None` off Windows or in session 0 (a service sees no user input there).
+/// Seconds since the last keyboard or mouse input in this process's session.
+/// `None` if unavailable or in Windows session 0 (a service sees no user input there).
 pub fn user_idle_secs() -> Option<u64> {
     #[cfg(windows)]
     {
@@ -163,7 +211,11 @@ pub fn user_idle_secs() -> Option<u64> {
         let now = unsafe { GetTickCount() };
         Some(u64::from(now.wrapping_sub(lii.dwTime) / 1000))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::user_idle_secs()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         None
     }

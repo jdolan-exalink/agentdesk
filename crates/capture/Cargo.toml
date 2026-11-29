@@ -17,3 +17,6 @@ zune-jpeg.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+
+[build-dependencies]
+cc = "1"

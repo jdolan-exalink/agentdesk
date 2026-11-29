@@ -7,7 +7,7 @@ pub mod stream;
 pub mod whiteboard;
 
 pub use audio::{is_voice_packet, spawn_audio_capture_worker, spawn_voice_capture_worker, AudioPlayer, VOICE_SEQ_FLAG};
-pub use h264::{MfH264Decoder, MfH264Encoder};
+pub use h264::{supports_h264_decode, MfH264Decoder, MfH264Encoder};
 pub use printing::{enumerate_printers, print_file_to_printer};
 pub use stream::{
     h264_annexb_has_idr, FrameAdmission,
@@ -37,6 +37,7 @@ pub enum CaptureError {
 pub enum CaptureBackend {
     Dxgi,
     Gdi,
+    ScreenCaptureKit,
     Stub,
 }
 
@@ -45,8 +46,71 @@ impl CaptureBackend {
         match self {
             CaptureBackend::Dxgi => "dxgi",
             CaptureBackend::Gdi => "gdi",
+            CaptureBackend::ScreenCaptureKit => "screencapturekit",
             CaptureBackend::Stub => "stub",
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlatformPermissions {
+    pub screen_recording: bool,
+    pub accessibility: bool,
+}
+
+pub fn check_platform_permissions() -> PlatformPermissions {
+    #[cfg(target_os = "macos")]
+    {
+        PlatformPermissions {
+            screen_recording: macos::has_screen_recording(),
+            accessibility: macos::has_accessibility(),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        PlatformPermissions {
+            screen_recording: true,
+            accessibility: true,
+        }
+    }
+}
+
+pub fn request_screen_recording_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_screen_recording()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+pub fn request_accessibility_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_accessibility()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+pub fn open_privacy_settings(pane: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let anchor = match pane {
+            "screen" => "Privacy_ScreenCapture",
+            "accessibility" => "Privacy_Accessibility",
+            _ => "Privacy",
+        };
+        let url = format!("x-apple.systempreferences:com.apple.preference.security?{anchor}");
+        let _ = std::process::Command::new("open").arg(url).spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pane;
     }
 }
 
@@ -1328,7 +1392,13 @@ pub mod win {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+#[cfg(target_os = "macos")]
+pub use macos as win;
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub mod win {
     use super::*;
     pub struct WindowsCapturer;
@@ -1387,6 +1457,7 @@ pub mod win {
         pub fn activate_in_background() -> crate::BackgroundWallpaperGuard {
             crate::BackgroundWallpaperGuard::start()
         }
+        pub fn restore_leftover() {}
     }
     impl ScreenCapturer for WindowsCapturer {
         fn capture_rgba(&mut self) -> Result<RawFrame, CaptureError> {
@@ -1520,15 +1591,31 @@ impl RemoteInputInjector {
             self.last_notice = Some(std::time::Instant::now());
             self.misses = 0;
             let env = hostdiag::host_environment();
-            hostdiag::log(&format!("input dropped by Windows at {target:?} | {}", env.summary()));
-            let mut extra = env.problems().join("; ");
-            if extra.is_empty() {
-                extra = "probablemente una ventana de administrador en primer plano".into();
+            hostdiag::log(&format!("input dropped by OS at {target:?} | {}", env.summary()));
+            let extra = env.problems().join("; ");
+            #[cfg(target_os = "macos")]
+            {
+                let msg = if extra.is_empty() {
+                    "faltan permisos de Accesibilidad en Ajustes del Sistema › Privacidad y seguridad".to_string()
+                } else {
+                    extra
+                };
+                return Some(format!(
+                    "\u{26A0} macOS está bloqueando el mouse y el teclado remotos ({msg})."
+                ));
             }
-            return Some(format!(
-                "\u{26A0} Windows está bloqueando el mouse y el teclado remotos ({extra}). \
-                 Cerrala desde el equipo o ejecutá AgentDesk como administrador allí."
-            ));
+            #[cfg(not(target_os = "macos"))]
+            {
+                let msg = if extra.is_empty() {
+                    "probablemente una ventana de administrador en primer plano".to_string()
+                } else {
+                    extra
+                };
+                return Some(format!(
+                    "\u{26A0} Windows está bloqueando el mouse y el teclado remotos ({msg}). \
+                     Cerrala desde el equipo o ejecutá AgentDesk como administrador allí."
+                ));
+            }
         }
         None
     }

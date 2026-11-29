@@ -26,6 +26,8 @@ mod updater;
 mod viewer;
 mod winsvc;
 mod tray_cleanup;
+#[cfg(unix)]
+mod unix_instance;
 #[cfg(windows)]
 mod install_ui;
 
@@ -73,15 +75,10 @@ use uuid::Uuid;
 use viewer::{ReconnectTarget, RemoteSession, ViewerEndedNotice, ViewerLaunch};
 
 fn startup_log(message: &str) {
-    let mut log_dirs = Vec::new();
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        log_dirs.push(
-            std::path::PathBuf::from(local_app_data)
-                .join("AgentDesk")
-                .join("logs"),
-        );
-    }
-    log_dirs.push(std::env::temp_dir().join("AgentDesk").join("logs"));
+    let log_dirs = [
+        crate::config::app_data_dir().join("logs"),
+        std::env::temp_dir().join("AgentDesk").join("logs"),
+    ];
     for log_dir in log_dirs {
         if std::fs::create_dir_all(&log_dir).is_err() {
             continue;
@@ -7219,6 +7216,23 @@ fn main() {
             return;
         }
     }
+    #[cfg(unix)]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--service") {
+            winsvc::unix_ipc::run_service();
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if args.iter().any(|a| a == "--install-agent") {
+                std::process::exit(winsvc::unix_ipc::cli_install_agent(&args));
+            }
+            if args.iter().any(|a| a == "--uninstall-agent") {
+                std::process::exit(winsvc::unix_ipc::cli_uninstall_agent());
+            }
+        }
+    }
     startup_log("process started");
     updater::after_update_startup();
     let previous_panic_hook = std::panic::take_hook();
@@ -7289,6 +7303,26 @@ fn main() {
         }
     };
 
+    #[cfg(unix)]
+    let _unix_instance_guard = if ["AGENTDESK_UPDATE_DEMO", "AGENTDESK_TREE_DEMO"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| v == "1"))
+    {
+        None
+    } else {
+        match unix_instance::acquire() {
+            Ok(Some(guard)) => Some(guard),
+            Ok(None) => {
+                startup_log("another AgentDesk instance owns unix socket");
+                return;
+            }
+            Err(e) => {
+                startup_log(&e);
+                None
+            }
+        }
+    };
+
     std::thread::spawn(tray_cleanup::clean_stale_tray_entries);
     let (init_cfg, _) = DesktopConfig::load();
     let init_bounds = restore_window_bounds(
@@ -7310,11 +7344,57 @@ fn main() {
             apply_theme(cx, if init_cfg.is_dark() { ThemeMode::Dark } else { ThemeMode::Light });
             cx.bind_keys([
                 KeyBinding::new("ctrl-k", shell::TogglePalette, None),
+                KeyBinding::new("cmd-k", shell::TogglePalette, None),
                 KeyBinding::new("escape", shell::CloseOverlays, Some("AgentDeskClient")),
             ]);
-            // Inicio con Windows (`--minimized`): la ventana nace oculta y queda en la bandeja.
-            let start_hidden = cfg!(windows) && std::env::args().any(|a| a == "--minimized");
-            open_window(
+            // Inicio con el sistema (`--minimized`): la ventana nace oculta y queda en la bandeja.
+            let start_hidden = cfg!(any(windows, target_os = "macos")) && std::env::args().any(|a| a == "--minimized");
+
+            #[cfg(target_os = "macos")]
+            let mac_tray_state = {
+                use std::sync::{atomic::AtomicBool, Arc};
+                use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+                use tray_icon::TrayIconBuilder;
+
+                let allow_quit = Arc::new(AtomicBool::new(false));
+                let menu = Menu::new();
+                let item_open = MenuItem::new("Abrir AgentDesk", true, None);
+                let item_quit = MenuItem::new("Salir completamente", true, None);
+                let _ = menu.append(&item_open);
+                let _ = menu.append(&PredefinedMenuItem::separator());
+                let _ = menu.append(&item_quit);
+                let id_open = item_open.id().clone();
+                let id_quit = item_quit.id().clone();
+
+                let tray_ok = if let Ok(icon) = tray_icon::Icon::from_rgba(build_client_tray_rgba(), 32, 32) {
+                    match TrayIconBuilder::new()
+                        .with_menu(Box::new(menu))
+                        .with_menu_on_left_click(true)
+                        .with_tooltip("AgentDesk — Cliente remoto")
+                        .with_icon(icon)
+                        .build()
+                    {
+                        Ok(tray) => {
+                            // Mantener el NSStatusItem vivo durante toda la vida de la app.
+                            std::mem::forget(tray);
+                            startup_log("tray (macOS): registered");
+                            true
+                        }
+                        Err(e) => {
+                            startup_log(&format!("tray (macOS): build failed: {e}"));
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                (tray_ok, allow_quit, id_open, id_quit)
+            };
+
+            #[cfg(target_os = "macos")]
+            let (mac_tray_ready, mac_allow_quit, mac_id_open, mac_id_quit) = mac_tray_state;
+
+            let main_handle = open_window(
                 WindowOptions {
                     window_bounds: Some(init_bounds),
                     titlebar: Some(TitlebarOptions {
@@ -7377,7 +7457,24 @@ fn main() {
                             });
                         }
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(target_os = "macos")]
+                    {
+                        let allow_quit = mac_allow_quit.clone();
+                        window.on_window_should_close(cx, move |window, cx| {
+                            if let Some(sb) = extract_saved_bounds(window) {
+                                let _ = weak_root.update(cx, |this, _| {
+                                    this.cfg.window_bounds = Some(sb);
+                                    let _ = this.cfg.save(&this.config_path);
+                                });
+                            }
+                            if allow_quit.load(std::sync::atomic::Ordering::Relaxed) || !mac_tray_ready {
+                                return true;
+                            }
+                            cx.hide();
+                            false
+                        });
+                    }
+                    #[cfg(not(any(windows, target_os = "macos")))]
                     window.on_window_should_close(cx, move |window, cx| {
                         if let Some(sb) = extract_saved_bounds(window) {
                             let _ = weak_root.update(cx, |this, _| {
@@ -7391,6 +7488,56 @@ fn main() {
                 },
             )
             .expect("no se pudo abrir AgentDesk");
+
+            #[cfg(target_os = "macos")]
+            {
+                let allow_quit = mac_allow_quit.clone();
+                cx.spawn(async move |cx| loop {
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    let mut focus = unix_instance::FOCUS_REQUESTED
+                        .swap(false, std::sync::atomic::Ordering::AcqRel);
+                    let mut quit = false;
+                    while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
+                        if ev.id == mac_id_quit {
+                            quit = true;
+                        } else if ev.id == mac_id_open {
+                            focus = true;
+                        }
+                    }
+                    while let Ok(_ev) = tray_icon::TrayIconEvent::receiver().try_recv() {}
+                    if quit {
+                        allow_quit.store(true, std::sync::atomic::Ordering::Relaxed);
+                        cx.update(|cx| cx.quit());
+                        break;
+                    }
+                    if focus {
+                        let _ = cx.update(|cx| {
+                            cx.activate(true);
+                            let _ = main_handle.0.update(cx, |_, window, _| window.activate_window());
+                        });
+                    }
+                })
+                .detach();
+            }
+
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                cx.spawn(async move |cx| loop {
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    if unix_instance::FOCUS_REQUESTED
+                        .swap(false, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        let _ = cx.update(|cx| {
+                            cx.activate(true);
+                            let _ = main_handle.0.update(cx, |_, window, _| window.activate_window());
+                        });
+                    }
+                })
+                .detach();
+            }
+
+            #[cfg(windows)]
+            let _ = main_handle;
         });
 }
 

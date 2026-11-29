@@ -25,6 +25,8 @@ pub mod service;
 pub mod session_ui;
 #[cfg(windows)]
 pub mod setup_wizard;
+#[cfg(unix)]
+pub mod unix_ipc;
 
 pub const SERVICE_NAME: &str = "AgentDesk";
 pub const SERVICE_DISPLAY_NAME: &str = "AgentDesk (acceso desatendido)";
@@ -62,15 +64,30 @@ pub fn installed_exe() -> PathBuf {
     install_dir().join(INSTALLED_EXE_NAME)
 }
 
-/// `C:\ProgramData\AgentDesk`: datos del servicio (identidad con ACL solo SYSTEM/Administradores).
+/// Carpeta de datos del servicio (identidad con ACL restringida).
 pub fn data_dir() -> PathBuf {
-    env_dir("ProgramData", r"C:\ProgramData").join("AgentDesk")
+    #[cfg(windows)]
+    {
+        env_dir("ProgramData", r"C:\ProgramData").join("AgentDesk")
+    }
+    #[cfg(unix)]
+    {
+        unix_ipc::data_dir()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        crate::config::app_data_dir()
+    }
 }
 
-/// Identidad del equipo que usa el servicio (DPAPI de SYSTEM). La UI no la lee: le pide el ID
-/// y la contraseña al servicio por el pipe, así hay un solo ID por equipo.
+/// Identidad del equipo que usa el servicio. La UI no la lee: le pide el ID
+/// y la contraseña al servicio por el pipe/socket, así hay un solo ID por equipo.
 pub fn service_identity_path() -> PathBuf {
-    data_dir().join("device_identity.dpapi")
+    #[cfg(windows)]
+    let name = "device_identity.dpapi";
+    #[cfg(not(windows))]
+    let name = "device_identity.key";
+    data_dir().join(name)
 }
 
 pub fn service_config_path() -> PathBuf {
@@ -153,9 +170,14 @@ pub fn pipe_call(req: &PipeRequest) -> Result<PipeStatus, String> {
     Err(last_err)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub fn pipe_call(req: &PipeRequest) -> Result<PipeStatus, String> {
+    unix_ipc::pipe_call(req)
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn pipe_call(_req: &PipeRequest) -> Result<PipeStatus, String> {
-    Err("solo Windows".into())
+    Err("no soportado".into())
 }
 
 /// El servicio está instalado en este equipo (aunque esté detenido).
@@ -169,14 +191,19 @@ pub fn service_installed() -> bool {
     mgr.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS).is_ok()
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub fn service_installed() -> bool {
+    unix_ipc::service_installed()
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn service_installed() -> bool {
     false
 }
 
 /// La UI no debe abrir su propio host: el servicio es el host del equipo.
 pub fn ui_should_use_service() -> bool {
-    cfg!(windows) && !in_service() && service_installed()
+    (cfg!(windows) || cfg!(unix)) && !in_service() && service_installed()
 }
 
 /// Sesión entrante: en el servicio se delega al ayudante en el escritorio del usuario; en la
@@ -268,5 +295,5 @@ pub fn service_installed_cached() -> bool {
 /// Instalar en este equipo (Ajustes y doble clic del setup). Se puede apagar con
 /// AGENTDESK_INSTALLER=0.
 pub fn installer_enabled() -> bool {
-    !std::env::var("AGENTDESK_INSTALLER").is_ok_and(|v| v == "0")
+    cfg!(windows) && !std::env::var("AGENTDESK_INSTALLER").is_ok_and(|v| v == "0")
 }

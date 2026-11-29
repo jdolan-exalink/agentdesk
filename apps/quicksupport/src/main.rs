@@ -76,20 +76,50 @@ const DARK: Palette = Palette {
     active: 0x16233F,
 };
 
+pub(crate) fn app_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("AgentDesk")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Library")
+            .join("Application Support")
+            .join("AgentDesk")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join(".config")
+            })
+            .join("agentdesk")
+    }
+}
+
 fn load_default_server_and_theme() -> (String, bool) {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        let p = PathBuf::from(local).join("AgentDesk").join("desktop_config.json");
-        if let Ok(raw) = std::fs::read_to_string(p) {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) {
-                let url = v
-                    .get("server_url")
-                    .and_then(|x| x.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("https://agentdesk.dolan.com.ar")
-                    .to_string();
-                return (url, false);
-            }
+    let p = app_data_dir().join("desktop_config.json");
+    if let Ok(raw) = std::fs::read_to_string(p) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')) {
+            let url = v
+                .get("server_url")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("https://agentdesk.dolan.com.ar")
+                .to_string();
+            return (url, false);
         }
     }
     ("https://agentdesk.dolan.com.ar".into(), false)
@@ -1204,10 +1234,7 @@ struct SavedWindowBounds {
 }
 
 fn qs_bounds_path() -> PathBuf {
-    let base = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir());
-    base.join("AgentDesk").join("quicksupport_window.json")
+    app_data_dir().join("quicksupport_window.json")
 }
 
 fn restore_qs_window_bounds() -> WindowBounds {

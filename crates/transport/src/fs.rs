@@ -904,9 +904,69 @@ pub fn list_drives() -> Vec<FsDrive> {
     out
 }
 
+#[cfg(unix)]
+fn statvfs_bytes(path: &str) -> (u64, u64) {
+    let Ok(c) = std::ffi::CString::new(path) else {
+        return (0, 0);
+    };
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0 {
+        let block = if st.f_frsize > 0 {
+            st.f_frsize as u64
+        } else {
+            st.f_bsize as u64
+        };
+        let total = (st.f_blocks as u64).saturating_mul(block);
+        let free = (st.f_bavail as u64).saturating_mul(block);
+        (total, free)
+    } else {
+        (0, 0)
+    }
+}
+
 #[cfg(not(windows))]
 pub fn list_drives() -> Vec<FsDrive> {
-    vec![FsDrive { path: "/".into(), label: "/".into(), total_bytes: 0, free_bytes: 0, kind: "fixed".into() }]
+    #[cfg(unix)]
+    {
+        let (total, free) = statvfs_bytes("/");
+        let root_label = if cfg!(target_os = "macos") {
+            "Macintosh HD"
+        } else {
+            "/"
+        };
+        let mut out = vec![FsDrive {
+            path: "/".into(),
+            label: root_label.into(),
+            total_bytes: total,
+            free_bytes: free,
+            kind: "fixed".into(),
+        }];
+        #[cfg(target_os = "macos")]
+        if let Ok(rd) = std::fs::read_dir("/Volumes") {
+            for e in rd.flatten() {
+                let Ok(ft) = e.file_type() else { continue };
+                if ft.is_symlink() || !ft.is_dir() {
+                    continue;
+                }
+                let p = e.path();
+                let path_str = p.to_string_lossy().into_owned();
+                let label = e.file_name().to_string_lossy().into_owned();
+                let (vt, vf) = statvfs_bytes(&path_str);
+                out.push(FsDrive {
+                    path: path_str,
+                    label,
+                    total_bytes: vt,
+                    free_bytes: vf,
+                    kind: "removable".into(),
+                });
+            }
+        }
+        out
+    }
+    #[cfg(not(unix))]
+    {
+        vec![FsDrive { path: "/".into(), label: "/".into(), total_bytes: 0, free_bytes: 0, kind: "fixed".into() }]
+    }
 }
 
 /// Tamaño legible ("1,2 MB").

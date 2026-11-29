@@ -540,6 +540,146 @@ mod win_audio {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod mac_audio {
+    use super::*;
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    extern "C" {
+        fn ad_mac_audio_player_create(sample_rate: u32, channels: u16) -> *mut c_void;
+        fn ad_mac_audio_player_push(player: *mut c_void, samples: *const i16, sample_count: usize) -> bool;
+        fn ad_mac_audio_player_destroy(player: *mut c_void);
+
+        fn ad_mac_mic_create(sample_rate: u32, channels: u16) -> *mut c_void;
+        fn ad_mac_mic_read(mic: *mut c_void, dst: *mut i16, max_samples: usize, timeout_ms: u32) -> usize;
+        fn ad_mac_mic_destroy(mic: *mut c_void);
+
+        fn ad_mac_sys_audio_create(sample_rate: u32, channels: u16) -> *mut c_void;
+        fn ad_mac_sys_audio_read(cap: *mut c_void, dst: *mut i16, max_samples: usize, timeout_ms: u32) -> usize;
+        fn ad_mac_sys_audio_destroy(cap: *mut c_void);
+    }
+
+    struct RawGuard {
+        ptr: *mut c_void,
+        destroy: unsafe extern "C" fn(*mut c_void),
+    }
+
+    impl Drop for RawGuard {
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                unsafe { (self.destroy)(self.ptr) };
+                self.ptr = std::ptr::null_mut();
+            }
+        }
+    }
+
+    pub fn spawn_capture(
+        stop_rx: watch::Receiver<bool>,
+        enabled: Arc<AtomicBool>,
+        audio_tx: mpsc::Sender<DataPacket>,
+        mic: bool,
+    ) {
+        let rate = if mic { VOICE_SAMPLE_RATE } else { TARGET_SAMPLE_RATE };
+        let seq_flag = if mic { VOICE_SEQ_FLAG } else { 0 };
+        let chunk_samples = (rate as usize / 50) * 2; // 20 ms stereo
+        std::thread::spawn(move || {
+            let mut seq = 0u64;
+            let mut buf = vec![0i16; chunk_samples];
+            while !*stop_rx.borrow() {
+                if !enabled.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(80));
+                    continue;
+                }
+                let raw = unsafe {
+                    if mic {
+                        ad_mac_mic_create(rate, 2)
+                    } else {
+                        ad_mac_sys_audio_create(rate, 2)
+                    }
+                };
+                if raw.is_null() {
+                    std::thread::sleep(Duration::from_millis(750));
+                    continue;
+                }
+                let _guard = RawGuard {
+                    ptr: raw,
+                    destroy: if mic {
+                        ad_mac_mic_destroy
+                    } else {
+                        ad_mac_sys_audio_destroy
+                    },
+                };
+                while !*stop_rx.borrow() && enabled.load(Ordering::Relaxed) {
+                    let n = unsafe {
+                        if mic {
+                            ad_mac_mic_read(raw, buf.as_mut_ptr(), buf.len(), 50)
+                        } else {
+                            ad_mac_sys_audio_read(raw, buf.as_mut_ptr(), buf.len(), 50)
+                        }
+                    };
+                    if n >= 16 && !is_silence(&buf[..n]) {
+                        let payload = encode_ima_adpcm_stereo_i16(&buf[..n]);
+                        seq += 1;
+                        let pkt = DataPacket::Audio(AudioPacket {
+                            seq: seq | seq_flag,
+                            sample_rate: rate,
+                            channels: 2,
+                            codec: AudioCodec::ImaAdpcm,
+                            payload,
+                        });
+                        let _ = audio_tx.try_send(pkt);
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn spawn_player_thread(
+        muted: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+        rx: std::sync::mpsc::Receiver<AudioPacket>,
+    ) {
+        std::thread::spawn(move || {
+            let mut player: Option<RawGuard> = None;
+            let mut cur_rate = 0u32;
+            while !stopped.load(Ordering::Relaxed) {
+                match rx.recv_timeout(Duration::from_millis(80)) {
+                    Ok(pkt) => {
+                        if muted.load(Ordering::Relaxed) || pkt.sample_rate == 0 {
+                            continue;
+                        }
+                        if cur_rate != pkt.sample_rate || player.is_none() {
+                            player = None;
+                            let raw = unsafe { ad_mac_audio_player_create(pkt.sample_rate, 2) };
+                            if raw.is_null() {
+                                continue;
+                            }
+                            cur_rate = pkt.sample_rate;
+                            player = Some(RawGuard {
+                                ptr: raw,
+                                destroy: ad_mac_audio_player_destroy,
+                            });
+                        }
+                        let pcm = match pkt.codec {
+                            AudioCodec::ImaAdpcm => decode_ima_adpcm_stereo_i16(&pkt.payload),
+                        };
+                        if !pcm.is_empty() {
+                            if let Some(ref g) = player {
+                                unsafe {
+                                    ad_mac_audio_player_push(g.ptr, pcm.as_ptr(), pcm.len());
+                                }
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+    }
+}
+
 pub fn spawn_audio_capture_worker(
     stop_rx: watch::Receiver<bool>,
     enabled: Arc<AtomicBool>,
@@ -548,7 +688,10 @@ pub fn spawn_audio_capture_worker(
     #[cfg(windows)]
     win_audio::spawn_capture(stop_rx, enabled, audio_tx, false);
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    mac_audio::spawn_capture(stop_rx, enabled, audio_tx, false);
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (stop_rx, enabled, audio_tx);
     }
@@ -564,7 +707,10 @@ pub fn spawn_voice_capture_worker(
     #[cfg(windows)]
     win_audio::spawn_capture(stop_rx, enabled, audio_tx, true);
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    mac_audio::spawn_capture(stop_rx, enabled, audio_tx, true);
+
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (stop_rx, enabled, audio_tx);
     }
@@ -584,7 +730,9 @@ impl AudioPlayer {
 
         #[cfg(windows)]
         win_audio::spawn_player_thread(muted.clone(), stopped.clone(), rx);
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        mac_audio::spawn_player_thread(muted.clone(), stopped.clone(), rx);
+        #[cfg(not(any(windows, target_os = "macos")))]
         let _ = rx;
 
         Self { tx, muted, stopped }
