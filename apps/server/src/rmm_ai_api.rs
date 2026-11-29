@@ -1708,6 +1708,7 @@ pub async fn ai_chat(
     let mut cfg = load_org_ai_config(&state.pool, auth.user.organization_id).await?;
     let diag_kind = match req.diagnostic_kind.as_deref().map(str::trim) {
         Some("logs") => "logs".to_string(),
+        Some("health") => "health".to_string(),
         _ => "all".to_string(),
     };
     let mut diag_snapshot = None;
@@ -1812,7 +1813,7 @@ pub async fn ai_chat(
         if req.include_diagnostics {
             let kind = diag_kind.clone();
             // Juntar logs en Windows puede tardar (Visor de eventos): más margen.
-            let timeout = if kind == "logs" { 55 } else { 18 };
+            let timeout = if kind == "logs" || kind == "health" { 55 } else { 18 };
             if let Ok(val) = dispatch_agent_rpc(&state, auth.user.organization_id, did, timeout, |rid| {
                 ServerToAgentMessage::RunDiagnostic {
                     request_id: rid,
@@ -1842,6 +1843,24 @@ pub async fn ai_chat(
     }
 
     let mut context_sections = Vec::new();
+    // Guía por tipo de equipo (Windows / Linux) y formato de respuesta.
+    if let Some(did) = req.device_id {
+        if let Ok(Some(r)) = sqlx::query("SELECT os_name, kind, hostname FROM devices WHERE id = $1 AND organization_id = $2")
+            .bind(did)
+            .bind(auth.user.organization_id)
+            .fetch_optional(&state.pool)
+            .await
+        {
+            let family = crate::ai_context::family_of(&r.get::<String, _>("os_name"), &r.get::<String, _>("kind"));
+            let guide = crate::ai_context::context_for(&state.pool, auth.user.organization_id, family).await;
+            context_sections.push(format!(
+                "=== EQUIPO: {} ({}) ===\n{guide}",
+                r.get::<String, _>("hostname"),
+                r.get::<String, _>("os_name")
+            ));
+        }
+    }
+    context_sections.push(format!("=== FORMATO DE RESPUESTA ===\n{}", crate::ai_context::RESPONSE_FORMAT));
     if let Some(ticket) = ticket_context {
         context_sections.push(format!("=== CONTEXTO DEL TICKET ===\n{ticket}"));
     }
@@ -1849,7 +1868,11 @@ pub async fn ai_chat(
         .as_ref()
         .map(|d| serde_json::to_string_pretty(d).unwrap_or_default())
     {
-        if diag_kind == "logs" {
+        if diag_kind == "health" {
+            context_sections.push(format!(
+                "=== SALUD DEL EQUIPO (CPU, RAM, discos, red, top 10 apps y servicios, errores de 24 h) ===\n{diagnostics}"
+            ));
+        } else if diag_kind == "logs" {
             context_sections.push(format!(
                 "=== LOGS DEL EQUIPO (errores y advertencias recientes, agrupados) ===
 {diagnostics}"

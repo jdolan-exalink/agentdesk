@@ -1,4 +1,5 @@
 pub mod agent_dist;
+pub mod ai_context;
 pub mod api;
 pub mod auth;
 pub mod automation_ai;
@@ -111,6 +112,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/ai/settings", get(rmm_ai_api::get_ai_settings).put(rmm_ai_api::update_ai_settings))
         .route("/api/v1/ai/models", get(rmm_ai_api::list_ai_models))
         .route("/api/v1/ai/usage", get(rmm_ai_api::get_ai_usage))
+        .route("/api/v1/ai/contexts", get(ai_context::get_contexts).put(ai_context::put_contexts))
         .route("/api/v1/ai/insights", get(insights::get_insights))
         .route("/api/v1/ai/insights/summary", post(insights::insights_summary))
         .route("/api/v1/ai/health-check", post(insights::health_check))

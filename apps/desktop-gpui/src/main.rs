@@ -1,10 +1,13 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod ai_config;
+mod ai_context_ui;
 mod ai_copilot;
 mod config;
 mod file_browser;
 mod host;
+mod health_view;
+mod md;
 mod insights_ui;
 mod pages;
 mod session_panel;
@@ -574,6 +577,10 @@ pub struct Client {
     /// Popup de configuración IA abierto y desplegable activo dentro de él.
     pub ai_cfg_open: bool,
     pub ai_cfg_drop: Option<&'static str>,
+    pub ai_ctx_open: bool,
+    pub ai_ctx_family: &'static str,
+    pub ai_ctx: crate::ai_context_ui::AiContexts,
+    pub ai_ctx_input: Option<Entity<gpui_kit::component::input::TextareaState>>,
     /// Desplegable abierto en el panel de chat IA ("model" | "device").
     pub ai_chat_drop: Option<&'static str>,
     pub ai_usage: Option<crate::ai_config::AiUsageInfo>,
@@ -842,6 +849,10 @@ impl Client {
             ai_chat_model_picker_open: false,
             ai_cfg_open: false,
             ai_cfg_drop: None,
+            ai_ctx_open: false,
+            ai_ctx_family: "windows",
+            ai_ctx: Default::default(),
+            ai_ctx_input: None,
             ai_chat_drop: None,
             ai_usage: None,
             ai_insights: None,
@@ -4460,6 +4471,32 @@ impl Client {
         self.send_ai_chat(prompt, None, cx);
     }
 
+    /// Abre el chat de IA (copiloto) en su propia ventana, con el historial al costado.
+    pub fn open_ai_window(&mut self, cx: &mut Context<Self>) {
+        let Some(auth) = &self.auth else { return };
+        let dev = self.ai_device_idx.checked_sub(1).and_then(|i| self.devices.get(i)).cloned();
+        let (target, label, linux, did) = match &dev {
+            Some(d) => (
+                crate::ai_copilot::CopilotTarget::Device(d.id),
+                format!("{} ({})", d.hostname, d.public_code),
+                crate::os_icons::os_family(&d.os_name) != crate::os_icons::OsFamily::Windows || d.kind == "server",
+                Some(d.id),
+            ),
+            None => (crate::ai_copilot::CopilotTarget::General, "Consultas generales".to_string(), false, None),
+        };
+        crate::ai_copilot::open_copilot_window(
+            self.base_url(cx),
+            Some(auth.token.clone()),
+            target,
+            label,
+            linux,
+            self.dark,
+            self.ai_chat_session_id,
+            did,
+            cx,
+        );
+    }
+
     /// Pide a la IA que lea los logs del equipo (errores, servicios caídos,
     /// eventos críticos) y explique los problemas con su solución.
     pub fn analyze_logs_with_ai(&mut self, device_id: Uuid, cx: &mut Context<Self>) {
@@ -4534,7 +4571,8 @@ impl Client {
                             chat_session_id,
                             model: if active_model.is_empty() { None } else { Some(active_model) },
                             reasoning_effort: if active_effort.is_empty() { None } else { Some(active_effort) },
-                            diagnostic_kind: diagnostic_kind.map(str::to_string),
+                            // Con equipo: diagnóstico de salud (medidores) salvo que se pida otro.
+                            diagnostic_kind: diagnostic_kind.or(if include_diagnostics { Some("health") } else { None }).map(str::to_string),
                         })
                         .send()
                         .map_err(|e| e.to_string())?;
@@ -4788,6 +4826,10 @@ impl Client {
                             .gap_1()
                             .when(connected, |d| {
                                 d.child(
+                                    crate::ui::icon_btn_sm("ai-detach", IconName::ExternalLink, "Abrir el chat en una ventana (con historial)", false, p)
+                                        .on_click(cx.listener(|this, _, _, cx| this.open_ai_window(cx))),
+                                )
+                                .child(
                                     subtle_button("+ Nueva sesión", "ai-new-sess", p)
                                         .id("ai-new-sess")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -4922,7 +4964,13 @@ impl Client {
                                         .text_color(rgb(p.muted))
                                         .child(format!("{} ({})", m.model_used, m.reasoning_effort)),
                                 )
-                                .child(div().text_sm().child(m.reply))
+                                .child(crate::md::render(
+                                    &match m.reply.find("```agentdesk-actions") {
+                                        Some(i) => m.reply[..i].trim_end().to_string(),
+                                        None => m.reply.clone(),
+                                    },
+                                    p,
+                                ))
                         }))
                         .when(self.ai_busy, |d2| {
                             d2.child(div().text_xs().text_color(rgb(p.accent)).child("Consultando con IA…"))

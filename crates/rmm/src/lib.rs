@@ -1,3 +1,5 @@
+mod health;
+pub use health::collect_health;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::process::Command;

@@ -399,6 +399,7 @@ impl Client {
             _ => None,
         };
 
+        let ctx_editor = self.render_ai_context_editor(p, cx);
         let body = div()
             .id("aicfg-body")
             .flex()
@@ -484,6 +485,7 @@ impl Client {
                 d.child(div().flex().flex_col().gap(px(5.)).child(field_label("Uso de la cuenta ChatGPT", p)).child(u))
             })
             .when_some(list, |d, l| d.child(l))
+            .when(prov != "disabled", |d| d.child(div().h(px(1.)).bg(rgb(p.border))).child(ctx_editor))
             .when(!self.ai_status.is_empty(), |d| {
                 d.child(div().text_xs().text_color(rgb(p.faint)).child(self.ai_status.clone()))
             });
