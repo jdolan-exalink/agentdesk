@@ -4,6 +4,12 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.4 — 2026-11-29
+- Este equipo aparece en Mis Dispositivos marcado como «Este equipo»: lo podés guardar en tu cuenta con un alias, fijarle contraseña y moverlo a un grupo.
+- SSH con varios usuarios: los usuarios que usás en cada servidor Linux quedan guardados y se eligen con un clic.
+- Podés recordar la contraseña de cada usuario Linux: se guarda cifrada en el servidor de AgentDesk, solo para vos, y la próxima vez entra directo.
+- Arreglado: el diálogo de SSH ya no queda abierto (ni vuelve a aparecer) después de abrir la terminal.
+
 ## 0.2.3 — 2026-11-29
 - Arreglado: al conectarte a otro equipo ya no aparece "Ya tenés una conexión abierta con…" de una conexión anterior (la reconexión automática seguía intentando aunque ya estuvieras conectado).
 - Diagnóstico completo con medidores: el copiloto muestra CPU, RAM, disco y red en tarjetas, las 10 apps y los 10 servicios que más consumen, y los errores críticos de las últimas 24 h; la IA explica qué está mal debajo.
