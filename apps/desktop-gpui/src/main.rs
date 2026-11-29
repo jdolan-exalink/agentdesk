@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod ai_config;
+mod ai_copilot;
 mod config;
 mod file_browser;
 mod host;
@@ -6789,6 +6790,10 @@ fn main() {
 
     if std::env::args().any(|a| a == "--fs-demo") {
         file_browser::run_demo(|cx| apply_theme(cx, ThemeMode::Dark));
+        return;
+    }
+    if std::env::args().any(|a| a == "--copilot-demo") {
+        ai_copilot::run_copilot_demo(std::env::args().any(|a| a == "--linux"));
         return;
     }
     if std::env::args().any(|a| a == "--panel-demo") {

@@ -188,6 +188,8 @@ pub struct RemoteSession {
     side_panel: SidePanel,
     confirm_reboot: bool,
     users_popup: bool,
+    /// Copiloto IA flotante (se crea la primera vez que se abre).
+    copilot: Option<Entity<crate::ai_copilot::Copilot>>,
     ai_summary_open: bool,
     ai_summary_busy: bool,
     ai_summary_text: String,
@@ -830,6 +832,7 @@ impl RemoteSession {
             side_panel: initial_side,
             confirm_reboot: false,
             users_popup: initial_users,
+            copilot: None,
             ai_summary_open: false,
             ai_summary_busy: false,
             ai_summary_text: String::new(),
@@ -1847,6 +1850,31 @@ impl Render for RemoteSession {
             .when(self.ai_summary_open, |this| {
                 this.child(self.render_ai_summary_popover(p, cx))
             })
+            .when_some(self.copilot.clone(), |this, c| this.child(c))
+    }
+}
+
+impl RemoteSession {
+    /// Abre o cierra el copiloto IA flotante de esta sesión.
+    fn toggle_copilot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(c) = &self.copilot {
+            c.update(cx, |c, cx| c.toggle(cx));
+            cx.notify();
+            return;
+        }
+        let target = match &self.target {
+            Some(ReconnectTarget::Managed { device_id, .. }) => crate::ai_copilot::CopilotTarget::Device(*device_id),
+            Some(ReconnectTarget::Direct { connection_id, .. }) => {
+                crate::ai_copilot::CopilotTarget::ConnectionId(connection_id.clone())
+            }
+            None => crate::ai_copilot::CopilotTarget::ConnectionId(String::new()),
+        };
+        let (server, token, label, dark) =
+            (self.server_url.clone(), self.auth_token.clone(), self.label.to_string(), self.dark);
+        self.copilot = Some(cx.new(|cx| {
+            crate::ai_copilot::Copilot::new(server, token, target, label, false, dark, window, cx)
+        }));
+        cx.notify();
     }
 }
 
@@ -3085,13 +3113,18 @@ impl RemoteSession {
             )
             .child(vsep(p))
             .child(
-                icon_btn("tb-ai", IconName::Sparkles, "Resumen de sesión con IA", self.ai_summary_open, p).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.ui.pop = None;
-                        this.ai_summary_open = !this.ai_summary_open;
-                        cx.notify();
-                    }),
-                ),
+                icon_btn(
+                    "tb-ai",
+                    IconName::Bot,
+                    "Copiloto IA: pregunta, mira la pantalla y ejecuta en este equipo",
+                    self.copilot.as_ref().is_some_and(|c| c.read(cx).visible),
+                    p,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.ui.pop = None;
+                    this.ai_summary_open = false;
+                    this.toggle_copilot(window, cx);
+                })),
             )
             .child(
                 pop_btn("tb-more", IconName::Ellipsis, "Más: bloquear, reiniciar, imprimir, captura", "more").on_click(

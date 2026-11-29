@@ -819,7 +819,7 @@ fn usage_bar(id: &'static str, label: String, w: &UsageWindow, p: Palette) -> St
 }
 
 #[cfg(windows)]
-fn trigger_voice_typing() {
+pub(crate) fn trigger_voice_typing() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_LWIN,
     };
@@ -847,7 +847,7 @@ fn trigger_voice_typing() {
 }
 
 #[cfg(not(windows))]
-fn trigger_voice_typing() {}
+pub(crate) fn trigger_voice_typing() {}
 
 impl Client {
     pub fn load_ai_usage(&mut self, cx: &mut Context<Self>) {
