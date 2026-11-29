@@ -3802,7 +3802,7 @@ impl Client {
                             })))
                     },
                 ))
-                .child(self.render_unattended_install(p, cx)),
+                .when(crate::winsvc::installer_enabled(), |d| d.child(self.render_unattended_install(p, cx))),
             "network" => workspace_panel("Red y Servidor AgentDesk", p)
                 .child(div().text_xs().text_color(rgb(p.muted)).child("Dirección URL del servidor central (LAN, WAN o Localhost)."))
                 .child(Input::new(&self.server_url).w(px(460.)))

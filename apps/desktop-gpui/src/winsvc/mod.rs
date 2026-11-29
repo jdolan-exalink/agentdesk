@@ -262,3 +262,9 @@ pub fn service_installed_cached() -> bool {
     *g = Some((std::time::Instant::now(), v));
     v
 }
+
+/// El instalador todavía está en prueba: el botón de Ajustes y el doble clic en
+/// AgentDesk-Setup.exe solo aparecen con AGENTDESK_INSTALLER=1 (o si ya está instalado).
+pub fn installer_enabled() -> bool {
+    std::env::var("AGENTDESK_INSTALLER").is_ok_and(|v| v == "1") || service_installed_cached()
+}

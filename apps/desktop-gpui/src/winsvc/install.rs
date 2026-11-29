@@ -580,7 +580,7 @@ fn do_uninstall() -> Result<(), String> {
 pub fn setup_double_click() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_YESNO};
     let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 || running_installed() {
+    if args.len() > 1 || running_installed() || !super::installer_enabled() {
         return false;
     }
     let name = std::env::current_exe()
