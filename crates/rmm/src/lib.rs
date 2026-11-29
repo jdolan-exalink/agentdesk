@@ -83,21 +83,99 @@ pub fn redact_sensitive_text(input: &str) -> String {
     out
 }
 
+pub mod tasks;
+
+fn exec_error(msg: String, t0: Instant) -> CommandExecResult {
+    CommandExecResult { ok: false, exit_code: -1, stdout: String::new(), stderr: msg, duration_ms: t0.elapsed().as_millis() as u64 }
+}
+
+/// Lee una tubería en un hilo aparte (si no, un programa que escribe mucho se
+/// queda bloqueado esperando que alguien la vacíe).
+fn drain<R: std::io::Read + Send + 'static>(r: Option<R>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = r {
+            let mut chunk = [0u8; 8192];
+            while let Ok(n) = r.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                // Guardar un poco más del límite; el resto se descarta pero se sigue leyendo.
+                if buf.len() < MAX_OUTPUT_BYTES * 2 {
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+        }
+        let _ = tx.send(buf);
+    });
+    rx
+}
+
+fn run_child(mut cmd: Command, timeout_secs: u64, env: &[(String, String)], t0: Instant) -> CommandExecResult {
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return exec_error(format!("spawn error: {e}"), t0),
+    };
+    let out_rx = drain(child.stdout.take());
+    let err_rx = drain(child.stderr.take());
+    let collect = |rx: &std::sync::mpsc::Receiver<Vec<u8>>, wait: Duration| {
+        truncate_output(String::from_utf8_lossy(&rx.recv_timeout(wait).unwrap_or_default()).into_owned())
+    };
+
+    // Scripts largos (instalar o actualizar programas): hasta 1 h.
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 3600));
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // Un nieto (p. ej. un instalador) puede dejar la tubería abierta: no esperar para siempre.
+                let stdout = collect(&out_rx, Duration::from_secs(5));
+                let stderr = collect(&err_rx, Duration::from_secs(2));
+                return CommandExecResult {
+                    ok: status.success(),
+                    exit_code: status.code().unwrap_or(-1),
+                    stdout,
+                    stderr,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                };
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let stdout = collect(&out_rx, Duration::from_secs(2));
+                    let mut stderr = collect(&err_rx, Duration::from_secs(1));
+                    if !stderr.is_empty() {
+                        stderr.push('\n');
+                    }
+                    stderr.push_str(&format!("command timed out after {timeout_secs}s"));
+                    return CommandExecResult { ok: false, exit_code: -2, stdout, stderr, duration_ms: t0.elapsed().as_millis() as u64 };
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return exec_error(format!("try_wait error: {e}"), t0),
+        }
+    }
+}
+
 pub fn execute_shell_command(shell: &str, command: &str, timeout_secs: u64) -> CommandExecResult {
     let t0 = Instant::now();
     let trimmed = command.trim();
     if trimmed.is_empty() {
-        return CommandExecResult {
-            ok: false,
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: "empty command".into(),
-            duration_ms: 0,
-        };
+        return exec_error("empty command".into(), t0);
     }
 
     #[cfg(windows)]
-    let mut cmd = if shell.eq_ignore_ascii_case("cmd") {
+    let cmd = if shell.eq_ignore_ascii_case("cmd") {
         let mut c = Command::new("cmd.exe");
         c.args(["/C", trimmed]);
         c
@@ -108,83 +186,79 @@ pub fn execute_shell_command(shell: &str, command: &str, timeout_secs: u64) -> C
     };
 
     #[cfg(not(windows))]
-    let mut cmd = {
+    let cmd = {
         let bash = shell.eq_ignore_ascii_case("bash") && std::path::Path::new("/bin/bash").exists();
         let mut c = Command::new(if bash { "/bin/bash" } else { "sh" });
         c.args(["-c", trimmed]);
         c
     };
 
-    #[cfg(windows)]
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    run_child(cmd, timeout_secs, &[], t0)
+}
 
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            return CommandExecResult {
-                ok: false,
-                exit_code: -1,
-                stdout: String::new(),
-                stderr: format!("spawn error: {e}"),
-                duration_ms: t0.elapsed().as_millis() as u64,
-            };
+/// Ejecuta un script largo desde un archivo temporal (sin el límite de la línea de
+/// comandos de Windows), con variables de entorno extra. Lo borra al terminar.
+pub fn execute_script_file(shell: &str, body: &str, timeout_secs: u64, env: &[(String, String)]) -> CommandExecResult {
+    let t0 = Instant::now();
+    if body.trim().is_empty() {
+        return exec_error("empty script".into(), t0);
+    }
+    let ext = match shell.to_ascii_lowercase().as_str() {
+        "cmd" => "cmd",
+        "bash" => "sh",
+        _ => "ps1",
+    };
+    let nonce: u64 = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+        as u64)
+        ^ (std::process::id() as u64) << 32;
+    let path = std::env::temp_dir().join(format!("agentdesk-task-{nonce:x}.{ext}"));
+    let mut bytes: Vec<u8> = Vec::new();
+    match ext {
+        // PowerShell 5.1 lee los .ps1 sin BOM como ANSI: con BOM se respetan los acentos.
+        "ps1" => {
+            bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            // La salida también en UTF-8 (por defecto sale en la página de códigos OEM).
+            bytes.extend_from_slice(
+                b"try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}\r\n",
+            );
+            bytes.extend_from_slice(body.as_bytes());
+        }
+        "cmd" => {
+            bytes.extend_from_slice(b"@chcp 65001 >nul\r\n");
+            bytes.extend_from_slice(body.replace("\r\n", "\n").replace('\n', "\r\n").as_bytes());
+        }
+        _ => bytes.extend_from_slice(body.replace("\r\n", "\n").as_bytes()),
+    }
+    if let Err(e) = std::fs::write(&path, &bytes) {
+        return exec_error(format!("no se pudo escribir el script temporal: {e}"), t0);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+    }
+    let p = path.to_string_lossy().to_string();
+    let cmd = match ext {
+        "cmd" => {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/C", &p]);
+            c
+        }
+        "sh" => {
+            let bash = std::path::Path::new("/bin/bash").exists();
+            let mut c = Command::new(if bash { "/bin/bash" } else { "sh" });
+            c.arg(&p);
+            c
+        }
+        _ => {
+            let mut c = Command::new("powershell.exe");
+            c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", &p]);
+            c
         }
     };
-
-    // Scripts largos (instalar o actualizar programas): hasta 1 h.
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(1, 3600));
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                let output = match child.wait_with_output() {
-                    Ok(o) => o,
-                    Err(e) => {
-                        return CommandExecResult {
-                            ok: false,
-                            exit_code: -1,
-                            stdout: String::new(),
-                            stderr: format!("wait output error: {e}"),
-                            duration_ms: t0.elapsed().as_millis() as u64,
-                        };
-                    }
-                };
-                let code = output.status.code().unwrap_or(-1);
-                return CommandExecResult {
-                    ok: output.status.success(),
-                    exit_code: code,
-                    stdout: truncate_output(String::from_utf8_lossy(&output.stdout).into_owned()),
-                    stderr: truncate_output(String::from_utf8_lossy(&output.stderr).into_owned()),
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                };
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return CommandExecResult {
-                        ok: false,
-                        exit_code: -2,
-                        stdout: String::new(),
-                        stderr: format!("command timed out after {timeout_secs}s"),
-                        duration_ms: t0.elapsed().as_millis() as u64,
-                    };
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                return CommandExecResult {
-                    ok: false,
-                    exit_code: -1,
-                    stdout: String::new(),
-                    stderr: format!("try_wait error: {e}"),
-                    duration_ms: t0.elapsed().as_millis() as u64,
-                };
-            }
-        }
-    }
+    let res = run_child(cmd, timeout_secs, env, t0);
+    let _ = std::fs::remove_file(&path);
+    res
 }
 
 fn run_ps_json(script: &str) -> serde_json::Value {

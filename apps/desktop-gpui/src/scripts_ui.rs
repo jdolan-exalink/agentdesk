@@ -162,6 +162,7 @@ impl Client {
             shell: self.script_shell.to_string(),
             body: self.script_body_in.read(cx).value().to_string(),
             timeout_secs: Some(900),
+            ..Default::default()
         };
         if req.name.is_empty() || req.body.trim().is_empty() {
             self.script_status = "Poné un nombre y el contenido del script.".into();
@@ -317,6 +318,7 @@ impl Client {
             group_id,
             schedule_at,
             every_minutes,
+            ..Default::default()
         };
         let base = self.base_url(cx);
         let tok = auth.token.clone();

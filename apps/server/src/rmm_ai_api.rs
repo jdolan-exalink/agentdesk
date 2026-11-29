@@ -3200,6 +3200,7 @@ pub async fn assign_device(
         accent_color: dev_row.get("accent_color"),
         mac_addresses: dev_row.try_get("mac_addresses").unwrap_or_default(),
         lan_ips: dev_row.try_get("lan_ips").unwrap_or_default(),
+        task_policy: dev_row.try_get("task_policy").ok().flatten(),
     };
 
     record_audit(

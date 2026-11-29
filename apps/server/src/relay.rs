@@ -81,6 +81,15 @@ async fn handle_agent_socket(
         format!("Equipo {public_code} en línea"),
     );
 
+    // Lo que quedó en cola para este equipo (después de que avise su política de tareas).
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            crate::scripts::on_agent_connected(&st, device_id).await;
+        });
+    }
+
     let _ = tx.send(ServerToAgentMessage::Welcome {
         device_id,
         public_code: public_code.clone(),
@@ -228,6 +237,16 @@ async fn handle_agent_socket(
                                         %detail,
                                         "peer Wake-on-LAN relay reported"
                                     );
+                                }
+                                AgentToServerMessage::TaskPolicy { policy, signers } => {
+                                    let policy = agentdesk_rmm::tasks::normalize_policy(&policy).unwrap_or("signed");
+                                    let signers: Vec<String> = signers.into_iter().take(32).collect();
+                                    let _ = sqlx::query("UPDATE devices SET task_policy = $2, task_signers = $3 WHERE id = $1")
+                                        .bind(device_id)
+                                        .bind(policy)
+                                        .bind(&signers)
+                                        .execute(&state.pool)
+                                        .await;
                                 }
                                 AgentToServerMessage::Telemetry { role, lines } => {
                                     let role: String = role.chars().take(24).collect();

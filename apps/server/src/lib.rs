@@ -8,6 +8,7 @@ pub mod relay;
 pub mod rmm_ai_api;
 pub mod scripts;
 pub mod state;
+pub mod task_templates;
 pub mod stun;
 pub mod web;
 pub mod web_icons;
@@ -118,7 +119,16 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/script-runs", get(scripts::list_runs))
         .route("/api/v1/script-runs/{id}", get(scripts::get_run))
         .route("/api/v1/script-schedules", get(scripts::list_schedules))
-        .route("/api/v1/script-schedules/{id}", delete(scripts::delete_schedule))
+        .route("/api/v1/script-schedules/{id}", patch(scripts::update_schedule).delete(scripts::delete_schedule))
+        .route("/api/v1/scripts/{id}/sign", post(scripts::sign_script))
+        .route("/api/v1/task-templates", get(scripts::list_templates))
+        .route("/api/v1/task-signers", get(scripts::list_signers).post(scripts::register_signer))
+        .route("/api/v1/task-signers/{id}/endorse", post(scripts::endorse_signer))
+        .route("/api/v1/task-signers/{id}", delete(scripts::revoke_signer))
+        .route("/api/v1/script-runs/{id}/approve", post(scripts::approve_run))
+        .route("/api/v1/script-runs/{id}/cancel", post(scripts::cancel_run))
+        .route("/api/v1/script-runs/{id}/retry", post(scripts::retry_run))
+        .route("/api/v1/alerts/{id}/remediate", post(scripts::remediate_alert))
         .route("/api/v1/ai/oauth/start", get(rmm_ai_api::ai_oauth_start))
         .route("/api/v1/ai/oauth/device/start", post(rmm_ai_api::ai_oauth_device_start))
         .route("/api/v1/ai/oauth/callback", get(rmm_ai_api::ai_oauth_callback))

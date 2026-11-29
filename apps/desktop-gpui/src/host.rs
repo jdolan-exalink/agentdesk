@@ -232,6 +232,9 @@ pub fn start_embedded_host(
 
             let (mut ws_tx, mut ws_rx) = ws_stream.split();
             let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<AgentToServerMessage>();
+            // Política de tareas automáticas (0.2.0+).
+            let task_dir: Option<std::path::PathBuf> = crate::config::DesktopConfig::config_path().parent().map(|p| p.to_path_buf());
+            let _ = ctrl_tx.send(agentdesk_rmm::tasks::policy_report(task_dir.as_deref()));
 
             let writer = tokio::spawn(async move {
                 while let Some(msg) = ctrl_rx.recv().await {
@@ -367,6 +370,21 @@ pub fn start_embedded_host(
                                         stderr: res.stderr,
                                         duration_ms: res.duration_ms,
                                     });
+                                });
+                            }
+                            ServerToAgentMessage::RunTask { request_id, payload, signature, chain, params, timeout_secs } => {
+                                let tx_rep = ctrl_tx.clone();
+                                let dir = task_dir.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let _ = tx_rep.send(agentdesk_rmm::tasks::handle_run_task(
+                                        dir.as_deref(),
+                                        request_id,
+                                        &payload,
+                                        signature.as_ref(),
+                                        &chain,
+                                        &params,
+                                        timeout_secs,
+                                    ));
                                 });
                             }
                             // Túneles SSH: solo los usa el agente de servidores Linux.

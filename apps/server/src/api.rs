@@ -361,7 +361,7 @@ pub async fn list_devices(
         "SELECT d.id, d.organization_id, d.public_code, d.ed25519_pubkey, d.hostname, d.os_name, d.os_arch,
                 d.agent_version, d.kind, d.screen_width, d.screen_height, d.private_mem_mb, d.status,
                 d.last_heartbeat_at, d.personal_password_hash, d.group_id, u.email AS owner_email,
-                d.icon_kind, d.accent_color, d.mac_addresses, d.lan_ips
+                d.icon_kind, d.accent_color, d.mac_addresses, d.lan_ips, d.task_policy
          FROM devices d
          LEFT JOIN users u ON u.id = d.owner_user_id
          LEFT JOIN device_groups g ON g.id = d.group_id AND g.organization_id = d.organization_id
@@ -414,6 +414,7 @@ pub async fn list_devices(
                     accent_color: r.get("accent_color"),
                     mac_addresses: r.get("mac_addresses"),
                     lan_ips: r.get("lan_ips"),
+                    task_policy: r.get("task_policy"),
                 }
             })
             .collect(),

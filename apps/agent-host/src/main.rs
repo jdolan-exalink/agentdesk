@@ -88,6 +88,14 @@ struct Cli {
 
     #[arg(long)]
     quality: Option<u8>,
+
+    /// Tareas automáticas en este equipo: signed (solo firmadas, por defecto) | all | off. Guarda y sale.
+    #[arg(long, value_name = "POLITICA")]
+    script_policy: Option<String>,
+
+    /// Olvida los firmantes de tareas (si se perdió la clave del admin). Guarda y sale.
+    #[arg(long, default_value_t = false)]
+    reset_task_signers: bool,
 }
 
 #[allow(dead_code)]
@@ -404,6 +412,22 @@ async fn run_agent(
         return run_benchmark(frames.max(1), cli.quality.unwrap_or(70));
     }
 
+    let task_dir = agentdesk_rmm::tasks::machine_dir();
+    if let Some(p) = cli.script_policy.as_deref() {
+        let pol = agentdesk_rmm::tasks::TaskTrust::set_policy(&task_dir, p).map_err(anyhow::Error::msg)?;
+        agentdesk_rmm::tasks::harden(&task_dir);
+        println!("Tareas automáticas: {pol} ({})", agentdesk_rmm::tasks::TaskTrust::path(&task_dir).display());
+        return Ok(());
+    }
+    if cli.reset_task_signers {
+        agentdesk_rmm::tasks::TaskTrust::reset_signers(&task_dir)?;
+        agentdesk_rmm::tasks::harden(&task_dir);
+        println!("Firmantes olvidados: el próximo firmante de la organización queda como raíz.");
+        return Ok(());
+    }
+    let _ = agentdesk_rmm::tasks::TaskTrust::load(&task_dir);
+    agentdesk_rmm::tasks::harden(&task_dir);
+
     let (server, identity, mut host_cfg_opt) = match cli.mode {
         AgentMode::Host => {
             let (mut cfg, cfg_path) = HostConfig::load();
@@ -626,6 +650,8 @@ async fn run_agent(
             Ok((ws_stream, _)) => {
                 let (mut ws_tx, mut ws_rx) = ws_stream.split();
                 let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<AgentToServerMessage>();
+                // Política de tareas automáticas de este equipo (0.2.0+).
+                let _ = ctrl_tx.send(agentdesk_rmm::tasks::policy_report(Some(&task_dir)));
 
                 let tx_task = tokio::spawn(async move {
                     while let Some(msg) = ctrl_rx.recv().await {
@@ -774,6 +800,29 @@ async fn run_agent(
                                                     stderr: res.stderr,
                                                     duration_ms: res.duration_ms,
                                                 });
+                                            });
+                                        }
+                                        ServerToAgentMessage::RunTask {
+                                            request_id,
+                                            payload,
+                                            signature,
+                                            chain,
+                                            params,
+                                            timeout_secs,
+                                        } => {
+                                            let tx_rep = ctrl_tx.clone();
+                                            let dir = task_dir.clone();
+                                            tokio::task::spawn_blocking(move || {
+                                                tracing::info!(%request_id, task = %payload.name, "tarea automática");
+                                                let _ = tx_rep.send(agentdesk_rmm::tasks::handle_run_task(
+                                                    Some(&dir),
+                                                    request_id,
+                                                    &payload,
+                                                    signature.as_ref(),
+                                                    &chain,
+                                                    &params,
+                                                    timeout_secs,
+                                                ));
                                             });
                                         }
                                         // Túneles SSH: solo los usa el agente de servidores Linux.

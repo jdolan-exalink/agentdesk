@@ -2,7 +2,10 @@
     [string]$ServerUrl = "http://10.1.1.156:8080",
     [string]$EnrollToken = "",
     [string]$BinaryPath = "",
-    [string]$ServiceName = "AgentDeskHost"
+    [string]$ServiceName = "AgentDeskHost",
+    # Tareas automáticas: signed (solo firmadas por un admin) | all | off
+    [ValidateSet("signed", "all", "off")]
+    [string]$ScriptPolicy = "signed"
 )
 
 $ErrorActionPreference = "Stop"
@@ -34,6 +37,7 @@ $targetExe = Join-Path $programFilesDir "agentdesk-host.exe"
 Copy-Item -Force $BinaryPath $targetExe
 
 & $targetExe --configure-server $ServerUrl
+& $targetExe --script-policy $ScriptPolicy
 if (-not [string]::IsNullOrWhiteSpace($EnrollToken)) {
     # El token NO va en la linea de comandos del servicio (ImagePath es legible por cualquier
     # usuario local): queda en un archivo de un solo uso, solo SYSTEM y Administradores pueden

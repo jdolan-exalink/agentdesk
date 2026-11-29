@@ -415,6 +415,21 @@ pub enum ServerToAgentMessage {
         command: String,
         timeout_secs: u64,
     },
+    /// Tarea de la biblioteca (0.2.0+): el código va firmado por un admin y el
+    /// agente decide según su política local si la ejecuta. Los valores de los
+    /// campos llegan como variables de entorno `AD_<NOMBRE>`. Responde con
+    /// `CommandResult`.
+    RunTask {
+        request_id: Uuid,
+        payload: TaskPayload,
+        #[serde(default)]
+        signature: Option<TaskSignature>,
+        #[serde(default)]
+        chain: Vec<SignerCert>,
+        #[serde(default)]
+        params: std::collections::BTreeMap<String, String>,
+        timeout_secs: u64,
+    },
     SendWakeOnLan {
         request_id: Uuid,
         mac_addresses: Vec<String>,
@@ -468,6 +483,13 @@ pub enum AgentToServerMessage {
         ok: bool,
         sent_count: usize,
         detail: String,
+    },
+    /// Política local de tareas del equipo (0.2.0+), al conectarse: "all" | "signed" | "off"
+    /// y las claves públicas de los firmantes en los que confía.
+    TaskPolicy {
+        policy: String,
+        #[serde(default)]
+        signers: Vec<String>,
     },
     /// Connection-quality telemetry (host and viewer lines from this app), batched. Older
     /// servers ignore unknown messages.
@@ -691,6 +713,9 @@ pub struct DeviceDto {
     pub mac_addresses: Vec<String>,
     #[serde(default)]
     pub lan_ips: Vec<String>,
+    /// Tareas automáticas que acepta: "signed" | "all" | "off"; `None` = agente anterior a 0.2.0.
+    #[serde(default)]
+    pub task_policy: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1300,9 +1325,140 @@ pub struct ScriptDto {
     pub body: String,
     pub timeout_secs: i32,
     pub updated_at: DateTime<Utc>,
+    /// "action" (hace algo) | "check" (mide y dice ok / aviso / crítico).
+    #[serde(default = "default_task_kind")]
+    pub kind: String,
+    /// Campos que se completan al ejecutar (llegan como `AD_<NOMBRE>`).
+    #[serde(default)]
+    pub params: Vec<TaskParamDef>,
+    /// Pide la aprobación de otro admin antes de ejecutarse.
+    #[serde(default)]
+    pub dangerous: bool,
+    /// Plantilla de origen ("install", "uninstall", "disk"...), vacía si es propia.
+    #[serde(default)]
+    pub template: String,
+    #[serde(default)]
+    pub version: i32,
+    /// Firma de esta versión; `None` = sin firmar.
+    #[serde(default)]
+    pub signature: Option<TaskSignature>,
+    #[serde(default)]
+    pub signer_name: Option<String>,
+}
+
+fn default_task_kind() -> String {
+    "action".into()
+}
+
+/// Un campo de una tarea. Tipos: text | package | number | url | path | choice | sha256.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct TaskParamDef {
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub default: String,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub help: String,
+}
+
+/// Lo que firma un admin: el código, sus campos y sus límites (no los valores).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskPayload {
+    pub task_id: Uuid,
+    pub org_id: Uuid,
+    pub version: i32,
+    pub name: String,
+    pub kind: String,
+    pub shell: String,
+    pub body: String,
+    pub params: Vec<TaskParamDef>,
+    pub timeout_secs: i32,
+    pub dangerous: bool,
+}
+
+impl TaskPayload {
+    /// Bytes exactos que se firman (JSON con el orden fijo de los campos).
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut out = b"agentdesk-task:v1\n".to_vec();
+        out.extend(serde_json::to_vec(self).unwrap_or_default());
+        out
+    }
+}
+
+/// Firma ed25519 (base64) de `TaskPayload::signing_bytes` hecha con la clave `signer` (base64).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TaskSignature {
+    pub signer: String,
+    pub signature: String,
+}
+
+/// Firmante de tareas de la organización. El primero es la raíz; a los demás los
+/// autoriza (firma) uno que ya existe, así el servidor solo no puede inventar uno.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignerCert {
+    pub name: String,
+    pub pubkey: String,
+    #[serde(default)]
+    pub endorsed_by: Option<String>,
+    #[serde(default)]
+    pub endorsement: Option<String>,
+}
+
+impl SignerCert {
+    pub fn endorsement_bytes(org_id: Uuid, pubkey: &str, name: &str) -> Vec<u8> {
+        format!("agentdesk-signer:v1\n{org_id}\n{pubkey}\n{name}").into_bytes()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskSignerDto {
+    pub id: Uuid,
+    pub user_id: Option<Uuid>,
+    pub user_name: String,
+    pub cert: SignerCert,
+    /// false hasta que otro firmante lo autoriza (la raíz nace activa).
+    pub active: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterSignerRequest {
+    pub name: String,
+    pub pubkey: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EndorseSignerRequest {
+    pub endorsed_by: String,
+    pub endorsement: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignTaskRequest {
+    pub version: i32,
+    pub signature: TaskSignature,
+}
+
+/// Plantilla de tarea lista para completar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskTemplateDto {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub icon: String,
+    pub kind: String,
+    /// Una variante por sistema: powershell (Windows) y bash (Linux).
+    pub variants: Vec<UpsertScriptRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct UpsertScriptRequest {
     pub name: String,
     #[serde(default)]
@@ -1311,6 +1467,14 @@ pub struct UpsertScriptRequest {
     pub body: String,
     #[serde(default)]
     pub timeout_secs: Option<i32>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub params: Option<Vec<TaskParamDef>>,
+    #[serde(default)]
+    pub dangerous: Option<bool>,
+    #[serde(default)]
+    pub template: Option<String>,
 }
 
 /// La IA escribe un script a partir de lo que querés lograr.
@@ -1321,7 +1485,7 @@ pub struct GenerateScriptRequest {
 }
 
 /// Ejecutar un script guardado (o uno suelto) en equipos y/o un grupo.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RunScriptRequest {
     #[serde(default)]
     pub script_id: Option<Uuid>,
@@ -1341,18 +1505,68 @@ pub struct RunScriptRequest {
     /// 0 = una vez; 1440 = diario; 10080 = semanal.
     #[serde(default)]
     pub every_minutes: Option<i32>,
+    /// Valores de los campos de la tarea.
+    #[serde(default)]
+    pub params: std::collections::BTreeMap<String, String>,
+    /// Cómo lanzar a muchos equipos (por etapas, freno, paralelismo).
+    #[serde(default)]
+    pub rollout: Option<RolloutOptions>,
+    /// Solo programaciones: ventana de mantenimiento.
+    #[serde(default)]
+    pub window: Option<MaintenanceWindow>,
+    /// Si un chequeo da aviso o crítico, esta tarea lo arregla en ese equipo.
+    #[serde(default)]
+    pub remediation_script_id: Option<Uuid>,
+    /// Arreglo automático (si no, queda como botón en la alerta).
+    #[serde(default)]
+    pub auto_remediate: bool,
+    /// Equipos apagados: horas que la tarea espera en cola (0 = no espera; por defecto 48).
+    #[serde(default)]
+    pub queue_hours: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct RolloutOptions {
+    /// Equipos de prueba antes del resto (0 = todos juntos).
+    #[serde(default)]
+    pub pilot_count: i32,
+    /// Minutos a esperar después del piloto.
+    #[serde(default)]
+    pub pilot_wait_minutes: i32,
+    /// Frenar si falla más de este % (0 = nunca).
+    #[serde(default)]
+    pub stop_fail_pct: i32,
+    /// Equipos a la vez (por defecto 25).
+    #[serde(default)]
+    pub parallel: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct MaintenanceWindow {
+    /// Minutos desde medianoche en la hora local de quien la creó (22:00 = 1320).
+    pub start_min: i32,
+    pub end_min: i32,
+    /// Diferencia con UTC en minutos (Argentina = -180).
+    pub tz_offset_min: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptRunResultDto {
     pub device_id: Uuid,
     pub hostname: String,
-    /// pending | running | ok | failed | offline | skipped
+    /// pending | waiting | queued | running | ok | warning | critical | failed | offline |
+    /// skipped | blocked | expired | cancelled
     pub status: String,
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
     pub duration_ms: Option<i64>,
+    /// Etapa: 1 = piloto, 2 = resto.
+    #[serde(default)]
+    pub stage: i32,
+    /// Resumen del chequeo (línea `AGENTDESK_CHECK:`).
+    #[serde(default)]
+    pub summary: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1370,6 +1584,23 @@ pub struct ScriptRunDto {
     pub pending: i64,
     #[serde(default)]
     pub results: Vec<ScriptRunResultDto>,
+    /// running | awaiting_approval | stopped | cancelled | done
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub queued: i64,
+    #[serde(default)]
+    pub warning: i64,
+    #[serde(default)]
+    pub created_by_name: String,
+    #[serde(default)]
+    pub approved_by_name: String,
+    #[serde(default)]
+    pub stop_reason: String,
+    #[serde(default)]
+    pub rollout: Option<RolloutOptions>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1381,4 +1612,105 @@ pub struct ScriptScheduleDto {
     pub next_run_at: DateTime<Utc>,
     pub every_minutes: i32,
     pub enabled: bool,
+    #[serde(default)]
+    pub group_id: Option<Uuid>,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub params: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub window: Option<MaintenanceWindow>,
+    #[serde(default)]
+    pub remediation_script_id: Option<Uuid>,
+    #[serde(default)]
+    pub remediation_name: Option<String>,
+    #[serde(default)]
+    pub auto_remediate: bool,
+    #[serde(default)]
+    pub queue_hours: i32,
+    #[serde(default)]
+    pub last_run_id: Option<Uuid>,
+    /// Cumplimiento según la última ejecución: estado → cantidad de equipos.
+    #[serde(default)]
+    pub counts: std::collections::BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdateScheduleRequest {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// Lo que el asistente propone; no se ejecuta hasta que alguien lo aprueba
+/// (el cliente manda `run` tal cual a `/api/v1/scripts/run`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AssistantPlan {
+    pub summary: String,
+    #[serde(default)]
+    pub script_id: Option<Uuid>,
+    #[serde(default)]
+    pub script_name: String,
+    #[serde(default)]
+    pub target_label: String,
+    #[serde(default)]
+    pub total: i64,
+    #[serde(default)]
+    pub online: i64,
+    #[serde(default)]
+    pub schedule_label: String,
+    #[serde(default)]
+    pub needs_signature: bool,
+    #[serde(default)]
+    pub needs_second_admin: bool,
+    #[serde(default)]
+    pub run: Option<RunScriptRequest>,
+    /// Si hay que crear la tarea primero (desde una plantilla), su borrador.
+    #[serde(default)]
+    pub new_task: Option<UpsertScriptRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssistantRequest {
+    pub message: String,
+    #[serde(default)]
+    pub history: Vec<AiChatMessageDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AssistantResponse {
+    pub reply: String,
+    #[serde(default)]
+    pub plan: Option<AssistantPlan>,
+}
+
+/// Una línea del resumen del día.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BriefItem {
+    /// critical | warning | ok | info
+    pub level: String,
+    /// disk | offline | failed_run | queued | alert | policy | approval
+    pub kind: String,
+    pub title: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub device_ids: Vec<Uuid>,
+    /// Arreglo sugerido: tarea a correr en esos equipos.
+    #[serde(default)]
+    pub fix_script_id: Option<Uuid>,
+    #[serde(default)]
+    pub fix_label: String,
+    #[serde(default)]
+    pub run_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DailyBriefDto {
+    #[serde(default)]
+    pub generated_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub items: Vec<BriefItem>,
+    /// Párrafo de la IA (vacío si no hay IA configurada).
+    #[serde(default)]
+    pub ai_summary: String,
 }

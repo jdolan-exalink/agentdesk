@@ -60,6 +60,15 @@ enum Cmd {
     },
     /// Actualiza el agente a la versión que publica el servidor.
     Update,
+    /// Muestra o cambia qué tareas automáticas acepta este servidor.
+    Tasks {
+        /// signed (solo firmadas por un admin, por defecto) | all | off
+        #[arg(long)]
+        policy: Option<String>,
+        /// Olvidar los firmantes (si se perdió la clave del admin).
+        #[arg(long)]
+        reset_signers: bool,
+    },
     /// Desinstala el agente de este servidor (servicio, binario y configuración).
     Uninstall {
         /// No pedir confirmación.
@@ -315,8 +324,29 @@ async fn run_tunnel(url: String, port: u16) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn handle(msg: ServerToAgentMessage, cfg: &AgentConfig, tx: &mpsc::UnboundedSender<AgentToServerMessage>) {
+async fn handle(msg: ServerToAgentMessage, cfg: &AgentConfig, dir: &Path, tx: &mpsc::UnboundedSender<AgentToServerMessage>) {
     match msg {
+        ServerToAgentMessage::RunTask { request_id, payload, signature, chain, params, timeout_secs } => {
+            let (tx, dir) = (tx.clone(), dir.to_path_buf());
+            tokio::spawn(async move {
+                tracing::info!(%request_id, task = %payload.name, "tarea automática");
+                let rep = tokio::task::spawn_blocking(move || {
+                    agentdesk_rmm::tasks::handle_run_task(
+                        Some(&dir),
+                        request_id,
+                        &payload,
+                        signature.as_ref(),
+                        &chain,
+                        &params,
+                        timeout_secs,
+                    )
+                })
+                .await;
+                if let Ok(rep) = rep {
+                    let _ = tx.send(rep);
+                }
+            });
+        }
         ServerToAgentMessage::Welcome { public_code, .. } => {
             tracing::info!(%public_code, "conectado al canal de control");
         }
@@ -580,6 +610,7 @@ async fn run(dir: &Path) -> anyhow::Result<()> {
                 backoff = 2;
                 let (mut ws_tx, mut ws_rx) = ws.split();
                 let (tx, mut rx) = mpsc::unbounded_channel::<AgentToServerMessage>();
+                let _ = tx.send(agentdesk_rmm::tasks::policy_report(Some(dir)));
                 let writer = tokio::spawn(async move {
                     while let Some(m) = rx.recv().await {
                         let Ok(txt) = serde_json::to_string(&m) else { continue };
@@ -612,7 +643,7 @@ async fn run(dir: &Path) -> anyhow::Result<()> {
                     match msg {
                         Message::Text(txt) => {
                             if let Ok(m) = serde_json::from_str::<ServerToAgentMessage>(&txt) {
-                                handle(m, &cfg, &tx).await;
+                                handle(m, &cfg, dir, &tx).await;
                             }
                         }
                         Message::Close(_) => break,
@@ -710,6 +741,33 @@ async fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Cmd::Run => run(&cli.dir).await,
+        Cmd::Tasks { policy, reset_signers } => {
+            use agentdesk_rmm::tasks::TaskTrust;
+            if let Some(p) = policy.as_deref() {
+                TaskTrust::set_policy(&cli.dir, p).map_err(anyhow::Error::msg)?;
+            }
+            if reset_signers {
+                TaskTrust::reset_signers(&cli.dir)?;
+                println!("Firmantes olvidados: el próximo firmante de la organización queda como raíz.");
+            }
+            let t = TaskTrust::load(&cli.dir);
+            let pol = match t.policy.as_str() {
+                "all" => "todas (cualquier tarea que mande el servidor)",
+                "off" => "apagadas",
+                _ => "solo tareas firmadas de la biblioteca",
+            };
+            println!("Tareas:     {pol}");
+            for s in &t.signers {
+                println!("Firmante:   {} ({}…)", s.name, s.pubkey.chars().take(12).collect::<String>());
+            }
+            if t.signers.is_empty() {
+                println!("Firmantes:  ninguno todavía (el primero que firme queda como raíz)");
+            }
+            if policy.is_some() {
+                let _ = std::process::Command::new("systemctl").args(["restart", "agentdesk-agent"]).status();
+            }
+            Ok(())
+        }
     }
 }
 
