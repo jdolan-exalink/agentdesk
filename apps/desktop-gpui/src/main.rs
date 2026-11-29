@@ -689,6 +689,8 @@ pub struct Client {
     /// Refresco automático del estado de los equipos.
     pub last_dev_refresh: Instant,
     pub dev_refresh_inflight: bool,
+    /// Avisos del servidor (equipo en línea / desconectado) para refrescar al instante.
+    pub dev_events: crate::shell::DeviceEvents,
     /// Equipo al que se mandó Wake-on-LAN y todavía no apareció en línea (id, nombre, desde).
     pub wol_watch: Option<(Uuid, String, Instant)>,
     /// Confirmación para borrar un equipo desconectado (id, nombre).
@@ -973,6 +975,7 @@ impl Client {
             local_pw_dialog: false,
             last_dev_refresh: Instant::now(),
             dev_refresh_inflight: false,
+            dev_events: Default::default(),
             wol_watch: None,
             delete_confirm: None,
             devices_filter: shell::DevFilter::All,
@@ -1393,7 +1396,18 @@ impl Client {
                     self.execute_reconnect_target(target, cx);
                     if self.connect_auth_popup.is_some() {
                         // Hace falta la contraseña nueva: la pide el popup, se deja de reintentar.
+                        // El popup está en la ventana principal, que suele quedar detrás de la
+                        // sesión: traerla al frente para que se vea.
                         self.auto_reconnect = None;
+                        #[cfg(windows)]
+                        if let Some(hwnd) = self.main_hwnd {
+                            use windows::Win32::Foundation::HWND;
+                            use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_RESTORE};
+                            unsafe {
+                                let _ = ShowWindow(HWND(hwnd as *mut _), SW_RESTORE);
+                                let _ = SetForegroundWindow(HWND(hwnd as *mut _));
+                            }
+                        }
                     }
                 }
                 dirty = true;

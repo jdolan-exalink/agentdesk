@@ -1072,7 +1072,7 @@ impl RemoteSession {
         let (title, detail) = if ended || lag >= STALL_SECS {
             (
                 "El equipo remoto se desconectó".to_string(),
-                "Puede estar suspendido, con la tapa cerrada, sin red o reiniciándose.                  Se reconecta solo cuando vuelva."
+                "Puede estar suspendido, con la tapa cerrada, sin red o reiniciándose (por ejemplo, al actualizarse). Se reconecta solo apenas vuelva."
                     .to_string(),
             )
         } else {

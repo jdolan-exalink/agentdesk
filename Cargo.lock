@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-agent"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "agentdesk-identity",
  "agentdesk-protocol",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-capture"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "agentdesk-protocol",
  "chrono",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-desktop"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "agentdesk-capture",
  "agentdesk-identity",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-desktop-gpui"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "agentdesk-capture",
  "agentdesk-identity",
@@ -384,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-host"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "agentdesk-capture",
  "agentdesk-identity",
@@ -412,7 +412,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-identity"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "argon2 0.5.3",
  "base64 0.22.1",
@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-protocol"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "bincode",
  "chrono",
@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-quicksupport"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "agentdesk-capture",
  "agentdesk-identity",
@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-rmm"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "agentdesk-protocol",
  "anyhow",
@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-transport"
-version = "0.2.8"
+version = "0.2.9"
 dependencies = [
  "agentdesk-identity",
  "agentdesk-protocol",
