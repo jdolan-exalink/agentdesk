@@ -65,7 +65,7 @@ jobs:
   macos:
     # Experimental: el cliente para macOS todavía está en desarrollo, así que
     # este job informa si compila pero no bloquea el PR.
-    runs-on: macos-14
+    runs-on: macos-latest
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4
