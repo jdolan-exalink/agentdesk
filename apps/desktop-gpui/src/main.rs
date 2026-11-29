@@ -1264,7 +1264,17 @@ impl Client {
         }
 
         if let Some((target, last, attempts)) = self.auto_reconnect.clone() {
-            if self.active_viewer_count > 0 {
+            // Si esa conexión ya volvió a estar abierta (por ejemplo, el técnico la abrió a mano
+            // o la pestaña se reconectó sola), no reintentar ni avisar "ya tenés una conexión".
+            let (tdev, tcode) = match &target {
+                ReconnectTarget::Managed { device_id, .. } => (Some(*device_id), String::new()),
+                ReconnectTarget::Direct { connection_id, .. } => (None, connection_id.clone()),
+            };
+            if self.has_open_connection(tdev, &tcode, cx) {
+                self.auto_reconnect = None;
+                self.connect_status.clear();
+                dirty = true;
+            } else if self.active_viewer_count > 0 {
                 self.auto_reconnect = None;
                 self.connect_status = "Auto-reconexión completada".into();
                 dirty = true;
@@ -2236,6 +2246,19 @@ impl Client {
             }
             None => false,
         }
+    }
+
+    /// ¿Hay una pestaña conectada a este equipo? (sin efectos).
+    fn has_open_connection(&self, device_id: Option<Uuid>, conn: &str, cx: &App) -> bool {
+        cx.windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<session_tabs::SessionTabs>())
+            .any(|h| {
+                h.read(cx)
+                    .ok()
+                    .and_then(|t| t.find_remote(cx, &|s| self.session_matches(s, device_id, conn)))
+                    .is_some()
+            })
     }
 
     /// Si ya hay una conexión abierta a ese equipo, la trae al frente, avisa y devuelve true.
