@@ -19,6 +19,7 @@ pub struct MacPermsState {
     /// La persona ya tocó "Activar" en Grabación de pantalla: si sigue pendiente, hay que
     /// reabrir la app (macOS solo aplica ese permiso a un proceso nuevo).
     pub screen_asked: bool,
+    pub ax_asked: bool,
     pub note: String,
 }
 
@@ -96,7 +97,10 @@ impl Client {
         let perms = self.mac_perms.perms?;
         let screen_ok = perms.screen_recording;
         let ax_ok = perms.accessibility;
-        let show_restart = !screen_ok && (self.mac_perms.screen_asked || ax_ok);
+        // También con Accesibilidad: si el interruptor quedó de una versión con otra firma,
+        // figura encendido pero macOS no lo reconoce hasta Restablecer.
+        let show_restart = (!screen_ok && (self.mac_perms.screen_asked || ax_ok))
+            || (!ax_ok && self.mac_perms.ax_asked);
 
         let step = |n: &'static str,
                     title: &'static str,
@@ -180,6 +184,7 @@ impl Client {
             "macp-ax",
             cx,
             |this| {
+                this.mac_perms.ax_asked = true;
                 agentdesk_capture::request_accessibility_permission();
                 agentdesk_capture::open_privacy_settings("accessibility");
                 this.mac_perms.note = "Activá AgentDesk en la lista de Accesibilidad.".into();
@@ -241,9 +246,10 @@ impl Client {
                                     .border_1()
                                     .border_color(rgb(p.warning))
                                     .child(div().text_xs().text_color(rgb(p.text)).child(
-                                        "¿Ya activaste Grabación de pantalla y sigue pendiente? macOS lo aplica \
-                                         recién al reabrir AgentDesk. Si AgentDesk ya figuraba encendido (pasa \
-                                         después de actualizar), tocá Restablecer, y volvé a activarlo.",
+                                        "¿Ya lo activaste y sigue pendiente? Si AgentDesk ya figuraba encendido \
+                                         (pasa después de actualizar desde una versión vieja), tocá Restablecer y \
+                                         volvé a activarlo. Grabación de pantalla además se aplica recién al \
+                                         reabrir AgentDesk.",
                                     ))
                                     .child(
                                         div()
