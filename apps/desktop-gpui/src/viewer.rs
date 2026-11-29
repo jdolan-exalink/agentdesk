@@ -3339,6 +3339,12 @@ impl RemoteSession {
     }
 
     /// Aviso pequeño abajo a la izquierda (transferencias y estado).
+    /// Aviso corto sobre la imagen (mismo toast que los avisos del equipo remoto).
+    pub fn show_notice(&mut self, text: String) {
+        self.status_line = text;
+        self.ui.last_activity = Instant::now();
+    }
+
     fn render_status_toast(&self, p: Palette) -> Option<Div> {
         use gpui_kit::assets::IconName;
         use gpui_kit::component::Icon;

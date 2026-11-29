@@ -114,6 +114,16 @@ impl SessionTabs {
         })
     }
 
+    /// Muestra un aviso (toast) en la pestaña remota `idx`.
+    pub fn notify_remote(&mut self, idx: usize, text: String, cx: &mut Context<Self>) {
+        if let Some(Tab::Remote(r)) = self.tabs.get(idx) {
+            r.update(cx, |s, cx| {
+                s.show_notice(text);
+                cx.notify();
+            });
+        }
+    }
+
     /// Cierra las pestañas remotas ya cortadas que cumplen `pred` (se reemplazan por la nueva).
     pub fn drop_ended_remote(&mut self, cx: &mut Context<Self>, pred: &dyn Fn(&RemoteSession) -> bool) {
         for t in &self.tabs {

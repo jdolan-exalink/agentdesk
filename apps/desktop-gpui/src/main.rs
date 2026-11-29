@@ -2244,8 +2244,10 @@ impl Client {
                 .ok()
                 .and_then(|t| t.find_remote(cx, &|s| me.session_matches(s, device_id, conn)));
             if let Some(idx) = found {
+                let notice = format!("Ya tenés una conexión abierta con {label}: es esta.");
                 let _ = h.update(cx, |t, window, cx| {
                     t.select(idx, cx);
+                    t.notify_remote(idx, notice, cx);
                     window.activate_window();
                 });
                 self.connect_status = format!("Ya tenés una conexión abierta con {label}.");
