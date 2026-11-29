@@ -2390,14 +2390,21 @@ pub async fn list_downloads(State(state): State<AppState>) -> Json<Vec<DownloadA
     let version = env!("CARGO_PKG_VERSION");
     let desktop_file = format!("agentdesk-desktop-v{version}-x64.exe");
     let quicksupport_file = format!("agentdesk-quicksupport-v{version}-x64.exe");
+    let setup_file = format!("agentdesk-setup-v{version}-x64.exe");
     let candidates = [
-        // Descargas públicas: solo el cliente y QuickSupport. El servidor se distribuye
-        // aparte (dist.rs) y solo lo ve el administrador de la instancia.
+        // Descargas públicas: instalador, cliente portable y QuickSupport. El servidor se
+        // distribuye aparte (dist.rs) y solo lo ve el administrador de la instancia.
+        (
+            "setup",
+            "AgentDesk · Instalador (recomendado)",
+            setup_file.as_str(),
+            "Recomendado para instalaciones desatendidas: asistente de Windows que instala AgentDesk en Program Files con un servicio. El técnico puede ver y aceptar el UAC, la pantalla de bloqueo y las ventanas de administrador. Se desinstala desde Aplicaciones instaladas.",
+        ),
         (
             "desktop",
-            "AgentDesk",
+            "AgentDesk portable",
             desktop_file.as_str(),
-            "Cliente para técnicos: conectarse a equipos, explorador de archivos, chat y pizarra. También deja este equipo accesible.",
+            "Se abre sin instalar: conectarse a equipos, explorador de archivos, chat y pizarra, y deja este equipo accesible. Desde Ajustes → «Instalar en este equipo» se puede instalar después.",
         ),
         (
             "quicksupport",
@@ -2463,6 +2470,7 @@ pub async fn download_artifact_file(
         format!("agentdesk-desktop-v{version}-x64.exe"),
         format!("agentdesk-host-v{version}-x64.exe"),
         format!("agentdesk-quicksupport-v{version}-x64.exe"),
+        format!("agentdesk-setup-v{version}-x64.exe"),
     ];
     if !allowed.iter().any(|candidate| candidate == &filename) {
         return Err(ApiError::not_found("artifact not found"));

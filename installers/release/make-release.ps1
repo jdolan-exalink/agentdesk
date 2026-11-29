@@ -32,6 +32,8 @@ if (-not $SkipBuild) {
     if ($LASTEXITCODE -ne 0) { throw 'cargo build falló' }
 }
 Copy-Item target\release\agentdesk-desktop-gpui.exe "$Out\agentdesk-desktop-v$V-x64.exe" -Force
+# Instalador: el mismo exe; con "setup" en el nombre abre el asistente de instalación.
+Copy-Item target\release\agentdesk-desktop-gpui.exe "$Out\agentdesk-setup-v$V-x64.exe" -Force
 Copy-Item target\release\agentdesk-host.exe "$Out\agentdesk-host-v$V-x64.exe" -Force
 Copy-Item target\release\agentdesk-quicksupport.exe "$Out\agentdesk-quicksupport-v$V-x64.exe" -Force
 
@@ -67,7 +69,7 @@ $deploy = @"
 `$R = '$Server'
 `$D = '$Out'
 ssh `$R 'mkdir -p /root/agentdesk-$V-staging'
-scp "`$D\agentdesk-server" "`$D\agentdesk-server-v$V-windows-x64.zip" "`$D\agentdesk-desktop-v$V-x64.exe" "`$D\agentdesk-host-v$V-x64.exe" "`$D\agentdesk-quicksupport-v$V-x64.exe" "`$D\agentdesk-desktop-update.json" "`$D\agentdesk-agent-v$V-linux-x64" "`$D\deploy-remote.sh" "`${R}:/root/agentdesk-$V-staging/"
+scp "`$D\agentdesk-server" "`$D\agentdesk-server-v$V-windows-x64.zip" "`$D\agentdesk-desktop-v$V-x64.exe" "`$D\agentdesk-host-v$V-x64.exe" "`$D\agentdesk-quicksupport-v$V-x64.exe" "`$D\agentdesk-setup-v$V-x64.exe" "`$D\agentdesk-desktop-update.json" "`$D\agentdesk-agent-v$V-linux-x64" "`$D\deploy-remote.sh" "`${R}:/root/agentdesk-$V-staging/"
 ssh `$R "sed -i 's/\r`$//' /root/agentdesk-$V-staging/deploy-remote.sh && bash /root/agentdesk-$V-staging/deploy-remote.sh"
 "@
 Set-Content -Path "$Out\deploy.ps1" -Value $deploy -Encoding UTF8
@@ -97,7 +99,7 @@ fi
 ls -la "$BK"
 
 echo "== Instalando $V"
-for c in desktop host quicksupport; do
+for c in desktop host quicksupport setup; do
   install -m 0644 "$STG/agentdesk-$c-v$V-x64.exe" "$ART/agentdesk-$c-v$V-x64.exe"
   install -m 0644 "$STG/agentdesk-$c-v$V-x64.exe" "$ART/agentdesk-$c.exe"
 done

@@ -357,7 +357,7 @@ pub async fn downloads_page() -> Html<String> {
   </section>
 </main>
 <script>
-const ICONS={{desktop:`{laptop}`,quicksupport:`{headset}`}};
+const ICONS={{setup:`{dl}`,desktop:`{laptop}`,quicksupport:`{headset}`}};
 const mb=b=>(b/1048576).toFixed(1).replace('.',',')+' MB';
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}}[c]));
 fetch('/api/v1/downloads').then(r=>r.json()).then(items=>{{
