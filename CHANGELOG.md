@@ -4,6 +4,14 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.0 — 2026-11-29
+- Automatización nueva (Monitoreo › Automatización): tareas listas para usar que completás con un formulario: instalar o desinstalar programas, descargar e instalar desde una dirección, revisar disco, limpiar temporales, salud del equipo, actualizaciones, reiniciar un servicio, destrabar la impresión y reiniciar el equipo. La IA también te escribe tareas nuevas.
+- Ejecutá en muchos equipos a la vez: primero en un grupo de prueba, varios equipos en paralelo y freno automático si fallan demasiados. Los equipos apagados la reciben cuando vuelven (hasta 48 h).
+- Políticas por grupo: una tarea cada X horas, todos los días o cada semana, con ventana de mantenimiento. Los equipos nuevos del grupo la heredan y ves cuántos dieron OK, aviso o crítico.
+- Los chequeos que dan aviso o crítico abren una alerta con un botón para arreglarlo (o se arreglan solos si lo activás en la política).
+- Asistente de administración: le pedís algo en castellano, arma el plan (tarea, equipos y cuándo) y vos lo aprobás. Al lado, el resumen del día con lo que hay que mirar.
+- Seguridad: las tareas las firma un administrador con una clave que queda en su PC, y cada equipo solo ejecuta tareas firmadas. Las peligrosas o para más de 100 equipos las tiene que aprobar otro admin. Después de actualizar, abrí tus scripts y tocá "Guardar y firmar".
+
 ## 0.1.27 — 2026-11-29
 - Una sola conexión por equipo: si ya tenés una pestaña abierta con ese equipo (desde la agenda, la lista, el ID o recientes), se trae al frente en vez de abrir otra. Las pestañas de ese equipo que ya se habían cortado se reemplazan.
 
