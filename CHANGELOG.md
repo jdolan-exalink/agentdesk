@@ -4,6 +4,14 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.23 — 2026-11-28
+- Varias conexiones a la vez se abren como pestañas en una sola ventana; cualquier pestaña se puede sacar a su propia ventana.
+- Si se corta la conexión, se reconecta sola con la contraseña guardada o el acceso de la última hora; solo te pide la contraseña si cambió.
+- Cerrar el visor o tocar Desconectar termina la sesión de verdad: ya no quedan sesiones "activas" fantasma.
+- El aviso del equipo controlado, minimizado, quedó mínimo: logo, punto de estado y tiempo.
+- Ajustes › General: tema con sol y luna, inicio con Windows con un tilde y ahora arranca minimizado en la bandeja.
+- "Usuarios y roles" solo aparece para administradores; tocando "visor abierto" en Inicio traés las conexiones al frente.
+
 ## 0.1.22 — 2026-11-28
 - Propiedades del equipo: la contraseña queda guardada (cifrada), los colores se eligen en círculos, el cambio de color funciona bien y el diseño está renovado.
 
