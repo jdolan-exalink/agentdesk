@@ -112,11 +112,12 @@ fn dock_hwnd_bottom_right(hwnd_val: Option<isize>, w: i32, h: i32, flush_edge: b
     let scale = if scale > 0.5 { scale } else { 1.0 };
     let (w, h) = ((w as f32 * scale).round() as i32, (h as f32 * scale).round() as i32);
     let (_, _, right, bottom) = work_area_rect();
-    // Pestaña y panel van pegados a la esquina: borde derecho de la pantalla y justo
-    // encima de la barra de tareas, sin espacio.
+    // Pestaña y panel van pegados al borde derecho de la pantalla, 1 px por encima de la
+    // barra de tareas para no tapar su borde (ni lo que se dibuja en él).
     let _ = flush_edge;
+    let gap = scale.round().max(1.0) as i32;
     let x = (right - w).max(0);
-    let y = (bottom - h).max(0);
+    let y = (bottom - h - gap).max(0);
     unsafe {
         let _ = SetWindowPos(
             HWND(val as *mut _),
@@ -175,7 +176,7 @@ impl FloatingSessionPanel {
         let (_, _, right, bottom) = work_area_rect();
         let (w, h) = (PANEL_W as f32, PANEL_H as f32);
         let x = ((right as f32) - w).max(0.0);
-        let y = ((bottom as f32) - h).max(0.0);
+        let y = ((bottom as f32) - h - 1.0).max(0.0);
 
         let bounds = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
         let _ = open_window(
@@ -456,11 +457,10 @@ impl Render for FloatingSessionPanel {
                 .gap(px(7.))
                 .pl(px(6.))
                 .pr(px(8.))
-                .rounded_tl(px(10.))
-                .border_1()
-                .border_r_0()
-                .border_b_0()
-                .border_color(rgba(0xFFFFFF40))
+                // Oreja pegada al borde derecho: redondeada a la izquierda (arriba y abajo),
+                // sin borde parcial, que en la curva se veía cortado.
+                .rounded_l(px(8.))
+                .overflow_hidden()
                 .bg(rgb(0x2457D6))
                 .text_color(rgb(0xFFFFFF))
                 .cursor_pointer()

@@ -24,6 +24,8 @@ pub enum DevFilter {
     All,
     Favorites,
     Recent,
+    /// «Mis Dispositivos»: equipos sin grupo.
+    Ungrouped,
     Group(Uuid),
 }
 
@@ -155,7 +157,8 @@ impl Client {
     }
 
     pub fn on_close_overlays(&mut self, _: &CloseOverlays, _: &mut Window, cx: &mut Context<Self>) {
-        if self.palette_open || self.plus_menu_open || self.account_menu_open || self.ai_cfg_open {
+        if self.palette_open || self.plus_menu_open || self.account_menu_open || self.ai_cfg_open || self.add_hub.is_some() {
+            self.add_hub = None;
             self.ai_cfg_open = false;
             self.palette_open = false;
             self.plus_menu_open = false;
@@ -1628,6 +1631,8 @@ impl Client {
                 .h(px(34.))
                 .px(px(10.))
                 .rounded(px(8.))
+                .border_1()
+                .border_color(transparent_black())
                 .cursor_pointer()
                 .text_sm()
                 .text_color(rgb(if on { p.text } else { p.muted }))
@@ -1651,18 +1656,79 @@ impl Client {
                 .when_some(btn, |d, b| d.child(b))
         };
 
+        // Barra de herramientas arriba de todos los grupos.
+        let ctx_group = match filter {
+            DevFilter::Group(g) => Some(g),
+            _ => None,
+        };
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .pb(px(8.))
+            .mb(px(6.))
+            .border_b_1()
+            .border_color(rgb(p.border))
+            .child(add_btn("grp-tb-add", p).on_click(cx.listener(move |this, _, _, cx| {
+                this.open_add_hub(ctx_group, cx);
+            })))
+            .child(
+                icon_btn_sm("grp-tb-folder", IconName::FolderPlus, "Nuevo grupo", false, p).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        if this.auth.is_none() {
+                            this.login_open = true;
+                            cx.notify();
+                        } else {
+                            this.open_create_group_modal(window, cx);
+                        }
+                    },
+                )),
+            )
+            .child(
+                icon_btn_sm("grp-tb-user", IconName::UserPlus, "Agregar usuario", false, p).on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        if this.auth.is_none() {
+                            this.login_open = true;
+                            cx.notify();
+                        } else {
+                            this.open_add_contact_modal(ctx_group, window, cx);
+                        }
+                    },
+                )),
+            )
+            .child(div().flex_1())
+            .child(
+                icon_btn_sm("grp-tb-refresh", IconName::RefreshCw, "Actualizar", false, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.load_devices(cx);
+                        this.load_agenda_groups(cx);
+                    },
+                )),
+            )
+            .child(
+                icon_btn_sm("grp-tb-tree", IconName::FolderTree, "Vista árbol", false, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.cfg.devices_tree = true;
+                        this.devices_filter = DevFilter::All;
+                        let _ = this.cfg.save(&this.config_path);
+                        this.go(Page::Devices, cx);
+                    },
+                )),
+            );
+
         let mut col = div()
             .id("groups-col")
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(190.))
+            .w(px(210.))
             .h_full()
             .px(px(10.))
             .py(px(6.))
             .border_r_1()
             .border_color(rgb(p.border))
             .overflow_y_scrollbar()
+            .child(toolbar)
             .child(
                 row("grp-all".into(), IconName::Layers, "Todos".into(), self.devices.len().to_string(), !on_agenda && filter == DevFilter::All)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1691,22 +1757,45 @@ impl Client {
                 })),
             );
 
-        let (mine, shared): (Vec<_>, Vec<_>) = self
-            .groups
-            .clone()
-            .into_iter()
-            .partition(|g| self.group_is_mine(g));
+        // Grupos: primero «Mis Dispositivos» (los que no tienen grupo), después los míos
+        // por nombre y al final los compartidos conmigo.
+        col = col.child(sec("Grupos", None));
+        let ungrouped = self.ungrouped_count();
+        let on_mine = !on_agenda && filter == DevFilter::Ungrouped;
+        col = col.child(
+            my_devices_row("grp-mine", ungrouped, on_mine, p)
+                .drag_over::<DevDrag>(move |s, _, _, _| s.bg(rgb(p.active)).border_color(rgb(MY_DEVICES_COLOR)))
+                .on_drop(cx.listener(|this, d: &DevDrag, _, cx| {
+                    this.move_device_to_group(d.device_id, None, cx);
+                }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.devices_filter = DevFilter::Ungrouped;
+                    this.go(Page::Devices, cx);
+                })),
+        );
+
+        let mut groups = self.groups.clone();
+        groups.sort_by_key(|g| g.name.to_lowercase());
+        let (mine, shared): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| self.group_is_mine(g));
         let group_row = |this: &mut Self, g: crate::DeviceGroupDto, icon: IconName, cx: &mut Context<Self>| {
             let gid = g.id;
             let gname = g.name.clone();
             let perm = g.my_permission.clone();
+            let writable = perm != "read_only";
             let on = !on_agenda && filter == DevFilter::Group(gid);
             let color = this.group_color(gid, p);
             let shared = !g.shares.is_empty() || !this.group_is_mine(&g);
-            row(SharedString::from(format!("grp-{gid}")), icon, g.name.clone(), g.device_count.to_string(), on)
+            let count = this.devices.iter().filter(|d| d.group_id == Some(gid)).count();
+            row(SharedString::from(format!("grp-{gid}")), icon, g.name.clone(), count.to_string(), on)
                 .relative()
-                .child(div().absolute().left(px(10.)).top(px(9.)).size(px(16.)).text_color(rgb(color)).child(Icon::new(icon).size(px(16.))))
-                .when(shared, |d| d.child(div().absolute().right(px(28.)).top(px(10.)).text_color(rgb(p.accent)).child(Icon::new(IconName::Cloud).size(px(13.)))))
+                .child(div().absolute().left(px(10.)).top(px(8.)).size(px(16.)).text_color(rgb(color)).child(Icon::new(icon).size(px(16.))))
+                .when(shared, |d| d.child(div().absolute().right(px(28.)).top(px(9.)).text_color(rgb(p.accent)).child(Icon::new(IconName::Cloud).size(px(13.)))))
+                .when(writable, |d| {
+                    d.drag_over::<DevDrag>(move |s, _, _, _| s.bg(rgb(p.active)).border_color(rgb(p.accent)))
+                        .on_drop(cx.listener(move |this, dr: &DevDrag, _, cx| {
+                            this.move_device_to_group(dr.device_id, Some(gid), cx);
+                        }))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.devices_filter = DevFilter::Group(gid);
                     this.go(Page::Devices, cx);
@@ -1730,22 +1819,24 @@ impl Client {
             col = col.child(r);
         }
 
+        col = col.child(sec("Compartidos conmigo", None));
+        if shared.is_empty() {
+            col = col.child(
+                div()
+                    .px(px(10.))
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgb(p.faint))
+                    .child("Nadie compartió grupos con vos."),
+            );
+        }
+        for g in shared {
+            let r = group_row(self, g, IconName::Users, cx);
+            col = col.child(r);
+        }
+
         col = col
-            .child(sec(
-                "Contactos",
-                Some(
-                    icon_btn_sm("grp-add-contact", IconName::UserPlus, "Agregar contacto", false, p).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            if this.auth.is_none() {
-                                this.login_open = true;
-                                cx.notify();
-                            } else {
-                                this.open_add_contact_modal(None, window, cx);
-                            }
-                        },
-                    )),
-                ),
-            ))
+            .child(sec("Contactos", None))
             .child(
                 row(
                     "grp-agenda".into(),
@@ -1785,36 +1876,6 @@ impl Client {
                         }
                     })),
             );
-        }
-
-        col = col.child(sec(
-            "Compartidos",
-            Some(
-                icon_btn_sm("grp-new", IconName::FolderPlus, "Nuevo grupo", false, p).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        if this.auth.is_none() {
-                            this.login_open = true;
-                            cx.notify();
-                        } else {
-                            this.open_create_group_modal(window, cx);
-                        }
-                    },
-                )),
-            ),
-        ));
-        if shared.is_empty() {
-            col = col.child(
-                div()
-                    .px(px(10.))
-                    .py_1()
-                    .text_xs()
-                    .text_color(rgb(p.faint))
-                    .child("Nadie compartió grupos con vos."),
-            );
-        }
-        for g in shared {
-            let r = group_row(self, g, IconName::Users, cx);
-            col = col.child(r);
         }
         div().h_full().child(col)
     }
@@ -1885,6 +1946,7 @@ impl Client {
                     DevFilter::All => "Todos los equipos".to_string(),
                     DevFilter::Favorites => "Favoritos".to_string(),
                     DevFilter::Recent => "Conexiones recientes".to_string(),
+                    DevFilter::Ungrouped => MY_DEVICES.to_string(),
                     DevFilter::Group(gid) => self
                         .groups
                         .iter()
@@ -1956,7 +2018,7 @@ impl Client {
         if self.show_add_device_form && self.auth.is_some() {
             let group_idx = self.assign_group_idx;
             let gname = if group_idx == 0 {
-                "Sin grupo".to_string()
+                MY_DEVICES.to_string()
             } else {
                 self.groups.get(group_idx - 1).map(|g| g.name.clone()).unwrap_or_else(|| "?".into())
             };
@@ -2171,6 +2233,7 @@ impl Client {
             .filter(|d| match filter {
                 DevFilter::All | DevFilter::Recent => true,
                 DevFilter::Favorites => fav_ids.contains(&d.id),
+                DevFilter::Ungrouped => self.is_ungrouped(d),
                 DevFilter::Group(gid) => d.group_id == Some(gid),
             })
             .cloned()
@@ -2184,7 +2247,8 @@ impl Client {
                     .text_color(rgb(p.muted))
                     .child(match filter {
                         DevFilter::Favorites => "Marcá equipos como favoritos desde su menú para verlos acá.",
-                        DevFilter::Group(_) => "Este grupo todavía no tiene equipos.",
+                        DevFilter::Group(_) => "Este grupo todavía no tiene equipos. Arrastrá uno acá.",
+                        DevFilter::Ungrouped => "Acá aparecen los equipos que no están en ningún grupo.",
                         _ => "Todavía no hay equipos. Usá + para agregar uno o conectate por ID.",
                     }),
             );
@@ -2224,9 +2288,11 @@ impl Client {
             let (h1, h2, h3, h4, h5) = (label.clone(), label.clone(), label.clone(), label.clone(), label.clone());
             let code1 = d.public_code.clone();
             let code2 = d.public_code.clone();
+            let drag = DevDrag { device_id: did, label: label.clone(), online, p };
             table = table.child(
                 div()
                     .id(SharedString::from(format!("row-dev-{did}")))
+                    .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
                     .group(rowg.clone())
                     .flex()
                     .items_center()
@@ -2872,27 +2938,211 @@ impl Client {
         let _ = self.cfg.save(&self.config_path);
     }
 
+    /// Equipos sin grupo (o con un grupo que ya no veo): van a «Mis Dispositivos».
+    pub fn is_ungrouped(&self, d: &agentdesk_protocol::DeviceDto) -> bool {
+        d.group_id.is_none_or(|g| !self.groups.iter().any(|x| x.id == g))
+    }
+
+    pub fn ungrouped_count(&self) -> usize {
+        self.devices.iter().filter(|d| self.is_ungrouped(d)).count()
+    }
+
+    /// Abre el diálogo «Agregar» (grupo, dispositivo o usuario).
+    pub fn open_add_hub(&mut self, group: Option<Uuid>, cx: &mut Context<Self>) {
+        self.dev_ctx_menu = None;
+        self.grp_ctx_menu = None;
+        self.plus_menu_open = false;
+        if self.auth.is_none() {
+            self.login_open = true;
+        } else {
+            self.add_hub = Some(group);
+        }
+        cx.notify();
+    }
+
+    pub fn render_add_hub(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let group = self.add_hub?;
+        let gname = group.and_then(|g| self.groups.iter().find(|x| x.id == g)).map(|g| g.name.clone());
+        let tile = |id: &'static str, icon: IconName, color: u32, title: &'static str, hint: &'static str| {
+            div()
+                .id(id)
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(18.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(rgb(p.border))
+                .bg(rgb(p.canvas))
+                .cursor_pointer()
+                .hover(|s| s.border_color(rgb(color)).bg(rgb(p.raised)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(48.))
+                        .rounded_full()
+                        .bg(rgba((color << 8) | 0x26))
+                        .text_color(rgb(color))
+                        .child(Icon::new(icon).size(px(24.))),
+                )
+                .child(div().text_sm().font_semibold().child(title))
+                .child(div().text_xs().text_align(TextAlign::Center).text_color(rgb(p.muted)).child(hint))
+        };
+        let extra = |id: &'static str, icon: IconName, text: &'static str| {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .hover(|s| s.bg(rgb(p.raised)).text_color(rgb(p.text)))
+                .child(Icon::new(icon).size(px(14.)))
+                .child(text)
+        };
+        Some(
+            div()
+                .id("add-hub-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000088))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.add_hub = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .w(px(500.))
+                        .p(px(20.))
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.panel))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(Icon::new(IconName::Plus).size(px(18.)).text_color(rgb(p.accent)))
+                                .child(div().text_base().font_semibold().child("Agregar"))
+                                .when_some(gname.clone(), |d, g| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .text_xs()
+                                            .text_color(rgb(p.muted))
+                                            .child(Icon::new(IconName::Folder).size(px(13.)))
+                                            .child(g),
+                                    )
+                                })
+                                .child(div().flex_1())
+                                .child(icon_btn_sm("add-hub-close", IconName::X, "Cerrar", false, p).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.add_hub = None;
+                                        cx.notify();
+                                    },
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(10.))
+                                .child(
+                                    tile("add-hub-group", IconName::FolderPlus, 0xF5A524, "Grupo", "Carpeta para ordenar equipos")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.add_hub = None;
+                                            this.open_create_group_modal(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    tile("add-hub-device", IconName::Monitor, p.accent, "Dispositivo", "Registrar un equipo por ID o email")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.add_hub = None;
+                                            this.open_add_computer_modal(group, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    tile("add-hub-user", IconName::UserPlus, 0x2BC46A, "Usuario", "Contacto en la libreta")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.add_hub = None;
+                                            this.open_add_contact_modal(group, window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .pt(px(10.))
+                                .border_t_1()
+                                .border_color(rgb(p.border))
+                                .child(extra("add-hub-linux", IconName::SquareTerminal, "Servidor Linux").on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.add_hub = None;
+                                        this.open_agent_install(group, cx);
+                                    },
+                                )))
+                                .child(extra("add-hub-token", IconName::KeyRound, "Token de enrolamiento").on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.add_hub = None;
+                                        this.create_enrollment(cx);
+                                        this.go(Page::Devices, cx);
+                                    },
+                                ))),
+                        ),
+                ),
+        )
+    }
+
     fn render_device_tree(&mut self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
         let q = self.tree_filter_in.read(cx).value().trim().to_lowercase();
 
+        // Barra de herramientas arriba de todos los grupos.
         let toolbar = div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap(px(2.))
             .px(px(20.))
             .pt_1()
             .pb(px(10.))
-            .child(Icon::new(IconName::FolderTree).size(px(16.)).text_color(rgb(p.muted)))
-            .child(div().text_sm().font_semibold().child("Libreta"))
-            .child(div().text_xs().text_color(rgb(p.faint)).child(format!(
-                "{} grupos · {} equipos",
-                self.groups.len(),
-                self.devices.len()
-            )))
-            .child(div().flex_1())
+            .child(add_btn("tree-add", p).on_click(cx.listener(|this, _, _, cx| this.open_add_hub(None, cx))))
             .child(
-                icon_btn_sm("tree-expand-all", IconName::ChevronDown, "Expandir todo", false, p).on_click(cx.listener(
+                icon_btn_sm("tree-new-group", IconName::FolderPlus, "Nuevo grupo", false, p).on_click(cx.listener(
+                    |this, _, window, cx| this.open_create_group_modal(window, cx),
+                )),
+            )
+            .child(
+                icon_btn_sm("tree-add-user", IconName::UserPlus, "Agregar usuario", false, p).on_click(cx.listener(
+                    |this, _, window, cx| this.open_add_contact_modal(None, window, cx),
+                )),
+            )
+            .child(vsep(p))
+            .child(
+                icon_btn_sm("tree-expand-all", IconName::ChevronsUpDown, "Expandir todo", false, p).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.cfg.tree_collapsed.clear();
                         let _ = this.cfg.save(&this.config_path);
@@ -2901,7 +3151,7 @@ impl Client {
                 )),
             )
             .child(
-                icon_btn_sm("tree-collapse-all", IconName::ChevronRight, "Contraer todo", false, p).on_click(
+                icon_btn_sm("tree-collapse-all", IconName::ChevronsDownUp, "Contraer todo", false, p).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.cfg.tree_collapsed = this.groups.iter().map(|g| g.id.to_string()).collect();
                         this.cfg.tree_collapsed.push("none".into());
@@ -2911,11 +3161,6 @@ impl Client {
                 ),
             )
             .child(
-                icon_btn_sm("tree-new-group", IconName::FolderPlus, "Nuevo grupo", false, p).on_click(cx.listener(
-                    |this, _, window, cx| this.open_create_group_modal(window, cx),
-                )),
-            )
-            .child(
                 icon_btn_sm("tree-refresh", IconName::RefreshCw, "Actualizar", false, p).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.load_devices(cx);
@@ -2923,6 +3168,12 @@ impl Client {
                     },
                 )),
             )
+            .child(div().flex_1())
+            .child(div().text_xs().text_color(rgb(p.faint)).child(format!(
+                "{} grupos · {} equipos",
+                self.groups.len() + 1,
+                self.devices.len()
+            )))
             .child(
                 icon_btn_sm("tree-off", IconName::LayoutList, "Vista de lista", false, p).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -2943,26 +3194,16 @@ impl Client {
             .pb_4()
             .overflow_y_scrollbar();
 
-        // Grupos propios primero, después los compartidos conmigo; al final "Sin grupo".
+        // Orden: «Mis Dispositivos» (sin grupo) siempre primero, después mis grupos por
+        // nombre y al final los compartidos conmigo.
         let mut groups = self.groups.clone();
         groups.sort_by_key(|g| (!self.group_is_mine(g), g.name.to_lowercase()));
-        let mut sections: Vec<(Option<crate::DeviceGroupDto>, Vec<agentdesk_protocol::DeviceDto>)> = groups
-            .into_iter()
-            .map(|g| {
-                let devs = self.devices.iter().filter(|d| d.group_id == Some(g.id)).cloned().collect();
-                (Some(g), devs)
-            })
-            .collect();
-        let known: std::collections::HashSet<Uuid> = self.groups.iter().map(|g| g.id).collect();
-        let loose: Vec<_> = self
-            .devices
-            .iter()
-            .filter(|d| d.group_id.is_none_or(|g| !known.contains(&g)))
-            .cloned()
-            .collect();
-        if !loose.is_empty() {
-            sections.push((None, loose));
-        }
+        let loose: Vec<_> = self.devices.iter().filter(|d| self.is_ungrouped(d)).cloned().collect();
+        let mut sections: Vec<(Option<crate::DeviceGroupDto>, Vec<agentdesk_protocol::DeviceDto>)> = vec![(None, loose)];
+        sections.extend(groups.into_iter().map(|g| {
+            let devs = self.devices.iter().filter(|d| d.group_id == Some(g.id)).cloned().collect();
+            (Some(g), devs)
+        }));
 
         for (g, mut devs) in sections {
             let key = g.as_ref().map(|g| g.id.to_string()).unwrap_or_else(|| "none".into());
@@ -2976,8 +3217,8 @@ impl Client {
                     .unwrap_or_else(|| d.hostname.clone())
             };
             if !q.is_empty() {
-                let gmatch = g.as_ref().is_some_and(|g| g.name.to_lowercase().contains(&q));
-                if !gmatch {
+                let gname = g.as_ref().map(|g| g.name.clone()).unwrap_or_else(|| MY_DEVICES.to_string());
+                if !gname.to_lowercase().contains(&q) {
                     devs.retain(|d| {
                         label_of(d).to_lowercase().contains(&q) || d.public_code.replace(' ', "").contains(&q.replace(' ', ""))
                     });
@@ -2988,19 +3229,27 @@ impl Client {
             }
             let collapsed = q.is_empty() && self.cfg.tree_collapsed.contains(&key);
             let online_n = devs.iter().filter(|d| d.status.to_lowercase().contains("online")).count();
+            let is_mine_default = g.is_none();
             let (name, color, shared, owned_share) = match &g {
                 Some(g) => {
                     let mine = self.group_is_mine(g);
                     (g.name.clone(), self.group_color(g.id, p), !mine || !g.shares.is_empty(), mine && !g.shares.is_empty())
                 }
-                None => ("Sin grupo".to_string(), p.faint, false, false),
+                None => (MY_DEVICES.to_string(), MY_DEVICES_COLOR, false, false),
             };
+            let writable = g.as_ref().is_none_or(|g| g.my_permission != "read_only");
             let share_tip: SharedString = match &g {
                 Some(g) if owned_share => format!("Compartido con {} persona(s)", g.shares.len()).into(),
                 Some(g) if shared => format!("Compartido por {}", g.owner_email).into(),
                 _ => "".into(),
             };
+            let gid_opt = g.as_ref().map(|g| g.id);
             let key2 = key.clone();
+            let folder_icon = match (is_mine_default, collapsed) {
+                (true, _) => IconName::House,
+                (false, true) => IconName::Folder,
+                (false, false) => IconName::FolderOpen,
+            };
             let mut row = div()
                 .id(SharedString::from(format!("tree-g-{key}")))
                 .flex()
@@ -3010,19 +3259,31 @@ impl Client {
                 .px(px(8.))
                 .mt(px(2.))
                 .rounded(px(8.))
+                .border_1()
+                .border_color(transparent_black())
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.raised)))
+                .when(is_mine_default, |d| d.bg(rgba((MY_DEVICES_COLOR << 8) | 0x1A)))
+                .hover(move |s| {
+                    if is_mine_default {
+                        s.bg(rgba((MY_DEVICES_COLOR << 8) | 0x30))
+                    } else {
+                        s.bg(rgb(p.raised))
+                    }
+                })
                 .child(
                     Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
                         .size(px(14.))
                         .text_color(rgb(p.faint)),
                 )
+                .child(Icon::new(folder_icon).size(px(18.)).text_color(rgb(color)))
                 .child(
-                    Icon::new(if collapsed { IconName::Folder } else { IconName::FolderOpen })
-                        .size(px(18.))
-                        .text_color(rgb(color)),
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .truncate()
+                        .when(is_mine_default, |d| d.text_color(rgb(MY_DEVICES_COLOR)))
+                        .child(name.clone()),
                 )
-                .child(div().text_sm().font_semibold().truncate().child(name.clone()))
                 .when(shared, |d| {
                     d.child(
                         div()
@@ -3033,19 +3294,13 @@ impl Client {
                     )
                 })
                 .child(div().flex_1())
-                .when_some(g.as_ref().map(|g| g.id), |d, gid| {
+                .when(writable, |d| {
                     d.child(
-                        icon_btn_sm(
-                            SharedString::from(format!("tree-add-{key}")),
-                            IconName::Plus,
-                            "Agregar equipos a este grupo",
-                            false,
-                            p,
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.open_add_computer_modal(Some(gid), window, cx);
-                        })),
+                        icon_btn_sm(SharedString::from(format!("tree-add-{key}")), IconName::Plus, "Agregar aquí", false, p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_add_hub(gid_opt, cx);
+                            })),
                     )
                 })
                 .child(
@@ -3063,6 +3318,15 @@ impl Client {
                     let _ = this.cfg.save(&this.config_path);
                     cx.notify();
                 }));
+            // Soltar un equipo arrastrado sobre la carpeta lo mueve a ese grupo.
+            if writable {
+                let accent = if is_mine_default { MY_DEVICES_COLOR } else { p.accent };
+                row = row
+                    .drag_over::<DevDrag>(move |s, _, _, _| s.bg(rgb(p.active)).border_color(rgb(accent)))
+                    .on_drop(cx.listener(move |this, d: &DevDrag, _, cx| {
+                        this.move_device_to_group(d.device_id, gid_opt, cx);
+                    }));
+            }
             if let Some(g) = &g {
                 let (gid, gname, perm) = (g.id, g.name.clone(), g.my_permission.clone());
                 row = row.on_mouse_down(
@@ -3085,7 +3349,11 @@ impl Client {
             }
             if devs.is_empty() {
                 tree = tree.child(
-                    div().pl(px(52.)).py(px(6.)).text_xs().text_color(rgb(p.faint)).child("Sin equipos"),
+                    div().pl(px(52.)).py(px(6.)).text_xs().text_color(rgb(p.faint)).child(if is_mine_default {
+                        "Arrastrá equipos acá para sacarlos de su grupo"
+                    } else {
+                        "Sin equipos · arrastrá uno acá"
+                    }),
                 );
             }
             for d in devs {
@@ -3097,6 +3365,7 @@ impl Client {
                 let (l1, l2, l3, l4) = (label.clone(), label.clone(), label.clone(), label.clone());
                 let code = d.public_code.clone();
                 let rowg = SharedString::from(format!("trow-{did}"));
+                let drag = DevDrag { device_id: did, label: label.clone(), online, p };
                 tree = tree.child(
                     div()
                         .id(SharedString::from(format!("tree-d-{did}")))
@@ -3152,6 +3421,7 @@ impl Client {
                                     )
                                 }),
                         )
+                        .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                             this.selected_device_id = Some(did);
                             // Doble clic conecta, como en la lista.
@@ -3180,11 +3450,6 @@ impl Client {
                 );
             }
         }
-        if self.devices.is_empty() && self.groups.is_empty() {
-            tree = tree.child(
-                div().px_3().py_4().text_sm().text_color(rgb(p.muted)).child("Todavía no hay grupos ni equipos."),
-            );
-        }
 
         div()
             .flex()
@@ -3196,4 +3461,83 @@ impl Client {
             .child(div().px(px(20.)).pb_2().child(Input::new(&self.tree_filter_in)))
             .child(tree)
     }
+}
+
+/// Grupo por defecto con los equipos que no están en ningún grupo.
+pub const MY_DEVICES: &str = "Mis Dispositivos";
+/// Color propio de «Mis Dispositivos», distinto del de las carpetas.
+pub const MY_DEVICES_COLOR: u32 = 0x14B8A6;
+
+/// Equipo que se está arrastrando entre grupos. También es la vista que sigue al cursor.
+#[derive(Clone)]
+pub struct DevDrag {
+    pub device_id: Uuid,
+    pub label: String,
+    pub online: bool,
+    pub p: Palette,
+}
+
+impl Render for DevDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = self.p;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(p.accent))
+            .bg(rgb(p.panel))
+            .text_color(rgb(p.text))
+            .text_sm()
+            .font_medium()
+            .shadow_lg()
+            .child(dot(if self.online { p.success } else { p.faint }))
+            .child(Icon::new(IconName::Monitor).size(px(14.)).text_color(rgb(p.accent)))
+            .child(self.label.clone())
+    }
+}
+
+/// Botón «+» destacado de las barras de la libreta.
+fn add_btn(id: &'static str, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(28.))
+        .mr(px(4.))
+        .rounded(px(8.))
+        .bg(rgb(p.accent))
+        .text_color(rgb(0xFFFFFF))
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.85))
+        .child(Icon::new(IconName::Plus).size(px(16.)))
+        .tooltip(tip("Agregar: grupo, dispositivo o usuario"))
+}
+
+/// Fila de «Mis Dispositivos» en la columna de grupos, con su color propio.
+fn my_devices_row(id: &'static str, count: usize, on: bool, p: Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(9.))
+        .h(px(34.))
+        .px(px(10.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(transparent_black())
+        .cursor_pointer()
+        .text_sm()
+        .font_semibold()
+        .text_color(rgb(MY_DEVICES_COLOR))
+        .bg(rgba((MY_DEVICES_COLOR << 8) | if on { 0x38 } else { 0x1A }))
+        .hover(|s| s.bg(rgba((MY_DEVICES_COLOR << 8) | 0x30)))
+        .child(Icon::new(IconName::House).size(px(16.)))
+        .child(div().flex_1().min_w_0().truncate().child(MY_DEVICES))
+        .child(div().text_xs().font_normal().text_color(rgb(p.faint)).child(count.to_string()))
 }

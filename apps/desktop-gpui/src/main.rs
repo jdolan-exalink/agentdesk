@@ -648,6 +648,8 @@ pub struct Client {
     pub palette_query: Entity<InputState>,
     pub palette_sel: usize,
     pub plus_menu_open: bool,
+    /// Diálogo «Agregar» de la libreta (grupo, dispositivo o usuario); lleva el grupo de contexto.
+    pub add_hub: Option<Option<Uuid>>,
     pub devices_filter: shell::DevFilter,
     pub drawer_tab: &'static str,
     pub monitor_tab: &'static str,
@@ -903,6 +905,7 @@ impl Client {
             palette_query: mk(window, cx, "Buscá un equipo, un ID o una acción", "", false),
             palette_sel: 0,
             plus_menu_open: false,
+            add_hub: None,
             devices_filter: shell::DevFilter::All,
             drawer_tab: "general",
             monitor_tab: "metrics",
@@ -2458,6 +2461,7 @@ impl Client {
         self.sharing_group_id = None;
         self.add_computer_modal_group = None;
         self.add_contact_modal_group = None;
+        self.add_hub = None;
         self.oc_selection = None;
         self.groups_initialized = false;
         self.group_action_msg.clear();
@@ -2837,6 +2841,17 @@ impl Client {
     }
 
     pub fn move_device_to_group(&mut self, device_id: Uuid, group_id: Option<Uuid>, cx: &mut Context<Self>) {
+        // Se ve al instante (arrastrar y soltar, menú «Mover a»); la recarga confirma.
+        if let Some(d) = self.devices.iter_mut().find(|d| d.id == device_id) {
+            if d.group_id == group_id {
+                return;
+            }
+            d.group_id = group_id;
+            cx.notify();
+        }
+        if self.auth.as_ref().is_some_and(|a| a.token == "demo") {
+            return;
+        }
         let Some(auth) = &self.auth else { return };
         let base = self.base_url(cx);
         let tok = auth.token.clone();
@@ -5334,8 +5349,10 @@ impl Render for Client {
         let search_pop = self.render_search_dropdown(p, cx);
         let acct_pop = self.render_account_menu_overlay(p, cx);
         let reconn_pop = self.render_reconnect_dialog(p, cx);
-        let ctx_pop = self.render_device_context_menu(p, cx);
-        let grp_ctx_pop = self.render_group_context_menu(p, cx);
+        let viewport = window.viewport_size();
+        let ctx_pop = self.render_device_context_menu(p, viewport, cx);
+        let grp_ctx_pop = self.render_group_context_menu(p, viewport, cx);
+        let add_hub_pop = self.render_add_hub(p, cx);
         let edit_pop = self.render_edit_device_dialog(p, cx);
         let group_modal_pop = self.render_group_modal(p, cx);
         let share_group_pop = self.render_share_group_modal(p, cx);
@@ -5416,6 +5433,7 @@ impl Render for Client {
             .when_some(share_group_pop, |this, pop| this.child(pop))
             .when_some(add_comp_pop, |this, pop| this.child(pop))
             .when_some(add_contact_pop, |this, pop| this.child(pop))
+            .when_some(add_hub_pop, |this, pop| this.child(pop))
             .when(self.login_open, |this| this.child(self.render_login_dialog(p, cx)))
             .when(self.change_pw_open, |this| this.child(self.render_change_pw_dialog(p, cx)))
             .when_some(term_pop, |this, pop| this.child(pop))
@@ -5600,85 +5618,189 @@ impl Client {
         )
     }
 
-    fn render_device_context_menu(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_device_context_menu(
+        &mut self,
+        p: Palette,
+        viewport: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         let menu = self.dev_ctx_menu.clone()?;
+        const MENU_W: f32 = 236.;
+        const SUB_W: f32 = 230.;
+        const ROW: f32 = 32.;
+        const HEAD: f32 = 46.;
         let x: f32 = menu.pos.x.into();
         let y: f32 = menu.pos.y.into();
-        let left_px = x.clamp(16.0, 720.0);
-        let top_px = y.clamp(48.0, 340.0);
+        let vw: f32 = viewport.width.into();
+        let vh: f32 = viewport.height.into();
         let did_opt = menu.device_id;
         let aid_opt = menu.agenda_id;
         let hidx_opt = menu.history_idx;
         let host = menu.hostname.clone();
         let conn_code = menu.connection_id.clone();
+        let dev = did_opt.and_then(|did| self.devices.iter().find(|d| d.id == did).cloned());
+        let online = dev.as_ref().is_some_and(|d| d.status.to_lowercase().contains("online"));
+        let cur_group = dev.as_ref().and_then(|d| d.group_id);
+        let n_items = 6 + usize::from(did_opt.is_some()) + usize::from(dev.is_some() && !online);
+        let menu_h = HEAD + n_items as f32 * ROW + 28.;
+        let left_px = x.min(vw - MENU_W - SUB_W - 12.).max(8.);
+        let top_px = y.min(vh - menu_h - 8.).max(8.);
 
-        let item = |id: &'static str, icon: IconName, label: &'static str, danger: bool| {
+        let item = |id: &'static str, icon: IconName, label: &'static str, danger: bool, sub: bool| {
+            let fg = if danger { p.danger } else { p.text };
             div()
                 .id(id)
                 .flex()
                 .items_center()
-                .justify_between()
-                .px_3()
-                .py(px(6.))
-                .rounded_md()
+                .gap(px(10.))
+                .h(px(ROW - 2.))
+                .px(px(10.))
+                .rounded(px(7.))
                 .cursor_pointer()
-                .text_xs()
-                .text_color(rgb(if danger { p.danger } else { p.text }))
+                .text_sm()
+                .text_color(rgb(fg))
                 .hover(|s| s.bg(rgb(p.raised)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(Icon::new(icon).size(px(15.)).text_color(rgb(if danger { p.danger } else { p.muted })))
-                        .child(label),
-                )
+                .child(Icon::new(icon).size(px(16.)).text_color(rgb(if danger { p.danger } else { p.muted })))
+                .child(div().flex_1().child(label))
+                .when(sub, |d| d.child(Icon::new(IconName::ChevronRight).size(px(14.)).text_color(rgb(p.faint))))
         };
-
-        let mut sub_div: Option<Div> = None;
-        if menu.submenu == Some("move") {
-            let mut move_box = div()
-                .w(px(220.))
+        // Al pasar por una entrada normal se cierra el submenú abierto.
+        let close_sub = |this: &mut Self, hovered: &bool, cx: &mut Context<Self>| {
+            if *hovered {
+                if let Some(m) = &mut this.dev_ctx_menu {
+                    if m.submenu.is_some() {
+                        m.submenu = None;
+                        cx.notify();
+                    }
+                }
+            }
+        };
+        let sub_box = |p: Palette| {
+            div()
+                .w(px(SUB_W))
                 .flex()
                 .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded_lg()
+                .gap(px(2.))
+                .p(px(6.))
+                .rounded(px(10.))
                 .border_1()
                 .border_color(rgb(p.border))
                 .bg(rgb(p.panel))
                 .shadow_lg()
-                .child(
-                    div()
-                        .id("ctx-mv-none")
-                        .px_3()
-                        .py(px(6.))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_xs()
-                        .hover(|s| s.bg(rgb(p.raised)))
-                        .child("Mis dispositivos gestionados (Sin grupo)")
-                        .on_click(cx.listener(move |this, _, _, cx| {
+        };
+
+        let mut sub_div: Option<Div> = None;
+        if menu.submenu == Some("connect") {
+            let (h1, h2, h3, h4) = (host.clone(), host.clone(), host.clone(), host.clone());
+            let c_pw = conn_code.clone();
+            let c_conf = conn_code.clone();
+            sub_div = Some(
+                sub_box(p)
+                    .mt(px(HEAD))
+                    .child(item("ctx-conn-confirm", IconName::MousePointer2, "Control remoto", false, false).on_click(
+                        cx.listener(move |this, _, window, cx| {
                             this.dev_ctx_menu = None;
                             if let Some(did) = did_opt {
-                                this.move_device_to_group(did, None, cx);
+                                this.start_managed_session_with_panel(did, None, true, h1.clone(), None, cx);
+                            } else if let Some(idx) = hidx_opt {
+                                this.reconnect_from_history(idx, Some(window), cx);
+                            } else {
+                                this.connect_status = format!("Solicitud pendiente en {c_conf}");
                             }
                             cx.notify();
-                        })),
-                );
-            for g in self.groups.iter().filter(|g| g.my_permission != "read_only").cloned() {
+                        }),
+                    ))
+                    .child(item("ctx-conn-pw", IconName::KeyRound, "Con contraseña", false, false).on_click(cx.listener(
+                        move |this, _, window, cx| {
+                            this.dev_ctx_menu = None;
+                            let code = if c_pw.trim().is_empty() { h2.clone() } else { c_pw.clone() };
+                            let code_fill = code.clone();
+                            this.quick_id = cx.new(|cx| {
+                                InputState::new(window, cx)
+                                    .placeholder("ID de equipo (ej: 123 456 789)")
+                                    .default_value(code_fill)
+                            });
+                            this.bind_quick_connect_enter(&this.quick_id, window, cx);
+                            this.bind_quick_id_menu(&this.quick_id, window, cx);
+                            this.initiate_connect_by_id(code, true, Some(window), cx);
+                            cx.notify();
+                        },
+                    )))
+                    .when_some(did_opt, |d, did| {
+                        d.child(item("ctx-conn-view", IconName::Eye, "Solo ver", false, false).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.dev_ctx_menu = None;
+                                this.start_managed_session_with_panel(did, None, false, h3.clone(), None, cx);
+                                cx.notify();
+                            },
+                        )))
+                        .child(item("ctx-files", IconName::FolderUp, "Transferir archivos", false, false).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.dev_ctx_menu = None;
+                                this.start_managed_session_with_panel(did, None, true, h4.clone(), Some("files"), cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(item("ctx-rmm", IconName::SquareTerminal, "Terminal y diagnóstico", false, false).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.dev_ctx_menu = None;
+                                if let Some(idx) = this.devices.iter().position(|d| d.id == did) {
+                                    this.rmm_device_idx = idx;
+                                }
+                                this.page = Page::Monitoring;
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            );
+        } else if menu.submenu == Some("move") {
+            let mine_color = crate::shell::MY_DEVICES_COLOR;
+            let mut move_box = sub_box(p).mt(px(HEAD + 3. * ROW)).child(
+                div()
+                    .id("ctx-mv-none")
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(ROW - 2.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_medium()
+                    .hover(|s| s.bg(rgb(p.raised)))
+                    .child(Icon::new(IconName::House).size(px(16.)).text_color(rgb(mine_color)))
+                    .child(div().flex_1().child(crate::shell::MY_DEVICES))
+                    .when(cur_group.is_none(), |d| d.child(Icon::new(IconName::Check).size(px(14.)).text_color(rgb(p.accent))))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dev_ctx_menu = None;
+                        if let Some(did) = did_opt {
+                            this.move_device_to_group(did, None, cx);
+                        }
+                        cx.notify();
+                    })),
+            );
+            let mut groups: Vec<_> = self.groups.iter().filter(|g| g.my_permission != "read_only").cloned().collect();
+            groups.sort_by_key(|g| (!self.group_is_mine(g), g.name.to_lowercase()));
+            for g in groups {
                 let gid = g.id;
-                let gname = g.name.clone();
+                let color = self.group_color(gid, p);
                 move_box = move_box.child(
                     div()
                         .id(SharedString::from(format!("ctx-mv-{gid}")))
-                        .px_3()
-                        .py(px(6.))
-                        .rounded_md()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .h(px(ROW - 2.))
+                        .px(px(10.))
+                        .rounded(px(7.))
                         .cursor_pointer()
-                        .text_xs()
+                        .text_sm()
                         .hover(|s| s.bg(rgb(p.raised)))
-                        .child(gname)
+                        .child(Icon::new(IconName::Folder).size(px(16.)).text_color(rgb(color)))
+                        .child(div().flex_1().min_w_0().truncate().child(g.name.clone()))
+                        .when(cur_group == Some(gid), |d| {
+                            d.child(Icon::new(IconName::Check).size(px(14.)).text_color(rgb(p.accent)))
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.dev_ctx_menu = None;
                             this.expanded_groups.insert(gid);
@@ -5692,15 +5814,19 @@ impl Client {
             sub_div = Some(move_box);
         }
 
-        let h1 = host.clone();
-        let h2 = host.clone();
-        let h3 = host.clone();
-        let h4 = host.clone();
+        fn open_sub(this: &mut Client, which: &'static str, cx: &mut Context<Client>) {
+            if let Some(m) = &mut this.dev_ctx_menu {
+                if m.submenu != Some(which) {
+                    m.submenu = Some(which);
+                    cx.notify();
+                }
+            }
+        }
         let h_edit = host.clone();
+        let h_det = host.clone();
         let h_msg = host.clone();
         let h_wol = host.clone();
-        let c_pw = conn_code.clone();
-        let c_conf = conn_code.clone();
+        let head_id = if conn_code.trim().is_empty() { String::new() } else { crate::ui::group_id(&conn_code) };
 
         Some(
             div()
@@ -5733,147 +5859,157 @@ impl Client {
                         .top(px(top_px))
                         .flex()
                         .items_start()
-                        .gap_1()
+                        .gap(px(4.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
                         .child(
                             div()
-                                .w(px(250.))
+                                .w(px(MENU_W))
                                 .flex()
                                 .flex_col()
-                                .gap_1()
-                                .p_2()
-                                .rounded_lg()
+                                .gap(px(2.))
+                                .p(px(6.))
+                                .rounded(px(10.))
                                 .border_1()
                                 .border_color(rgb(p.border))
                                 .bg(rgb(p.panel))
                                 .shadow_lg()
-                                .child(item("ctx-conn-confirm", IconName::MousePointer2, "Control remoto (pedir confirmación)", false).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.dev_ctx_menu = None;
-                                        if let Some(did) = did_opt {
-                                            this.start_managed_session_with_panel(did, None, true, h1.clone(), None, cx);
-                                        } else if let Some(idx) = hidx_opt {
-                                            this.reconnect_from_history(idx, Some(window), cx);
-                                        } else {
-                                            this.connect_status = format!("Solicitud pendiente en {c_conf}");
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(item("ctx-conn-pw", IconName::KeyRound, "Control remoto (mediante contraseña)", false).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.dev_ctx_menu = None;
-                                        let code = if c_pw.trim().is_empty() { h2.clone() } else { c_pw.clone() };
-                                        let code_fill = code.clone();
-                                        this.quick_id = cx.new(|cx| {
-                                            InputState::new(window, cx)
-                                                .placeholder("ID de equipo (ej: 123 456 789)")
-                                                .default_value(code_fill)
-                                        });
-                                        this.bind_quick_connect_enter(&this.quick_id, window, cx);
-                                        this.bind_quick_id_menu(&this.quick_id, window, cx);
-                                        this.initiate_connect_by_id(code, true, Some(window), cx);
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(item("ctx-conn-view", IconName::Eye, "Presentación (solo vista)", false).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.dev_ctx_menu = None;
-                                        if let Some(did) = did_opt {
-                                            this.start_managed_session_with_panel(did, None, false, h3.clone(), None, cx);
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
-                                .child(item("ctx-msg", IconName::MessageSquare, "Enviar un mensaje de chat", false).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.dev_ctx_menu = None;
-                                        if let Some(did) = did_opt {
-                                            this.start_managed_session_with_panel(did, None, true, h_msg.clone(), Some("chat"), cx);
-                                        } else {
-                                            this.page = Page::Support;
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(item("ctx-files", IconName::FolderUp, "Transferencia de archivos", false).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.dev_ctx_menu = None;
-                                        if let Some(did) = did_opt {
-                                            this.start_managed_session_with_panel(did, None, true, h4.clone(), Some("files"), cx);
-                                        }
-                                        cx.notify();
-                                    }),
-                                ))
-                                .when(did_opt.is_some(), |this| {
-                                    let did = did_opt.unwrap();
-                                    let h_w = h_wol.clone();
-                                    this.child(item("ctx-wol", IconName::Power, "Encender (Wake-on-LAN)", false).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.dev_ctx_menu = None;
-                                            this.trigger_wol(did, h_w.clone(), cx);
-                                        }),
-                                    ))
-                                    .child(item("ctx-rmm", IconName::Activity, "Diagnóstico y Terminal (RMM)", false).on_click(
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.dev_ctx_menu = None;
-                                            if let Some(idx) = this.devices.iter().position(|d| d.id == did) {
-                                                this.rmm_device_idx = idx;
+                                .child(
+                                    div()
+                                        .h(px(HEAD - 6.))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(10.))
+                                        .px(px(10.))
+                                        .mb(px(4.))
+                                        .border_b_1()
+                                        .border_color(rgb(p.border))
+                                        .child(crate::ui::dot(if online { p.success } else { p.faint }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .min_w_0()
+                                                .child(div().text_sm().font_semibold().truncate().child(host.clone()))
+                                                .when(!head_id.is_empty(), |d| {
+                                                    d.child(
+                                                        div()
+                                                            .font_family(crate::ui::MONO)
+                                                            .text_xs()
+                                                            .text_color(rgb(p.faint))
+                                                            .child(head_id.clone()),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    item("ctx-connect", IconName::Cable, "Conectar", false, true)
+                                        .when(menu.submenu == Some("connect"), |d| d.bg(rgb(p.raised)))
+                                        .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                            if *h {
+                                                open_sub(this, "connect", cx);
                                             }
-                                            this.page = Page::Monitoring;
+                                        }))
+                                        .on_click(cx.listener(|this, _, _, cx| open_sub(this, "connect", cx))),
+                                )
+                                .child(
+                                    item("ctx-details", IconName::Info, "Detalles", false, false)
+                                        .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.dev_ctx_menu = None;
+                                            if let Some(did) = did_opt {
+                                                this.selected_device_id = Some(did);
+                                                this.drawer_tab = "general";
+                                                this.page = Page::Devices;
+                                            } else {
+                                                this.start_edit_device(did_opt, aid_opt, h_det.clone(), window, cx);
+                                            }
                                             cx.notify();
-                                        }),
-                                    ))
-                                    .child(
-                                        item("ctx-move", IconName::Folder, "Mover a grupo", false)
-                                            .child(div().text_xs().text_color(rgb(p.muted)).child("›"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(m) = &mut this.dev_ctx_menu {
-                                                    m.submenu = if m.submenu == Some("move") { None } else { Some("move") };
+                                        })),
+                                )
+                                .child(
+                                    item("ctx-props", IconName::Pencil, "Editar", false, false)
+                                        .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.dev_ctx_menu = None;
+                                            this.start_edit_device(did_opt, aid_opt, h_edit.clone(), window, cx);
+                                        })),
+                                )
+                                .when(did_opt.is_some(), |d| {
+                                    d.child(
+                                        item("ctx-move", IconName::FolderInput, "Mover a", false, true)
+                                            .when(menu.submenu == Some("move"), |d| d.bg(rgb(p.raised)))
+                                            .on_hover(cx.listener(|this, h: &bool, _, cx| {
+                                                if *h {
+                                                    open_sub(this, "move", cx);
                                                 }
-                                                cx.notify();
+                                            }))
+                                            .on_click(cx.listener(|this, _, _, cx| open_sub(this, "move", cx))),
+                                    )
+                                })
+                                .child(
+                                    item("ctx-msg", IconName::MessageSquare, "Enviar mensaje", false, false)
+                                        .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dev_ctx_menu = None;
+                                            if let Some(did) = did_opt {
+                                                this.start_managed_session_with_panel(did, None, true, h_msg.clone(), Some("chat"), cx);
+                                            } else {
+                                                this.page = Page::Support;
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .when_some(did_opt.filter(|_| dev.is_some() && !online), |d, did| {
+                                    d.child(
+                                        item("ctx-wol", IconName::Power, "Encender (Wake-on-LAN)", false, false)
+                                            .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dev_ctx_menu = None;
+                                                this.trigger_wol(did, h_wol.clone(), cx);
                                             })),
                                     )
                                 })
-                                .child(div().my_1().h(px(1.)).bg(rgb(p.border)))
-                                .child(item("ctx-props", IconName::Settings, "Propiedades", false).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.dev_ctx_menu = None;
-                                        this.start_edit_device(did_opt, aid_opt, h_edit.clone(), window, cx);
-                                    }),
-                                ))
-                                .child(item("ctx-delete", IconName::Trash, "Eliminar", true).on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.dev_ctx_menu = None;
-                                        if let Some(aid) = aid_opt {
-                                            this.delete_agenda_entry(aid, cx);
-                                        } else if let Some(idx) = hidx_opt {
-                                            this.remove_history_entry(idx, cx);
-                                        } else if let Some(did) = did_opt {
-                                            if let Some(ag) = this.agenda.iter().find(|a| a.device_id == Some(did)).map(|a| a.id) {
-                                                this.delete_agenda_entry(ag, cx);
-                                            } else {
-                                                this.move_device_to_group(did, None, cx);
+                                .child(div().my(px(3.)).h(px(1.)).bg(rgb(p.border)))
+                                .child(
+                                    item("ctx-delete", IconName::Trash, "Eliminar", true, false)
+                                        .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.dev_ctx_menu = None;
+                                            if let Some(aid) = aid_opt {
+                                                this.delete_agenda_entry(aid, cx);
+                                            } else if let Some(idx) = hidx_opt {
+                                                this.remove_history_entry(idx, cx);
+                                            } else if let Some(did) = did_opt {
+                                                if let Some(ag) = this.agenda.iter().find(|a| a.device_id == Some(did)).map(|a| a.id) {
+                                                    this.delete_agenda_entry(ag, cx);
+                                                } else {
+                                                    this.move_device_to_group(did, None, cx);
+                                                }
                                             }
-                                        }
-                                        cx.notify();
-                                    },
-                                ))),
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                         .when_some(sub_div, |this, sub| this.child(sub)),
                 ),
         )
     }
 
-    fn render_group_context_menu(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn render_group_context_menu(
+        &mut self,
+        p: Palette,
+        viewport: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         let menu = self.grp_ctx_menu.clone()?;
         let x: f32 = menu.pos.x.into();
         let y: f32 = menu.pos.y.into();
-        let left_px = x.clamp(16.0, 740.0);
-        let top_px = y.clamp(48.0, 380.0);
+        let vw: f32 = viewport.width.into();
+        let vh: f32 = viewport.height.into();
+        let left_px = x.min(vw - 240.).max(8.);
+        let top_px = y.min(vh - 360.).max(8.);
         let gid = menu.group_id;
         let can_write = menu.my_permission != "read_only";
         let is_owner = menu.my_permission == "full_control";
