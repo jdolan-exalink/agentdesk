@@ -86,9 +86,163 @@ pub fn collect_health() -> Value {
     {
         crate::redact_json(linux::collect())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        crate::redact_json(macos::collect())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         json!({ "kind": "health", "os_family": std::env::consts::OS, "error": "diagnóstico no disponible en este sistema" })
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use serde_json::{json, Value};
+    use std::collections::HashMap;
+    use sysinfo::{Disks, Networks, System};
+
+    fn sh(c: &str) -> String {
+        crate::execute_shell_command("sh", c, 15).stdout
+    }
+
+    pub fn collect() -> Value {
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        let mut nets = Networks::new_with_refreshed_list();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        sys.refresh_cpu_usage();
+        nets.refresh();
+
+        let cores = sys.cpus().len().max(1);
+        let cpu_pct = (sys.global_cpu_usage() as f64 * 10.0).round() / 10.0;
+        let total = sys.total_memory() as f64 / 1_048_576.0;
+        let used = sys.used_memory() as f64 / 1_048_576.0;
+        let ram_pct = if total > 0.0 {
+            ((used / total) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+
+        let mut seen = std::collections::HashSet::new();
+        let mut disks = Vec::new();
+        for d in Disks::new_with_refreshed_list().list() {
+            let m = d.mount_point().to_string_lossy().to_string();
+            let tot = d.total_space();
+            if m.starts_with("/System/Volumes/") || m.starts_with("/private/") || tot < 1_000_000_000 || !seen.insert(m.clone()) {
+                continue;
+            }
+            let av = d.available_space();
+            let tg = (tot as f64 / 1e9 * 10.0).round() / 10.0;
+            let fg = (av as f64 / 1e9 * 10.0).round() / 10.0;
+            let up = ((tot - av) as f64 * 1000.0 / tot as f64).round() / 10.0;
+            disks.push(json!({ "mount": m, "total_gb": tg, "free_gb": fg, "used_pct": up }));
+        }
+
+        let mut network: Vec<Value> = nets
+            .list()
+            .iter()
+            .filter(|(n, _)| {
+                let l = n.to_ascii_lowercase();
+                !l.starts_with("lo")
+            })
+            .map(|(n, d)| {
+                json!({
+                    "name": n,
+                    "rx_bps": (d.received() as f64 / 0.25).round(),
+                    "tx_bps": (d.transmitted() as f64 / 0.25).round(),
+                })
+            })
+            .collect();
+        network.sort_by(|a, b| {
+            let s = |v: &Value| v["rx_bps"].as_f64().unwrap_or(0.0) + v["tx_bps"].as_f64().unwrap_or(0.0);
+            s(b).total_cmp(&s(a))
+        });
+        network.truncate(4);
+
+        let top_apps: Vec<Value> = sh("ps -eo %cpu,rss,comm -r 2>/dev/null | tail -n +2 | head -10")
+            .lines()
+            .filter_map(|l| {
+                let c: Vec<&str> = l.split_whitespace().collect();
+                if c.len() < 3 {
+                    return None;
+                }
+                let cpu = c[0].replace(',', ".").parse::<f64>().unwrap_or(0.0);
+                let ram_mb = c[1].parse::<f64>().unwrap_or(0.0) / 1024.0;
+                let cmd = c[2..].join(" ");
+                let name = cmd.rsplit('/').next().unwrap_or(&cmd).to_string();
+                Some(json!({
+                    "name": name,
+                    "count": 1,
+                    "cpu_pct": (cpu * 10.0).round() / 10.0,
+                    "ram_mb": (ram_mb * 10.0).round() / 10.0,
+                }))
+            })
+            .collect();
+
+        let svcs_raw = sh("launchctl list 2>/dev/null | tail -n +2");
+        let mut failed = Vec::new();
+        let mut top_services = Vec::new();
+        for l in svcs_raw.lines() {
+            let c: Vec<&str> = l.split_whitespace().collect();
+            if c.len() < 3 {
+                continue;
+            }
+            let running = c[0] != "-";
+            let code = c[1].parse::<i32>().unwrap_or(0);
+            let label = c[2];
+            if running && top_services.len() < 10 {
+                top_services.push(json!({ "name": label, "display": label, "cpu_pct": 0.0, "ram_mb": 0.0 }));
+            } else if !running && code != 0 && failed.len() < 10 {
+                failed.push(json!({ "name": label, "display": label }));
+            }
+        }
+
+        let errs = sh("log show --last 30m --style compact --predicate 'messageType == error OR messageType == fault' 2>/dev/null | tail -n 200");
+        let err_lines: Vec<&str> = errs.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("Timestamp")).collect();
+        let mut groups: HashMap<String, (u32, String)> = HashMap::new();
+        for l in &err_lines {
+            let src = l.split_whitespace().nth(4).unwrap_or("system").trim_end_matches(':').to_string();
+            let e = groups.entry(src).or_insert((0, String::new()));
+            e.0 += 1;
+            e.1 = l.chars().take(220).collect();
+        }
+        let mut top: Vec<_> = groups.into_iter().collect();
+        top.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        let top_events: Vec<Value> = top
+            .into_iter()
+            .take(8)
+            .map(|(s, (n, last))| json!({ "source": s, "count": n, "level": "Error", "message": last }))
+            .collect();
+
+        let ver = sh("sw_vers -productVersion 2>/dev/null");
+        let os_str = if ver.trim().is_empty() {
+            "macOS".to_string()
+        } else {
+            format!("macOS {}", ver.trim())
+        };
+        let load_avg = sh("sysctl -n vm.loadavg 2>/dev/null")
+            .trim()
+            .trim_matches(|c| c == '{' || c == '}')
+            .trim()
+            .to_string();
+
+        json!({
+            "kind": "health",
+            "os_family": "macos",
+            "os": os_str,
+            "hostname": System::host_name().unwrap_or_default(),
+            "uptime_hours": (System::uptime() as f64 / 360.0).round() / 10.0,
+            "cpu": { "used_pct": cpu_pct, "cores": cores, "load_avg": load_avg },
+            "ram": { "total_mb": total.round(), "used_mb": used.round(), "used_pct": ram_pct },
+            "disks": disks,
+            "network": network,
+            "top_apps": top_apps,
+            "top_services": top_services,
+            "stopped_auto_services": failed,
+            "events_24h": { "errors": err_lines.len(), "top": top_events },
+        })
     }
 }
 

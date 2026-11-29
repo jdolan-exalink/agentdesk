@@ -1,9 +1,10 @@
-# AgentDesk — cliente
+# AgentDesk — escritorio (agentdesk-desk)
 
-Cliente de escritorio de **AgentDesk**, la plataforma de soporte remoto
-self-hosted escrita en Rust. Este repositorio tiene todo lo que corre en los
-equipos: el cliente para técnicos, QuickSupport, el host de Windows y el agente
-para servidores Linux, más los crates que comparten con el servidor.
+Clientes de escritorio de **AgentDesk**, la plataforma de soporte remoto
+self-hosted escrita en Rust. Un solo código para **Windows, macOS y Linux**:
+el cliente para técnicos, QuickSupport, el host de Windows y el agente para
+servidores Linux, más los crates que comparten con el servidor. Los clientes
+móviles (Android/iOS) van a vivir en un repositorio aparte.
 
 El servidor de AgentDesk se desarrolla en un repositorio aparte.
 
@@ -25,11 +26,31 @@ El servidor de AgentDesk se desarrolla en un repositorio aparte.
 
 ## Compilar
 
-Toolchain `stable-x86_64-pc-windows-gnu`.
+**Windows** — toolchain `stable-x86_64-pc-windows-gnu`:
 
 ```powershell
 cargo build --release -p agentdesk-desktop-gpui -p agentdesk-host -p agentdesk-quicksupport
 ```
+
+**Linux** — captura X11 y Wayland (portal + PipeWire), H.264 con ffmpeg, audio
+con PulseAudio/PipeWire. Dependencias en Debian/Ubuntu:
+
+```bash
+sudo apt install -y build-essential cmake clang pkg-config \
+  libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxrandr-dev \
+  libxfixes-dev libxtst-dev libxdamage-dev libwayland-dev libvulkan-dev \
+  libfontconfig1-dev libpipewire-0.3-dev libpulse-dev libavcodec-dev libavutil-dev \
+  libcups2-dev libssl-dev
+cargo build --release -p agentdesk-desktop-gpui -p agentdesk-agent
+```
+
+En Arch/CachyOS: `pacman -S --needed cmake clang pkgconf wayland libxkbcommon
+libx11 libxcb libxrandr libxfixes libxtst libxdamage pipewire libpulse ffmpeg
+vulkan-icd-loader fontconfig cups`. El cliente se instala como servicio
+systemd con `agentdesk-desktop-gpui --install` (o desde Ajustes, vía Polkit).
+
+**macOS** (en desarrollo) — ScreenCaptureKit y VideoToolbox; necesita las
+Command Line Tools de Xcode. Paquete: `installers/macos/build-macos-release.sh`.
 
 Release completo (exes con versión, agente Linux y manifiesto firmado del
 actualizador): `installers\release\make-release.ps1`. La versión sale de
@@ -37,13 +58,14 @@ actualizador): `installers\release\make-release.ps1`. La versión sale de
 
 Los exes de Windows también se compilan en GitHub Actions
 (`.github/workflows/build-windows.yml`) en cada tag `v*`, para firmarlos con
-SignPath.
+SignPath. Linux (cliente y agente) y macOS se compilan en
+`.github/workflows/build-unix.yml`.
 
 ## Versiones
 
 El cliente y el servidor se versionan por separado desde la 0.2.7. Las notas de
 cada versión del cliente están en [CHANGELOG.md](CHANGELOG.md) y en las
-[releases](https://github.com/jdolan-exalink/agentdesk/releases).
+[releases](https://github.com/jdolan-exalink/agentdesk-desk/releases).
 
 ## Licencia
 

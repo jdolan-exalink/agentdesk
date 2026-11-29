@@ -166,12 +166,101 @@ mod win_print {
     }
 }
 
+#[cfg(unix)]
+mod unix_print {
+    use super::*;
+
+    pub fn enumerate() -> Vec<PrinterInfo> {
+        let default_name = std::process::Command::new("lpstat")
+            .arg("-d")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                let s = String::from_utf8_lossy(&o.stdout);
+                s.split(':').nth(1).map(|p| p.trim().to_string())
+            })
+            .unwrap_or_default();
+
+        let Ok(out) = std::process::Command::new("lpstat").arg("-p").output() else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut printers = Vec::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            // `printer <name> is idle. ...` or localized equivalents starting with `printer `
+            let rest = if let Some(r) = trimmed.strip_prefix("printer ") {
+                r
+            } else if let Some(r) = trimmed.strip_prefix("impresora ") {
+                r
+            } else {
+                continue;
+            };
+            let Some(name) = rest.split_whitespace().next() else {
+                continue;
+            };
+            let lower = trimmed.to_ascii_lowercase();
+            let status = if lower.contains("disabled") || lower.contains("deshabilitada") {
+                "Sin conexión"
+            } else if lower.contains("printing") || lower.contains("imprimiendo") {
+                "Imprimiendo"
+            } else {
+                "Lista"
+            };
+            printers.push(PrinterInfo {
+                is_default: !default_name.is_empty() && name == default_name,
+                name: name.to_string(),
+                status: status.to_string(),
+            });
+        }
+        printers.sort_by(|a, b| b.is_default.cmp(&a.is_default).then(a.name.cmp(&b.name)));
+        printers
+    }
+
+    pub fn print_file(path: &Path, printer_name: Option<&str>) -> Result<String, String> {
+        if !path.exists() {
+            return Err("El archivo a imprimir no existe".into());
+        }
+        let mut cmd = std::process::Command::new("lp");
+        if let Some(p) = printer_name.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.arg("-d").arg(p);
+        }
+        cmd.arg(path);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let target = printer_name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("predeterminada");
+                Ok(format!("Trabajo enviado a impresora ({target})"))
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                Err(if err.is_empty() {
+                    format!("lp devolvió error ({:?})", out.status.code())
+                } else {
+                    format!("Error de impresión CUPS: {err}")
+                })
+            }
+            Err(e) => Err(format!("No se pudo ejecutar lp: {e}")),
+        }
+    }
+}
+
 pub fn enumerate_printers() -> Vec<PrinterInfo> {
     #[cfg(windows)]
     {
         win_print::enumerate()
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        unix_print::enumerate()
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         Vec::new()
     }
@@ -182,9 +271,13 @@ pub fn print_file_to_printer(path: &Path, printer_name: Option<&str>) -> Result<
     {
         win_print::print_file(path, printer_name)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        unix_print::print_file(path, printer_name)
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = (path, printer_name);
-        Err("La impresión remota solo está soportada en Windows".into())
+        Err("La impresión remota no está soportada en este sistema".into())
     }
 }

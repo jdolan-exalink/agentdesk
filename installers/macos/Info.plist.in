@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>es</string>
+	<key>CFBundleDisplayName</key>
+	<string>AgentDesk</string>
+	<key>CFBundleExecutable</key>
+	<string>AgentDesk</string>
+	<key>CFBundleIconFile</key>
+	<string>AgentDesk</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.exalink.agentdesk</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>AgentDesk</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>__VERSION__</string>
+	<key>CFBundleVersion</key>
+	<string>__VERSION__</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>12.3</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>AgentDesk necesita permiso de grabación de pantalla para compartir tu pantalla durante sesiones de soporte remoto.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>AgentDesk necesita acceso al micrófono para llamadas de voz durante sesiones de soporte remoto.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>AgentDesk usa la red local para conexiones P2P y descubrimiento de dispositivos.</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>com.exalink.agentdesk</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>agentdesk</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

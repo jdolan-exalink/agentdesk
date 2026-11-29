@@ -142,14 +142,19 @@ impl DeviceIdentity {
         let plain = serde_json::to_vec(&stored)?;
         let protected = dpapi_protect(&plain).unwrap_or(plain);
         fs::write(path, protected)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
         Ok(ident)
     }
 }
 
-/// Cifra un secreto para guardarlo en disco en esta PC y para este usuario de Windows
-/// (DPAPI). Fuera de Windows devuelve `None`: no se guarda nada en claro.
+/// Cifra un secreto para guardarlo en disco en esta PC y para este usuario
+/// (DPAPI en Windows; Keychain / clave local 0600 + ChaCha20Poly1305 en Unix).
 pub fn protect_local_secret(plain: &[u8]) -> Option<Vec<u8>> {
-    if cfg!(windows) {
+    if cfg!(any(windows, unix)) {
         dpapi_protect(plain).ok()
     } else {
         None
@@ -158,7 +163,7 @@ pub fn protect_local_secret(plain: &[u8]) -> Option<Vec<u8>> {
 
 /// Descifra lo que guardó [`protect_local_secret`].
 pub fn unprotect_local_secret(cipher: &[u8]) -> Option<Vec<u8>> {
-    if cfg!(windows) {
+    if cfg!(any(windows, unix)) {
         dpapi_unprotect(cipher).ok()
     } else {
         None
@@ -227,12 +232,151 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, IdentityError> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+mod unix_crypto {
+    use super::*;
+    use chacha20poly1305::{
+        aead::{Aead, KeyInit},
+        ChaCha20Poly1305, Nonce,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    const MAGIC: &[u8; 4] = b"ADK1";
+
+    fn fallback_key_path() -> PathBuf {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+                return PathBuf::from(home)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("AgentDesk")
+                    .join(".local_master.key");
+            }
+            PathBuf::from("/Library/Application Support/AgentDesk/.local_master.key")
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("/tmp"))
+                        .join(".config")
+                })
+                .join("agentdesk")
+                .join(".local_master.key")
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_keychain_get() -> Option<[u8; 32]> {
+        let bytes = security_framework::passwords::get_generic_password(
+            "com.exalink.agentdesk",
+            "local-secret-master-key",
+        )
+        .ok()?;
+        let raw = hex::decode(String::from_utf8_lossy(&bytes).trim()).ok()?;
+        raw.try_into().ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_keychain_set(key: &[u8; 32]) -> bool {
+        let encoded = hex::encode(key);
+        security_framework::passwords::set_generic_password(
+            "com.exalink.agentdesk",
+            "local-secret-master-key",
+            encoded.as_bytes(),
+        )
+        .is_ok()
+    }
+
+    fn load_or_create_master_key() -> [u8; 32] {
+        #[cfg(target_os = "macos")]
+        if let Some(k) = try_keychain_get() {
+            return k;
+        }
+
+        let path = fallback_key_path();
+        if let Ok(raw) = fs::read(&path) {
+            if let Ok(decoded) = hex::decode(String::from_utf8_lossy(&raw).trim()) {
+                if let Ok(arr) = <[u8; 32]>::try_from(decoded) {
+                    return arr;
+                }
+            }
+        }
+
+        let mut key = [0u8; 32];
+        OsRng.fill_bytes(&mut key);
+
+        #[cfg(target_os = "macos")]
+        if try_keychain_set(&key) {
+            return key;
+        }
+
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        let encoded = hex::encode(key);
+        if fs::write(&path, encoded.as_bytes()).is_ok() {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+        key
+    }
+
+    fn master_key() -> &'static [u8; 32] {
+        static KEY: OnceLock<[u8; 32]> = OnceLock::new();
+        KEY.get_or_init(load_or_create_master_key)
+    }
+
+    pub fn protect(plain: &[u8]) -> Result<Vec<u8>, IdentityError> {
+        let cipher = ChaCha20Poly1305::new(master_key().into());
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ct = cipher
+            .encrypt(nonce, plain)
+            .map_err(|e| IdentityError::Crypto(format!("encrypt: {e}")))?;
+        let mut out = Vec::with_capacity(4 + 12 + ct.len());
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, IdentityError> {
+        if data.len() < 4 + 12 + 16 || &data[..4] != MAGIC {
+            return Err(IdentityError::Crypto("missing ADK1 header".into()));
+        }
+        let cipher = ChaCha20Poly1305::new(master_key().into());
+        let nonce = Nonce::from_slice(&data[4..16]);
+        cipher
+            .decrypt(nonce, &data[16..])
+            .map_err(|e| IdentityError::Crypto(format!("decrypt: {e}")))
+    }
+}
+
+#[cfg(unix)]
+fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, IdentityError> {
+    unix_crypto::protect(plain)
+}
+
+#[cfg(unix)]
+fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, IdentityError> {
+    unix_crypto::unprotect(cipher)
+}
+
+#[cfg(not(any(windows, unix)))]
 fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, IdentityError> {
     Ok(plain.to_vec())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, unix)))]
 fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, IdentityError> {
     Ok(cipher.to_vec())
 }
@@ -399,5 +543,14 @@ mod tests {
         let last = cipher.len() - 1;
         cipher[last] ^= 0xFF;
         assert!(rx.decrypt(&cipher).is_err());
+    }
+
+    #[test]
+    fn local_secret_encrypt_decrypt_roundtrip() {
+        let plain = b"super-secret-device-password";
+        let cipher = protect_local_secret(plain).expect("protect_local_secret must work");
+        assert_ne!(cipher.as_slice(), plain);
+        let recovered = unprotect_local_secret(&cipher).expect("unprotect_local_secret must work");
+        assert_eq!(recovered.as_slice(), plain);
     }
 }

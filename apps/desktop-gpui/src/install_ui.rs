@@ -19,13 +19,21 @@ impl Client {
             (
                 IconName::ShieldCheck,
                 "Instalado en este equipo",
-                "El servicio AgentDesk atiende las conexiones: el técnico ve y acepta el UAC, la pantalla de bloqueo y las ventanas de administrador.",
+                if cfg!(windows) {
+                    "El servicio AgentDesk atiende las conexiones: el técnico ve y acepta el UAC, la pantalla de bloqueo y las ventanas de administrador."
+                } else {
+                    "El servicio systemd AgentDesk atiende las conexiones en segundo plano para soporte desatendido."
+                },
             )
         } else {
             (
                 IconName::Download,
                 "Instalar en este equipo",
-                "Pide permiso de administrador una vez. Deja AgentDesk en Program Files con un servicio, para soporte desatendido y ventanas de administrador (UAC).",
+                if cfg!(windows) {
+                    "Pide permiso de administrador una vez. Deja AgentDesk en Program Files con un servicio, para soporte desatendido y ventanas de administrador (UAC)."
+                } else {
+                    "Pide permiso de administrador una vez (Polkit). Instala AgentDesk en /opt/agentdesk con un servicio systemd para soporte desatendido."
+                },
             )
         };
         let right = if busy {

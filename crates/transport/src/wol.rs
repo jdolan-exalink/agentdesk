@@ -153,9 +153,112 @@ pub fn enumerate_local_mac_and_ips() -> (Vec<String>, Vec<String>) {
     (macs.into_iter().collect(), ips.into_iter().collect())
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
 pub fn enumerate_local_mac_and_ips() -> (Vec<String>, Vec<String>) {
-    (Vec::new(), Vec::new())
+    let mut macs = BTreeSet::new();
+    let mut ips = BTreeSet::new();
+
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
+            return (Vec::new(), Vec::new());
+        }
+        let mut cur = ifap;
+        while !cur.is_null() {
+            let ifa = &*cur;
+            let flags = ifa.ifa_flags as i32;
+            if (flags & libc::IFF_UP) != 0
+                && (flags & libc::IFF_LOOPBACK) == 0
+                && !ifa.ifa_addr.is_null()
+            {
+                let family = (*ifa.ifa_addr).sa_family as i32;
+                if family == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let addr = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    if !addr.is_loopback() && !addr.is_link_local() && !addr.is_unspecified() {
+                        ips.insert(addr.to_string());
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if family == libc::AF_LINK {
+                    let sdl = &*(ifa.ifa_addr as *const libc::sockaddr_dl);
+                    if sdl.sdl_alen == 6 {
+                        let nlen = sdl.sdl_nlen as usize;
+                        let data = std::slice::from_raw_parts(
+                            sdl.sdl_data.as_ptr() as *const u8,
+                            nlen + 6,
+                        );
+                        let mac: [u8; 6] = data[nlen..nlen + 6].try_into().unwrap_or([0; 6]);
+                        if mac != [0; 6] && mac != [0xFF; 6] {
+                            macs.insert(format_mac(mac));
+                        }
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if family == libc::AF_PACKET {
+                    let sll = &*(ifa.ifa_addr as *const libc::sockaddr_ll);
+                    if sll.sll_halen == 6 {
+                        let mac: [u8; 6] = sll.sll_addr[..6].try_into().unwrap_or([0; 6]);
+                        if mac != [0; 6] && mac != [0xFF; 6] {
+                            macs.insert(format_mac(mac));
+                        }
+                    }
+                }
+            }
+            cur = ifa.ifa_next;
+        }
+        libc::freeifaddrs(ifap);
+    }
+
+    (macs.into_iter().collect(), ips.into_iter().collect())
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn enumerate_local_mac_and_ips() -> (Vec<String>, Vec<String>) {
+    let mut macs = BTreeSet::new();
+    let mut ips = BTreeSet::new();
+
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            let iface = entry.file_name().to_string_lossy().into_owned();
+            if iface == "lo"
+                || iface.starts_with("veth")
+                || iface.starts_with("docker")
+                || iface.starts_with("br-")
+                || iface.starts_with("virbr")
+            {
+                continue;
+            }
+            let addr_path = entry.path().join("address");
+            if let Ok(raw) = std::fs::read_to_string(addr_path) {
+                if let Some(parsed) = parse_mac(raw.trim()) {
+                    macs.insert(format_mac(parsed));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let addr = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    if !addr.is_loopback() && !addr.is_link_local() && !addr.is_unspecified() {
+                        ips.insert(addr.to_string());
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifap);
+        }
+    }
+
+    (macs.into_iter().collect(), ips.into_iter().collect())
 }
 
 #[cfg(test)]
@@ -187,5 +290,12 @@ mod tests {
         assert!(targets.contains(&SocketAddr::from((Ipv4Addr::new(192, 168, 10, 255), 9))));
         assert!(targets.contains(&SocketAddr::from((Ipv4Addr::BROADCAST, 9))));
         assert!(!targets.contains(&SocketAddr::from((Ipv4Addr::new(127, 0, 0, 255), 9))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_enumerates_interfaces() {
+        let (macs, ips) = enumerate_local_mac_and_ips();
+        assert!(!macs.is_empty() || !ips.is_empty(), "expected at least one interface");
     }
 }

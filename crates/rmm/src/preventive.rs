@@ -169,7 +169,84 @@ pub fn collect_preventive() -> Value {
     })
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn collect_preventive() -> Value {
+    let sh = |c: &str| crate::execute_shell_command("sh", c, 15).stdout;
+    let disk_info = sh("diskutil info disk0 2>/dev/null");
+    let model = disk_info
+        .lines()
+        .find(|l| l.contains("Device / Media Name:"))
+        .and_then(|l| l.split(':').nth(1))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|| "Apple Internal Disk".into());
+    let smart_raw = disk_info
+        .lines()
+        .find(|l| l.contains("SMART Status:"))
+        .and_then(|l| l.split(':').nth(1))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let mut smart = Vec::new();
+    let smart_available = !smart_raw.is_empty();
+    if smart_available {
+        let lower = smart_raw.to_ascii_lowercase();
+        let failing = lower.contains("failing") || lower.contains("error");
+        smart.push(json!({
+            "disk": "disk0",
+            "model": model,
+            "health": if failing { "Unhealthy" } else { "Healthy" },
+            "predict_failure": failing,
+            "temperature_c": null,
+            "wear_pct": null,
+            "read_errors_uncorrected": null,
+            "reallocated_sectors": null,
+        }));
+    }
+
+    let mut crashes = Vec::new();
+    let panic_files = sh("find /Library/Logs/DiagnosticReports -maxdepth 2 \\( -name '*panic*.ips' -o -name '*.panic' \\) -mtime -1 2>/dev/null | head -3");
+    for f in panic_files.lines().filter(|l| !l.trim().is_empty()) {
+        crashes.push(json!({
+            "time": null,
+            "kind": "kernel_panic",
+            "code": "",
+            "message": format!("Kernel panic report: {}", f.trim()),
+        }));
+    }
+
+    let log_slice = sh("log show --last 30m --style compact --predicate 'messageType == error OR messageType == fault' 2>/dev/null | tail -n 200");
+    let pack = |needles: &[&str]| -> Value {
+        let matched: Vec<&str> = log_slice
+            .lines()
+            .filter(|l| {
+                let low = l.to_ascii_lowercase();
+                needles.iter().any(|n| low.contains(n))
+            })
+            .collect();
+        let last = matched.last().copied().unwrap_or("");
+        json!({
+            "count": matched.len(),
+            "last": last.split_whitespace().next(),
+            "message": last.chars().take(200).collect::<String>(),
+        })
+    };
+
+    let uptime_days = (sysinfo::System::uptime() as f64 / 8640.0).round() / 10.0;
+    json!({
+        "kind": "preventive",
+        "os_family": "macos",
+        "smart_available": smart_available,
+        "smart": smart,
+        "crashes": crashes,
+        "unexpected_shutdowns": json!({ "count": 0, "last": null, "message": "" }),
+        "hardware_errors": pack(&["hardware error", "ecc", "pcie", "thermal"]),
+        "disk_errors": pack(&["i/o error", "apfs", "nvme", "disk0", "uncorrected"]),
+        "out_of_memory": pack(&["jetsam", "out of memory", "memorystatus"]),
+        "pending_reboot": false,
+        "uptime_days": uptime_days,
+    })
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn collect_preventive() -> Value {
     json!({ "kind": "preventive", "error": "no soportado en este sistema" })
 }
