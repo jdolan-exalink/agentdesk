@@ -4,6 +4,9 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.27 — 2026-11-29
+- Una sola conexión por equipo: si ya tenés una pestaña abierta con ese equipo (desde la agenda, la lista, el ID o recientes), se trae al frente en vez de abrir otra. Las pestañas de ese equipo que ya se habían cortado se reemplazan.
+
 ## 0.1.26 — 2026-11-29
 - Copiloto de la sesión: ya se puede escribir en el chat (el teclado no respondía).
 - Terminal SSH: las teclas van a la terminal solo cuando está seleccionada, así el copiloto abierto encima recibe lo que escribís.
