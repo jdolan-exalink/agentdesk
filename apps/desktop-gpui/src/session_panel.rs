@@ -465,7 +465,6 @@ impl Render for FloatingSessionPanel {
                 .text_color(rgb(0xFFFFFF))
                 .cursor_pointer()
                 .hover(|s| s.bg(rgb(0x3B7BFF)))
-                .tooltip(panel_tip("Sesión remota activa · abrir el panel"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.compact = false;
                     this.sync_window_size(cx);
