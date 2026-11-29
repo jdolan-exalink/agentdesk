@@ -4,6 +4,11 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.1 — 2026-11-29
+- Actualizaciones de seguridad (Monitoreo › Automatización › Políticas): un chequeo diario en todos los equipos lista los parches que faltan (Windows Update, apt, dnf, zypper) con su gravedad, y los cruza con el catálogo de vulnerabilidades que se están explotando de CISA. Si un equipo tiene una, queda en crítico.
+- Se activa con un botón ("Activar chequeo diario"): crea la tarea, la firma y la programa todos los días a las 07:00 para todos los equipos, incluidos los que se sumen después.
+- El resumen del día muestra los equipos con vulnerabilidades explotadas o parches críticos pendientes, con un botón para instalar las actualizaciones.
+
 ## 0.2.0 — 2026-11-29
 - Automatización nueva (Monitoreo › Automatización): tareas listas para usar que completás con un formulario: instalar o desinstalar programas, descargar e instalar desde una dirección, revisar disco, limpiar temporales, salud del equipo, actualizaciones, reiniciar un servicio, destrabar la impresión y reiniciar el equipo. La IA también te escribe tareas nuevas.
 - Ejecutá en muchos equipos a la vez: primero en un grupo de prueba, varios equipos en paralelo y freno automático si fallan demasiados. Los equipos apagados la reciben cuando vuelven (hasta 48 h).
