@@ -676,6 +676,7 @@ async fn run_agent(
                             private_mem_mb: current_process_private_mb(),
                             mac_addresses,
                             lan_ips,
+                            idle_secs: agentdesk_capture::hostdiag::user_idle_secs(),
                         });
                         for (role, lines) in agentdesk_protocol::telemetry::drain_for_server() {
                             let _ = hb_tx.send(AgentToServerMessage::Telemetry { role, lines });

@@ -140,3 +140,31 @@ pub fn host_environment() -> HostEnvironment {
 pub fn host_environment() -> HostEnvironment {
     HostEnvironment { thread_desktop: "Default".into(), input_desktop: Some("Default".into()), ..Default::default() }
 }
+
+/// Seconds since the last keyboard or mouse input in this process's Windows session.
+/// `None` off Windows or in session 0 (a service sees no user input there).
+pub fn user_idle_secs() -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetTickCount() -> u32;
+        }
+        let mut sid = 0u32;
+        if unsafe { ProcessIdToSessionId(std::process::id(), &mut sid) }.is_err() || sid == 0 {
+            return None;
+        }
+        let mut lii = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        if !unsafe { GetLastInputInfo(&mut lii) }.as_bool() {
+            return None;
+        }
+        let now = unsafe { GetTickCount() };
+        Some(u64::from(now.wrapping_sub(lii.dwTime) / 1000))
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}

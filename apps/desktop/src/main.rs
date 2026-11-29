@@ -904,6 +904,7 @@ impl AgentDeskApp {
                                     private_mem_mb: current_process_private_mb(),
                                     mac_addresses,
                                     lan_ips,
+                                    idle_secs: agentdesk_capture::hostdiag::user_idle_secs(),
                                 });
                             }
                         });

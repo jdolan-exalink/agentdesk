@@ -457,6 +457,10 @@ pub enum AgentToServerMessage {
         mac_addresses: Vec<String>,
         #[serde(default)]
         lan_ips: Vec<String>,
+        /// Segundos sin teclado ni mouse en la sesión del usuario (None si no se sabe,
+        /// p. ej. agentes viejos o un servicio sin sesión interactiva).
+        #[serde(default)]
+        idle_secs: Option<u64>,
     },
     SessionConsentResult {
         session_id: Uuid,
@@ -699,6 +703,9 @@ pub struct DeviceDto {
     pub private_mem_mb: f64,
     pub status: String,
     pub last_heartbeat_at: DateTime<Utc>,
+    /// Inactividad del usuario según el último latido (solo equipos en línea).
+    #[serde(default)]
+    pub idle_secs: Option<u64>,
     #[serde(default)]
     pub group_id: Option<Uuid>,
     #[serde(default)]

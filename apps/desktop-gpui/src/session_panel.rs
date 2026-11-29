@@ -54,8 +54,41 @@ const PANEL_W: i32 = 344;
 const PANEL_H: i32 = 206;
 const PANEL_H_CHAT: i32 = 470;
 /// Pestaña colapsada: tarjeta azul de AgentDesk pegada al borde derecho.
-const TAB_W: i32 = 112;
+const TAB_W: i32 = 96;
 const TAB_H: i32 = 34;
+/// Tope de una sesión: 999:59 (minutos:segundos). Al llegar, se corta y hay que reconectar.
+const MAX_SESSION_SECS: u64 = 999 * 60 + 59;
+
+/// Reloj de la sesión en minutos:segundos ("00:13", "125:07", hasta "999:59").
+fn session_clock(secs: u64) -> String {
+    let secs = secs.min(MAX_SESSION_SECS);
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+#[cfg(windows)]
+fn screen_bottom() -> i32 {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CYSCREEN};
+    unsafe { GetSystemMetrics(SM_CYSCREEN) }
+}
+
+#[cfg(not(windows))]
+fn screen_bottom() -> i32 {
+    720
+}
+
+/// Borde inferior donde se apoya el panel y cuánto se separa de él (px físicos): 2 px sobre
+/// la barra de tareas si está abajo; si está a un costado, arriba u oculta, 4 px sobre el
+/// borde de la pantalla.
+fn dock_bottom(scale: f32) -> (i32, i32) {
+    let (_, _, _, bottom) = work_area_rect();
+    let screen = screen_bottom();
+    let px = |v: f32| (v * scale).round().max(v) as i32;
+    if bottom < screen - 1 {
+        (bottom, px(2.))
+    } else {
+        (screen, px(4.))
+    }
+}
 
 #[cfg(windows)]
 fn work_area_rect() -> (i32, i32, i32, i32) {
@@ -111,11 +144,10 @@ fn dock_hwnd_bottom_right(hwnd_val: Option<isize>, w: i32, h: i32, flush_edge: b
     // w/h vienen en px lógicos (los de gpui); SetWindowPos usa px físicos.
     let scale = if scale > 0.5 { scale } else { 1.0 };
     let (w, h) = ((w as f32 * scale).round() as i32, (h as f32 * scale).round() as i32);
-    let (_, _, right, bottom) = work_area_rect();
-    // Pestaña y panel van pegados al borde derecho de la pantalla, 1 px por encima de la
-    // barra de tareas para no tapar su borde (ni lo que se dibuja en él).
+    let (_, _, right, _) = work_area_rect();
+    // Pegados al borde derecho; abajo, separados de la barra de tareas (ver `dock_bottom`).
     let _ = flush_edge;
-    let gap = scale.round().max(1.0) as i32;
+    let (bottom, gap) = dock_bottom(scale);
     let x = (right - w).max(0);
     let y = (bottom - h - gap).max(0);
     unsafe {
@@ -163,6 +195,8 @@ pub struct FloatingSessionPanel {
     chat_input: Entity<InputState>,
     started: Instant,
     last_second: u64,
+    /// Ya se cortó la sesión por llegar a 999:59.
+    time_limit_hit: bool,
     mic_on: bool,
     remote_voice: bool,
     drawing: bool,
@@ -249,7 +283,14 @@ impl FloatingSessionPanel {
             messages: Vec::new(),
             last_toast: String::new(),
             chat_input,
-            started: Instant::now(),
+            // Demo: AGENTDESK_PANEL_DEMO_ELAPSED=<segundos> arranca el reloj adelantado
+            // (p. ej. 59990 para ver el corte en 999:59).
+            started: std::env::var("AGENTDESK_PANEL_DEMO_ELAPSED")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .and_then(|s| Instant::now().checked_sub(Duration::from_secs(s)))
+                .unwrap_or_else(Instant::now),
+            time_limit_hit: false,
             last_second: 0,
             mic_on: false,
             remote_voice: false,
@@ -332,6 +373,11 @@ impl FloatingSessionPanel {
         if secs != self.last_second {
             self.last_second = secs;
             dirty = true;
+            if secs >= MAX_SESSION_SECS && !self.time_limit_hit {
+                // 999:59: se corta la sesión; el técnico tiene que volver a conectarse.
+                self.time_limit_hit = true;
+                let _ = self.stop_tx.send(true);
+            }
             // Demo: AGENTDESK_PANEL_DEMO_CYCLE alterna pestaña → panel con chat → panel cada 3 s.
             if std::env::var_os("AGENTDESK_PANEL_DEMO_CYCLE").is_some() && secs % 3 == 0 {
                 match (secs / 3) % 3 {
@@ -439,14 +485,11 @@ impl Render for FloatingSessionPanel {
             .unwrap_or(self.dark);
         let p = if dark { PANEL_DARK } else { PANEL_LIGHT };
         let elapsed = self.started.elapsed().as_secs();
-        let clock = if elapsed >= 3600 {
-            format!("{}:{:02}:{:02}", elapsed / 3600, elapsed / 60 % 60, elapsed % 60)
-        } else {
-            format!("{:02}:{:02}", elapsed / 60, elapsed % 60)
-        };
+        let clock = session_clock(elapsed);
 
         if self.compact {
-            // Mínima: logo, punto (verde = conectado, rojo = control en pausa) y tiempo.
+            // Mínima: logo con el LED en la esquina (verde = conectado, rojo = control en
+            // pausa), un espacio y el tiempo en minutos:segundos.
             let pulse = elapsed % 2 == 0;
             let dot_col = if self.control_paused { 0xEF4444 } else { 0x2BE07A };
             return div()
@@ -454,7 +497,7 @@ impl Render for FloatingSessionPanel {
                 .size_full()
                 .flex()
                 .items_center()
-                .gap(px(7.))
+                .gap(px(8.))
                 .pl(px(6.))
                 .pr(px(8.))
                 // Oreja pegada al borde derecho: redondeada a la izquierda (arriba y abajo),
@@ -493,15 +536,20 @@ impl Render for FloatingSessionPanel {
                                     .border_color(rgb(0xFFFFFF))
                                     .bg(rgb(p.danger)),
                             )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(7.))
-                        .rounded_full()
-                        .bg(rgb(dot_col))
-                        .opacity(if pulse { 1.0 } else { 0.45 }),
+                        })
+                        // LED de estado sobre el logo, como en el ícono de la bandeja.
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom(px(-3.))
+                                .right(px(-3.))
+                                .size(px(9.))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(rgb(0x2457D6))
+                                .bg(rgb(dot_col))
+                                .opacity(if pulse { 1.0 } else { 0.55 }),
+                        ),
                 )
                 .child(div().text_xs().font_family("Consolas").whitespace_nowrap().child(clock.clone()));
         }

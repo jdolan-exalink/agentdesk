@@ -131,6 +131,7 @@ async fn run_server(
         .clamp(60, 86_400);
     agentdesk_server::scripts::spawn_scheduler(state.clone());
     agentdesk_server::security::spawn_kev_refresher();
+    agentdesk_server::api::spawn_stale_device_cleanup(state.clone());
     agentdesk_server::rmm_ai_api::spawn_metrics_collector(
         state.clone(),
         Duration::from_secs(metrics_interval_secs),

@@ -134,7 +134,14 @@ async fn handle_agent_socket(
                                     private_mem_mb,
                                     mac_addresses,
                                     lan_ips,
+                                    idle_secs,
                                 } => {
+                                    if let Ok(mut idle) = state.agent_idle.lock() {
+                                        match idle_secs {
+                                            Some(v) => idle.insert(device_id, v),
+                                            None => idle.remove(&device_id),
+                                        };
+                                    }
                                     let _ = sqlx::query(
                                         "UPDATE devices
                                          SET status = 'online',

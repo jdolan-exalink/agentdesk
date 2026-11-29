@@ -664,6 +664,13 @@ pub struct Client {
     pub add_hub: Option<Option<Uuid>>,
     /// Diálogo para fijar la contraseña de este equipo (desde la libreta).
     pub local_pw_dialog: bool,
+    /// Refresco automático del estado de los equipos.
+    pub last_dev_refresh: Instant,
+    pub dev_refresh_inflight: bool,
+    /// Equipo al que se mandó Wake-on-LAN y todavía no apareció en línea (id, nombre, desde).
+    pub wol_watch: Option<(Uuid, String, Instant)>,
+    /// Confirmación para borrar un equipo desconectado (id, nombre).
+    pub delete_confirm: Option<(Uuid, String)>,
     pub devices_filter: shell::DevFilter,
     pub drawer_tab: &'static str,
     pub monitor_tab: &'static str,
@@ -928,6 +935,10 @@ impl Client {
             plus_menu_open: false,
             add_hub: None,
             local_pw_dialog: false,
+            last_dev_refresh: Instant::now(),
+            dev_refresh_inflight: false,
+            wol_watch: None,
+            delete_confirm: None,
             devices_filter: shell::DevFilter::All,
             drawer_tab: "general",
             monitor_tab: "metrics",
@@ -1168,6 +1179,7 @@ impl Client {
 
     fn poll_background(&mut self, cx: &mut Context<Self>) {
         let mut dirty = false;
+        self.tick_device_status(cx);
         while let Ok(ev) = self.host_rx.try_recv() {
             dirty = true;
             match ev {
@@ -1178,6 +1190,17 @@ impl Client {
                     device_token,
                     password,
                 } => {
+                    // Otro ID que el de la última vez: este equipo fue borrado del servidor
+                    // (a mano o por 3 meses sin conexión) y se registró de nuevo, así que su
+                    // contraseña fija ya no existe.
+                    if self.cfg.last_local_device_id.is_some_and(|old| old != device_id) {
+                        self.cfg.personal_password_set = false;
+                        self.local_access_status = "Este equipo se registró de nuevo con otro ID".into();
+                    }
+                    if self.cfg.last_local_device_id != Some(device_id) {
+                        self.cfg.last_local_device_id = Some(device_id);
+                        let _ = self.cfg.save(&self.config_path);
+                    }
                     self.local_device_id = Some(device_id);
                     self.local_connection_id = connection_id.clone();
                     self.local_device_token = Some(device_token);
@@ -2561,7 +2584,8 @@ impl Client {
                 .await;
             this.update(cx, |this, cx| {
                 if let Ok(d) = res {
-                    this.devices = d;
+                    this.apply_device_list(d, cx);
+                    this.last_dev_refresh = Instant::now();
                     this.load_device_alerts(cx);
                 }
                 cx.notify();
@@ -3001,12 +3025,18 @@ impl Client {
         };
         let base = self.base_url(cx);
         let tok = auth.token.clone();
-        self.connect_status = format!("Enviando paquete mágico Wake-on-LAN a {hostname}…");
+        self.connect_status = format!("Comprobando si {hostname} ya está encendido…");
         cx.notify();
+        type WolOutcome = (Vec<DeviceDto>, Option<agentdesk_protocol::WolResponse>);
         cx.spawn(async move |this, cx| {
-            let res: Result<agentdesk_protocol::WolResponse, String> = cx
+            let res: Result<WolOutcome, String> = cx
                 .background_executor()
                 .spawn(async move {
+                    // Estado fresco antes de despertar: si ya está en línea no hace falta.
+                    let list = shell::fetch_devices(&base, &tok)?;
+                    if list.iter().any(|d| d.id == device_id && d.status.to_lowercase().contains("online")) {
+                        return Ok((list, None));
+                    }
                     let r = reqwest::blocking::Client::new()
                         .post(format!("{base}/api/v1/devices/{device_id}/wol"))
                         .bearer_auth(tok)
@@ -3021,13 +3051,21 @@ impl Client {
                             .unwrap_or(txt);
                         return Err(msg);
                     }
-                    r.json().map_err(|e| e.to_string())
+                    let resp = r.json().map_err(|e| e.to_string())?;
+                    Ok((list, Some(resp)))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 match res {
-                    Ok(resp) => {
-                        this.connect_status = resp.message;
+                    Ok((list, None)) => {
+                        this.apply_device_list(list, cx);
+                        this.connect_status = format!("{hostname} ya está encendido: no hace falta Wake-on-LAN.");
+                    }
+                    Ok((list, Some(resp))) => {
+                        this.apply_device_list(list, cx);
+                        this.connect_status = format!("{} · Esperando que {hostname} encienda…", resp.message);
+                        this.wol_watch = Some((device_id, hostname.clone(), Instant::now()));
+                        this.last_dev_refresh = Instant::now();
                     }
                     Err(e) => {
                         this.connect_status = format!("Wake-on-LAN: {e}");
@@ -5439,6 +5477,7 @@ impl Render for Client {
         let grp_ctx_pop = self.render_group_context_menu(p, viewport, cx);
         let add_hub_pop = self.render_add_hub(p, cx);
         let local_pw_pop = self.render_local_pw_dialog(p, cx);
+        let delete_pop = self.render_delete_confirm(p, cx);
         let edit_pop = self.render_edit_device_dialog(p, cx);
         let group_modal_pop = self.render_group_modal(p, cx);
         let share_group_pop = self.render_share_group_modal(p, cx);
@@ -5521,6 +5560,7 @@ impl Render for Client {
             .when_some(add_contact_pop, |this, pop| this.child(pop))
             .when_some(add_hub_pop, |this, pop| this.child(pop))
             .when_some(local_pw_pop, |this, pop| this.child(pop))
+            .when_some(delete_pop, |this, pop| this.child(pop))
             .when(self.login_open, |this| this.child(self.render_login_dialog(p, cx)))
             .when(self.change_pw_open, |this| this.child(self.render_change_pw_dialog(p, cx)))
             .when_some(term_pop, |this, pop| this.child(pop))
@@ -6076,7 +6116,9 @@ impl Client {
                                         .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.dev_ctx_menu = None;
-                                            if let Some(aid) = aid_opt {
+                                            if let Some(did) = did_opt.filter(|did| this.devices.iter().any(|d| d.id == *did)) {
+                                                this.ask_delete_device(did, cx);
+                                            } else if let Some(aid) = aid_opt {
                                                 this.delete_agenda_entry(aid, cx);
                                             } else if let Some(idx) = hidx_opt {
                                                 this.remove_history_entry(idx, cx);
@@ -7497,7 +7539,8 @@ impl Client {
                     "kind": if n.starts_with("SERVER") { "server" } else { "desktop" }, "screen_width": 1920, "screen_height": 1080, "private_mem_mb": 0.0,
                     "status": if i % 3 == 0 { "offline" } else { "online" }, "last_heartbeat_at": now,
                     "group_id": if i < 8 { Some(Uuid::from_u128((i % 4) as u128 + 1)) } else { None },
-                    "icon_kind": if n.starts_with("SERVER") { "server" } else { "desktop" }
+                    "icon_kind": if n.starts_with("SERVER") { "server" } else { "desktop" },
+                    "idle_secs": if *n == "ADM2" { Some(1500u64) } else { None }
                 })
             })
             .collect();

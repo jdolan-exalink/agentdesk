@@ -78,6 +78,10 @@ pub struct DesktopConfig {
     /// Usuario SSH recordado por servidor Linux (id del equipo → usuario).
     #[serde(default)]
     pub ssh_users: std::collections::HashMap<String, String>,
+    /// Último ID de dispositivo que el servidor le dio a este equipo. Si cambia, el equipo
+    /// fue borrado (a mano o por 3 meses sin conexión) y se registró de nuevo.
+    #[serde(default)]
+    pub last_local_device_id: Option<uuid::Uuid>,
 }
 
 impl Default for DesktopConfig {
@@ -100,6 +104,7 @@ impl Default for DesktopConfig {
             group_colors: Default::default(),
             tree_collapsed: Vec::new(),
             ssh_users: Default::default(),
+            last_local_device_id: None,
         }
     }
 }

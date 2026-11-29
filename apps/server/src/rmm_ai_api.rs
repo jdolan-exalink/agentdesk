@@ -3215,6 +3215,7 @@ pub async fn assign_device(
         private_mem_mb: dev_row.get("private_mem_mb"),
         status: dev_row.get("status"),
         last_heartbeat_at: dev_row.get("last_heartbeat_at"),
+        idle_secs: None,
         group_id: req.group_id.or_else(|| dev_row.get("group_id")),
         owner_email: owner_email_out,
         has_personal_password: dev_row

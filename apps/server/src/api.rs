@@ -380,16 +380,15 @@ pub async fn list_devices(
         let agents = state.active_agents.read().await;
         agents.keys().copied().collect()
     };
+    let idle_map = state.agent_idle.lock().map(|m| m.clone()).unwrap_or_default();
 
     Ok(Json(
         rows.into_iter()
             .map(|r| {
                 let id: Uuid = r.get("id");
-                let status = if active_ids.contains(&id) {
-                    "online".to_string()
-                } else {
-                    "offline".to_string()
-                };
+                let online = active_ids.contains(&id);
+                let status = if online { "online".to_string() } else { "offline".to_string() };
+                let idle_secs = if online { idle_map.get(&id).copied() } else { None };
                 DeviceDto {
                     id,
                     organization_id: r.get("organization_id"),
@@ -405,6 +404,7 @@ pub async fn list_devices(
                     private_mem_mb: r.get("private_mem_mb"),
                     status,
                     last_heartbeat_at: r.get("last_heartbeat_at"),
+                    idle_secs,
                     group_id: r.get("group_id"),
                     owner_email: r.get("owner_email"),
                     has_personal_password: r
@@ -419,6 +419,109 @@ pub async fn list_devices(
             })
             .collect(),
     ))
+}
+
+/// Elimina un equipo de la organización (solo si está desconectado). Si vuelve a abrir
+/// AgentDesk se registra de nuevo con otro ID y sin la contraseña fija.
+pub async fn delete_device(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Path(device_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    ensure_device_group_access(
+        &state.pool,
+        auth.user.organization_id,
+        auth.user.id,
+        &auth.user.role,
+        device_id,
+        true,
+    )
+    .await?;
+    if state.active_agents.read().await.contains_key(&device_id) {
+        return Err(ApiError::conflict(
+            "El equipo está en línea: solo se pueden eliminar equipos desconectados.",
+        ));
+    }
+    let row = sqlx::query(
+        "DELETE FROM devices WHERE id = $1 AND organization_id = $2 RETURNING hostname, public_code",
+    )
+    .bind(device_id)
+    .bind(auth.user.organization_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError::not_found("equipo no encontrado"))?;
+    let hostname: String = row.get("hostname");
+    let public_code: String = row.get("public_code");
+    if let Ok(mut idle) = state.agent_idle.lock() {
+        idle.remove(&device_id);
+    }
+    record_audit(
+        &state.pool,
+        Some(auth.user.organization_id),
+        Some(auth.user.id),
+        "user",
+        "device.deleted",
+        "device",
+        &device_id.to_string(),
+        "success",
+        json!({ "hostname": hostname, "public_code": public_code }),
+    )
+    .await;
+    Ok(Json(json!({ "ok": true })))
+}
+
+/// Días sin conectarse tras los cuales un equipo se borra y libera su ID.
+pub const DEVICE_RETENTION_DAYS: i32 = 90;
+
+/// Borra equipos sin conexión hace más de [`DEVICE_RETENTION_DAYS`] días (revisa cada 6 h).
+pub fn spawn_stale_device_cleanup(state: AppState) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(6 * 3600));
+        loop {
+            tick.tick().await;
+            match purge_stale_devices(&state, DEVICE_RETENTION_DAYS).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(purged = n, "equipos inactivos eliminados"),
+                Err(e) => tracing::warn!(error = %e, "limpieza de equipos inactivos falló"),
+            }
+        }
+    });
+}
+
+pub async fn purge_stale_devices(state: &AppState, days: i32) -> Result<u64, sqlx::Error> {
+    let active: Vec<Uuid> = state.active_agents.read().await.keys().copied().collect();
+    let rows = sqlx::query(
+        "DELETE FROM devices
+         WHERE last_heartbeat_at < now() - make_interval(days => $1)
+           AND NOT (id = ANY($2))
+         RETURNING id, organization_id, hostname, public_code, last_heartbeat_at",
+    )
+    .bind(days)
+    .bind(&active)
+    .fetch_all(&state.pool)
+    .await?;
+    for r in &rows {
+        let id: Uuid = r.get("id");
+        let last: chrono::DateTime<chrono::Utc> = r.get("last_heartbeat_at");
+        record_audit(
+            &state.pool,
+            Some(r.get("organization_id")),
+            None,
+            "system",
+            "device.purged_inactive",
+            "device",
+            &id.to_string(),
+            "success",
+            json!({
+                "hostname": r.get::<String, _>("hostname"),
+                "public_code": r.get::<String, _>("public_code"),
+                "last_heartbeat_at": last,
+                "retention_days": days,
+            }),
+        )
+        .await;
+    }
+    Ok(rows.len() as u64)
 }
 
 pub(crate) async fn ensure_device_group_access(

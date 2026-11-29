@@ -66,6 +66,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/devices/enroll", post(api::enroll_device))
         .route("/api/v1/devices/heartbeat", post(api::device_heartbeat))
         .route("/api/v1/devices/assign", post(rmm_ai_api::assign_device))
+        .route("/api/v1/devices/{id}", delete(api::delete_device))
         .route("/api/v1/devices/{id}/group", patch(api::update_device_group))
         .route("/api/v1/devices/{id}/appearance", patch(api::update_device_appearance))
         .route("/api/v1/devices/{id}/wol", post(api::wake_device))

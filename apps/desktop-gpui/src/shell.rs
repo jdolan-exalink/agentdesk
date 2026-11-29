@@ -2277,12 +2277,7 @@ impl Client {
                 .group_id
                 .and_then(|g| self.groups.iter().find(|x| x.id == g))
                 .map(|g| g.name.clone());
-            let seen = if online {
-                "En línea".to_string()
-            } else {
-                let secs = (chrono::Utc::now() - d.last_heartbeat_at).num_seconds();
-                fmt_elapsed(secs).replacen("hace", "Hace", 1)
-            };
+            let (seen_col, seen) = self.device_state(&d, p);
             let cpu = if rmm_dev == Some(did) && online { cpu_now } else { None };
             let is_local = self.is_local_device(&d);
             let rowg = SharedString::from(format!("drow-{did}"));
@@ -2360,8 +2355,8 @@ impl Client {
                             .items_center()
                             .gap(px(6.))
                             .text_sm()
-                            .child(dot(if online { p.success } else { p.faint }))
-                            .child(seen),
+                            .child(dot(seen_col))
+                            .child(div().truncate().child(seen)),
                     )
                     .when(!compact, |r| r.child(
                         div()
@@ -2947,6 +2942,204 @@ impl Client {
         let _ = self.cfg.save(&self.config_path);
     }
 
+    /// Estado del equipo para mostrar: (color del punto, texto). «Inactivo» = en línea pero
+    /// sin teclado ni mouse hace 10 min o más (lo informa el propio equipo).
+    pub fn device_state(&self, d: &agentdesk_protocol::DeviceDto, p: Palette) -> (u32, String) {
+        if !d.status.to_lowercase().contains("online") {
+            let secs = (chrono::Utc::now() - d.last_heartbeat_at).num_seconds();
+            return (p.faint, fmt_elapsed(secs).replacen("hace", "Hace", 1));
+        }
+        match d.idle_secs {
+            Some(s) if s >= IDLE_AFTER_SECS => (p.warning, format!("Inactivo · {}", fmt_idle(s))),
+            _ => (p.success, "En línea".to_string()),
+        }
+    }
+
+    /// Refresca el estado de los equipos solo, cada 20 s (cada 5 s mientras se espera que
+    /// encienda uno por Wake-on-LAN).
+    pub fn tick_device_status(&mut self, cx: &mut Context<Self>) {
+        if self.dev_refresh_inflight || self.auth.as_ref().is_none_or(|a| a.token == "demo") {
+            return;
+        }
+        let every = if self.wol_watch.is_some() { 5 } else { 20 };
+        if self.last_dev_refresh.elapsed() < std::time::Duration::from_secs(every) {
+            return;
+        }
+        self.refresh_device_status(cx);
+    }
+
+    /// Pide la lista de equipos al servidor (sin alertas ni grupos) y actualiza estados.
+    pub fn refresh_device_status(&mut self, cx: &mut Context<Self>) {
+        let Some(auth) = &self.auth else { return };
+        let base = self.base_url(cx);
+        let tok = auth.token.clone();
+        self.dev_refresh_inflight = true;
+        self.last_dev_refresh = std::time::Instant::now();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { fetch_devices(&base, &tok) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.dev_refresh_inflight = false;
+                if let Ok(list) = res {
+                    this.apply_device_list(list, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reemplaza la lista y resuelve la espera de Wake-on-LAN si la hay.
+    pub fn apply_device_list(&mut self, list: Vec<agentdesk_protocol::DeviceDto>, cx: &mut Context<Self>) {
+        self.devices = list;
+        if let Some((did, name, since)) = self.wol_watch.clone() {
+            let on = self.devices.iter().any(|d| d.id == did && d.status.to_lowercase().contains("online"));
+            if on {
+                self.connect_status = format!("{name} encendió y está en línea.");
+                self.wol_watch = None;
+            } else if since.elapsed() > std::time::Duration::from_secs(180) {
+                self.connect_status = format!("{name} no respondió al Wake-on-LAN en 3 minutos.");
+                self.wol_watch = None;
+            }
+        }
+        // Contraseñas guardadas de equipos que ya no existen (borrados o vencidos): se olvidan.
+        if !self.devices.is_empty() {
+            let alive: std::collections::HashSet<String> = self.devices.iter().map(|d| d.id.to_string()).collect();
+            let before = self.cfg.device_passwords.len();
+            self.cfg.device_passwords.retain(|k, _| alive.contains(k));
+            if self.cfg.device_passwords.len() != before {
+                let _ = self.cfg.save(&self.config_path);
+            }
+        }
+        cx.notify();
+    }
+
+    /// «Eliminar» de un equipo: los desconectados se borran (con confirmación); los que
+    /// están en línea no, porque se volverían a registrar al instante.
+    pub fn ask_delete_device(&mut self, did: Uuid, cx: &mut Context<Self>) {
+        let Some(d) = self.devices.iter().find(|d| d.id == did) else { return };
+        if d.status.to_lowercase().contains("online") {
+            self.connect_status = format!("{} está en línea: solo se pueden eliminar equipos desconectados.", d.hostname);
+        } else {
+            self.delete_confirm = Some((did, d.hostname.clone()));
+        }
+        cx.notify();
+    }
+
+    pub fn delete_device(&mut self, did: Uuid, cx: &mut Context<Self>) {
+        let Some(auth) = &self.auth else { return };
+        let base = self.base_url(cx);
+        let tok = auth.token.clone();
+        let name = self.devices.iter().find(|d| d.id == did).map(|d| d.hostname.clone()).unwrap_or_default();
+        cx.spawn(async move |this, cx| {
+            let res: Result<(), String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = reqwest::blocking::Client::new()
+                        .delete(format!("{base}/api/v1/devices/{did}"))
+                        .bearer_auth(tok)
+                        .send()
+                        .map_err(|e| e.to_string())?;
+                    if r.status().is_success() {
+                        Ok(())
+                    } else {
+                        let txt = r.text().unwrap_or_default();
+                        Err(serde_json::from_str::<serde_json::Value>(&txt)
+                            .ok()
+                            .and_then(|v| v.get("error")?.as_str().map(str::to_string))
+                            .unwrap_or(txt))
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.devices.retain(|d| d.id != did);
+                        this.cfg.device_passwords.remove(&did.to_string());
+                        let _ = this.cfg.save(&this.config_path);
+                        if this.selected_device_id == Some(did) {
+                            this.selected_device_id = None;
+                        }
+                        this.connect_status = format!("{name} eliminado.");
+                        this.load_agenda_groups(cx);
+                    }
+                    Err(e) => this.connect_status = format!("No se pudo eliminar {name}: {e}"),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn render_delete_confirm(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let (did, name) = self.delete_confirm.clone()?;
+        Some(
+            div()
+                .id("del-dev-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x00000088))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.delete_confirm = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .w(px(420.))
+                        .p(px(20.))
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.panel))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.))
+                                .child(Icon::new(IconName::Trash).size(px(18.)).text_color(rgb(p.danger)))
+                                .child(div().text_base().font_semibold().child(format!("Eliminar {name}"))),
+                        )
+                        .child(div().text_sm().text_color(rgb(p.muted)).child(
+                            "Se borra de la libreta para todos, con su historial y alertas. Si ese equipo vuelve a abrir AgentDesk, se registra de nuevo con otro ID.",
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(ghost_btn("del-dev-cancel", None, "Cancelar", p).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.delete_confirm = None;
+                                        cx.notify();
+                                    },
+                                )))
+                                .child(
+                                    primary_btn("del-dev-go", Some(IconName::Trash), "Eliminar", p)
+                                        .bg(rgb(p.danger))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.delete_confirm = None;
+                                            this.delete_device(did, cx);
+                                        })),
+                                ),
+                        ),
+                ),
+        )
+    }
+
     /// Es el equipo donde corre este cliente.
     pub fn is_local_device(&self, d: &agentdesk_protocol::DeviceDto) -> bool {
         Some(d.id) == self.local_device_id
@@ -3349,14 +3542,7 @@ impl Client {
                 )
                 .child(
                     icon_btn_sm("sel-delete", IconName::Trash, "Eliminar", false, p).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            if let Some(aid) = aid {
-                                this.delete_agenda_entry(aid, cx);
-                            } else {
-                                this.move_device_to_group(did, None, cx);
-                            }
-                            cx.notify();
-                        },
+                        move |this, _, _, cx| this.ask_delete_device(did, cx),
                     )),
                 ),
         )
@@ -3667,6 +3853,7 @@ impl Client {
                 let code = d.public_code.clone();
                 let rowg = SharedString::from(format!("trow-{did}"));
                 let is_local = self.is_local_device(&d);
+                let (state_col, state_txt) = self.device_state(&d, p);
                 let drag = DevDrag { device_id: did, label: label.clone(), online, p };
                 tree = tree.child(
                     div()
@@ -3682,7 +3869,12 @@ impl Client {
                         .cursor_pointer()
                         .when(is_sel, |s| s.bg(rgb(p.active)))
                         .when(!is_sel, |s| s.hover(|s| s.bg(rgb(p.raised))))
-                        .child(dot(if online { p.success } else { p.faint }))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("tree-st-{did}")))
+                                .child(dot(state_col))
+                                .tooltip(tip(state_txt.clone())),
+                        )
                         .child(
                             crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind)
                                 .size(px(16.))
@@ -3690,6 +3882,9 @@ impl Client {
                         )
                         .child(div().text_sm().truncate().text_color(rgb(if online { p.text } else { p.muted })).child(label))
                         .when(is_local, |d| d.child(local_badge(p)))
+                        .when(state_col == p.warning, |d| {
+                            d.child(div().text_xs().text_color(rgb(p.warning)).child(state_txt.clone()))
+                        })
                         .child(div().flex_1())
                         .child(
                             div()
@@ -3866,4 +4061,32 @@ fn local_badge(p: Palette) -> Div {
         .font_medium()
         .child(Icon::new(IconName::MonitorSmartphone).size(px(11.)))
         .child("Este equipo")
+}
+
+/// Desde cuántos segundos sin teclado ni mouse un equipo en línea se ve «Inactivo».
+pub const IDLE_AFTER_SECS: u64 = 600;
+
+/// "12 min", "3 h", "2 d".
+pub fn fmt_idle(secs: u64) -> String {
+    match secs {
+        s if s < 3600 => format!("{} min", s / 60),
+        s if s < 86_400 => format!("{} h", s / 3600),
+        s => format!("{} d", s / 86_400),
+    }
+}
+
+/// Lista de equipos del servidor (bloqueante; llamar desde el executor de fondo).
+pub fn fetch_devices(base: &str, tok: &str) -> Result<Vec<agentdesk_protocol::DeviceDto>, String> {
+    reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(tok)
+        .send()
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?
+        .json::<Vec<agentdesk_protocol::DeviceDto>>()
+        .map_err(|e| e.to_string())
 }

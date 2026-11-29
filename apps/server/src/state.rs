@@ -44,6 +44,8 @@ pub struct AppState {
     pub dist_tokens: Arc<std::sync::Mutex<HashMap<String, std::time::Instant>>>,
     /// Último uso conocido de la cuenta ChatGPT por organización.
     pub ai_usage: Arc<std::sync::Mutex<HashMap<Uuid, (agentdesk_ai::CodexUsage, chrono::DateTime<chrono::Utc>)>>>,
+    /// Inactividad del usuario informada en el último latido de cada equipo conectado.
+    pub agent_idle: Arc<std::sync::Mutex<HashMap<Uuid, u64>>>,
 }
 
 impl AppState {
@@ -64,6 +66,7 @@ impl AppState {
             connect_failures: Arc::new(std::sync::Mutex::new(HashMap::new())),
             dist_tokens: Arc::new(std::sync::Mutex::new(HashMap::new())),
             ai_usage: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            agent_idle: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 

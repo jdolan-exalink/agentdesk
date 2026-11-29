@@ -633,6 +633,7 @@ async fn run(dir: &Path) -> anyhow::Result<()> {
                                 private_mem_mb: rss_mb(),
                                 mac_addresses,
                                 lan_ips,
+                                idle_secs: None,
                             })
                             .is_err()
                         {
