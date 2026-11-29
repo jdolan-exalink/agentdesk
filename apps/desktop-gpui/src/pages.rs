@@ -3053,6 +3053,181 @@ impl Client {
         root.child(div().flex().items_start().gap_4().child(tree).child(inspector))
     }
 
+    /// Cambia el equipo de Monitoreo: limpia lo del anterior y pide sus datos.
+    pub fn select_rmm_device(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(d) = self.devices.get(idx) else { return };
+        let did = d.id;
+        let online = d.status.to_lowercase().contains("online");
+        self.rmm_dev_menu_open = false;
+        self.rmm_device_idx = idx;
+        self.selected_device_id = Some(did);
+        self.rmm_hw_snapshot = None;
+        self.rmm_diag_output.clear();
+        self.device_alerts.clear();
+        self.load_device_alerts(cx);
+        if online {
+            self.run_rmm_diagnostic(did, "resources", cx);
+        }
+        cx.notify();
+    }
+
+    /// Selector desplegable de equipos con su estado (en línea / visto hace…).
+    fn render_rmm_device_picker(&mut self, sel: &agentdesk_protocol::DeviceDto, p: Palette, cx: &mut Context<Self>) -> Div {
+        fn presence(d: &agentdesk_protocol::DeviceDto) -> (bool, String) {
+            let online = d.status.to_lowercase().contains("online");
+            let txt = if online {
+                "En línea".to_string()
+            } else {
+                fmt_elapsed((chrono::Utc::now() - d.last_heartbeat_at).num_seconds()).replacen("hace", "Hace", 1)
+            };
+            (online, txt)
+        }
+        let label = |d: &agentdesk_protocol::DeviceDto, agenda: &[agentdesk_protocol::AddressBookEntryDto]| {
+            agenda
+                .iter()
+                .find(|a| a.device_id == Some(d.id))
+                .map(|a| a.alias.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| d.hostname.clone())
+        };
+        let (online, seen) = presence(sel);
+        let open = self.rmm_dev_menu_open;
+        let trigger = div()
+            .id("rmm-dev-picker")
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(40.))
+            .min_w(px(320.))
+            .px(px(10.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(if open { p.accent } else { p.border }))
+            .bg(rgb(p.canvas))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(p.raised)))
+            .on_hover(cx.listener(|this, h: &bool, _, _| this.rmm_dev_picker_hover = *h))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.rmm_dev_menu_open = !this.rmm_dev_menu_open;
+                cx.notify();
+            }))
+            .child(
+                crate::os_icons::device_os_icon(&sel.icon_kind, &sel.os_name, &sel.kind)
+                    .size(px(18.))
+                    .text_color(rgb(if online { p.accent } else { p.muted })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_sm().font_semibold().truncate().child(label(sel, &self.agenda)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(crate::ui::dot(if online { p.success } else { p.faint }))
+                            .child(seen)
+                            .child(div().font_family(crate::ui::MONO).child(crate::ui::group_id(&sel.public_code))),
+                    ),
+            )
+            .child(
+                Icon::new(if open { IconName::ChevronUp } else { IconName::ChevronDown })
+                    .size(px(14.))
+                    .text_color(rgb(p.muted)),
+            );
+        let mut wrap = div().flex().flex_col().child(trigger);
+        if open {
+            let cur = self.rmm_device_idx;
+            // En línea primero, después por nombre.
+            let mut order: Vec<usize> = (0..self.devices.len()).collect();
+            order.sort_by_key(|&i| {
+                let d = &self.devices[i];
+                (!d.status.to_lowercase().contains("online"), label(d, &self.agenda).to_lowercase())
+            });
+            let rows = order.into_iter().map(|i| {
+                let d = &self.devices[i];
+                let (on, seen) = presence(d);
+                div()
+                    .id(SharedString::from(format!("rmm-dev-opt-{i}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(40.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .when(i == cur, |s| s.bg(rgb(p.active)))
+                    .hover(|s| s.bg(rgb(p.raised)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.select_rmm_device(i, cx);
+                        }),
+                    )
+                    .child(
+                        crate::os_icons::device_os_icon(&d.icon_kind, &d.os_name, &d.kind)
+                            .size(px(15.))
+                            .text_color(rgb(if on { p.text } else { p.muted })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .truncate()
+                            .text_color(rgb(if on { p.text } else { p.muted }))
+                            .child(label(d, &self.agenda)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(seen)
+                            .child(crate::ui::dot(if on { p.success } else { p.faint })),
+                    )
+            });
+            wrap = wrap.child(
+                deferred(
+                    anchored().snap_to_window_with_margin(px(8.)).child(
+                        div()
+                            .id("rmm-dev-menu")
+                            .occlude()
+                            .mt(px(46.))
+                            .w(px(380.))
+                            .max_h(px(420.))
+                            .overflow_y_scrollbar()
+                            .p(px(4.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .bg(rgb(p.panel))
+                            .shadow_lg()
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                // El propio botón alterna; no cerrar dos veces.
+                                if !this.rmm_dev_picker_hover {
+                                    this.rmm_dev_menu_open = false;
+                                    cx.notify();
+                                }
+                            }))
+                            .children(rows),
+                    ),
+                )
+                .with_priority(2),
+            );
+        }
+        wrap
+    }
+
     pub fn render_monitoring(&mut self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
         let mut root = div().flex().flex_col().gap_4().child(page_heading(
@@ -3083,21 +3258,7 @@ impl Client {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            subtle_button(
-                                format!("Equipo: {} ({}) [{}]", selected.hostname, selected.public_code, selected.status),
-                                "rmm-next-dev",
-                                p,
-                            )
-                            .id("rmm-next-dev")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.devices.is_empty() {
-                                    this.rmm_device_idx = (this.rmm_device_idx + 1) % this.devices.len();
-                                    this.load_device_alerts(cx);
-                                    cx.notify();
-                                }
-                            })),
-                        )
+                        .child(self.render_rmm_device_picker(&selected, p, cx))
                         .children([
                             ("resources", "Recursos HW"),
                             ("metrics", "Métricas"),

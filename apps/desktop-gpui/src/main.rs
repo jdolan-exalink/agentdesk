@@ -492,6 +492,8 @@ pub struct Client {
     pub resolve_outcome: String,
     pub resolve_summary_input: Entity<InputState>,
     pub rmm_device_idx: usize,
+    pub rmm_dev_menu_open: bool,
+    pub rmm_dev_picker_hover: bool,
     pub rmm_shell: String,
     pub rmm_command_in: Entity<InputState>,
     pub rmm_hw_snapshot: Option<serde_json::Value>,
@@ -764,6 +766,8 @@ impl Client {
             resolve_outcome: "resolved".into(),
             resolve_summary_input: mk(window, cx, "Resumen de resolución del incidente…", "", false),
             rmm_device_idx: 0,
+            rmm_dev_menu_open: false,
+            rmm_dev_picker_hover: false,
             rmm_shell: "powershell".into(),
             rmm_command_in: mk(window, cx, "Get-Service AgentDesk* | Format-Table -AutoSize", "", false),
             rmm_hw_snapshot: None,
@@ -7128,6 +7132,12 @@ Running  Spooler            Cola de impresión".into(), exit: Some(0), ms: 412 }
                     });
                 }
             }
+        }
+        // AGENTDESK_DEMO_PAGE=monitor|monitor-open: Monitoreo (con el selector de equipos abierto).
+        if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v.starts_with("monitor")) {
+            self.page = Page::Monitoring;
+            self.monitor_tab = "metrics";
+            self.rmm_dev_menu_open = std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "monitor-open");
         }
         // AGENTDESK_DEMO_PAGE=scripts: Automatización con scripts y ejecuciones de ejemplo.
         if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "scripts") {
