@@ -343,7 +343,7 @@ impl Page {
             Self::Support => "Soporte",
             Self::Sessions => "Historial de sesiones",
             Self::Agenda => "Ordenadores y contactos",
-            Self::Monitoring => "Monitoreo",
+            Self::Monitoring => "Alertas y terminal",
             Self::Automation => "Automatización",
             Self::Ai => "AgentDesk AI",
             Self::Reports => "Informes",
@@ -678,6 +678,10 @@ pub struct Client {
     pub server_status: String,
     pub connect_status: String,
     pub report_status: String,
+    /// Resultado de "Forzar actualización" en Informes (no es un error).
+    pub update_notice: String,
+    /// Última versión del cliente que publica el servidor (llega con cada informe).
+    pub latest_client_version: String,
     pub auth: Option<AuthResponse>,
     pub devices: Vec<DeviceDto>,
     pub agenda: Vec<AddressBookEntryDto>,
@@ -702,6 +706,8 @@ pub struct Client {
     /// Refresco automático del estado de los equipos.
     pub last_dev_refresh: Instant,
     pub dev_refresh_inflight: bool,
+    /// Avisos del servidor (equipo en línea / desconectado) para refrescar al instante.
+    pub dev_events: crate::shell::DeviceEvents,
     /// Equipo al que se mandó Wake-on-LAN y todavía no apareció en línea (id, nombre, desde).
     pub wol_watch: Option<(Uuid, String, Instant)>,
     /// Confirmación para borrar un equipo desconectado (id, nombre).
@@ -965,6 +971,8 @@ impl Client {
             server_status: "Verificando servidor…".into(),
             connect_status: String::new(),
             report_status: String::new(),
+            update_notice: String::new(),
+            latest_client_version: String::new(),
             auth: None,
             devices: Vec::new(),
             agenda: Vec::new(),
@@ -984,11 +992,12 @@ impl Client {
             local_pw_dialog: false,
             last_dev_refresh: Instant::now(),
             dev_refresh_inflight: false,
+            dev_events: Default::default(),
             wol_watch: None,
             delete_confirm: None,
             devices_filter: shell::DevFilter::All,
             drawer_tab: "general",
-            monitor_tab: "metrics",
+            monitor_tab: "alerts",
             connect_mode: 0,
             pending_viewer_panel: None,
             updater: updater::Updater::default(),
@@ -1404,7 +1413,18 @@ impl Client {
                     self.execute_reconnect_target(target, cx);
                     if self.connect_auth_popup.is_some() {
                         // Hace falta la contraseña nueva: la pide el popup, se deja de reintentar.
+                        // El popup está en la ventana principal, que suele quedar detrás de la
+                        // sesión: traerla al frente para que se vea.
                         self.auto_reconnect = None;
+                        #[cfg(windows)]
+                        if let Some(hwnd) = self.main_hwnd {
+                            use windows::Win32::Foundation::HWND;
+                            use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_RESTORE};
+                            unsafe {
+                                let _ = ShowWindow(HWND(hwnd as *mut _), SW_RESTORE);
+                                let _ = SetForegroundWindow(HWND(hwnd as *mut _));
+                            }
+                        }
                     }
                 }
                 dirty = true;
@@ -4831,11 +4851,7 @@ impl Client {
             Page::Monitoring => self.render_monitoring(cx),
             Page::Automation => self.render_automation(cx),
             Page::Reports => self.render_reports(cx),
-            Page::Ai => {
-                self.settings_section = "ai";
-                self.page = Page::Settings;
-                self.render_settings(cx)
-            }
+            Page::Ai => self.render_ai_page(cx),
             Page::UsersMfa => {
                 self.settings_section = "users";
                 self.page = Page::Settings;
@@ -5869,6 +5885,7 @@ impl Client {
                                 if let Some(idx) = this.devices.iter().position(|d| d.id == did) {
                                     this.rmm_device_idx = idx;
                                 }
+                                this.monitor_tab = "terminal";
                                 this.page = Page::Monitoring;
                                 cx.notify();
                             }),

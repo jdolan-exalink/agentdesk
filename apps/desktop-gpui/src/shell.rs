@@ -44,6 +44,7 @@ pub enum PalAction {
     AddComputer,
     NewGroup,
     Go(Page),
+    GoTerminal,
     ToggleTheme,
 }
 
@@ -104,8 +105,10 @@ impl Page {
         match self {
             Page::Agenda => Page::Devices,
             Page::Sessions => Page::Support,
-            Page::Automation => Page::Monitoring,
-            Page::UsersMfa | Page::Ai => Page::Settings,
+            // "IA y automatización" reemplazó a Monitoreo (0.2.8): ahí viven los scripts,
+            // las automatizaciones, la configuración de IA, las alertas y la terminal.
+            Page::Monitoring | Page::Ai => Page::Automation,
+            Page::UsersMfa => Page::Settings,
             other => other,
         }
     }
@@ -134,7 +137,14 @@ impl Client {
         match page {
             Page::Support if self.auth.is_some() => self.load_tickets(cx),
             Page::Sessions if self.auth.is_some() => self.load_sessions(cx),
-            Page::Monitoring if self.auth.is_some() => self.load_device_alerts(cx),
+            Page::Monitoring if self.auth.is_some() => {
+                // La vista de métricas se fue con Monitoreo: la salud de cada equipo está en Informes.
+                if self.monitor_tab == "metrics" {
+                    self.monitor_tab = "alerts";
+                }
+                self.load_device_alerts(cx)
+            }
+            Page::Ai if self.auth.is_some() => self.load_ai_settings(cx),
             Page::Automation if self.auth.is_some() => {
                 self.load_calendar_docs(cx);
                 self.load_scripts(cx);
@@ -201,7 +211,7 @@ impl Client {
             (Page::Home, IconName::House, "Inicio"),
             (Page::Devices, IconName::Monitor, "Dispositivos"),
             (Page::Support, IconName::LifeBuoy, "Soporte"),
-            (Page::Monitoring, IconName::Activity, "Monitoreo"),
+            (Page::Automation, IconName::Sparkles, "IA y automatización"),
             (Page::Reports, IconName::ChartNoAxesColumn, "Informes"),
         ];
 
@@ -299,7 +309,7 @@ impl Client {
             Page::Home => "Inicio",
             Page::Devices => "Dispositivos",
             Page::Support => "Soporte",
-            Page::Monitoring => "Monitoreo",
+            Page::Automation => "IA y automatización",
             Page::Reports => "Informes",
             _ => "Ajustes",
         }
@@ -313,10 +323,10 @@ impl Client {
                 (Page::Support, "", IconName::Inbox, "Tickets y chat"),
                 (Page::Sessions, "", IconName::RotateCcwClock, "Historial de sesiones"),
             ],
-            Page::Monitoring => vec![
-                (Page::Monitoring, "metrics", IconName::Activity, "Métricas y diagnósticos"),
+            Page::Automation => vec![
+                (Page::Automation, "", IconName::Workflow, "Scripts, automatizaciones y calendario"),
+                (Page::Ai, "", IconName::Sparkles, "Configuración de IA"),
                 (Page::Monitoring, "alerts", IconName::Bell, "Alertas y umbrales"),
-                (Page::Automation, "", IconName::Workflow, "Automatización y calendario"),
                 (Page::Monitoring, "terminal", IconName::SquareTerminal, "Terminal remota"),
             ],
             _ => return None,
@@ -661,9 +671,10 @@ impl Client {
             (IconName::BookUser, "Ordenadores y contactos", PalAction::Go(Page::Agenda)),
             (IconName::LifeBuoy, "Soporte · tickets", PalAction::Go(Page::Support)),
             (IconName::RotateCcwClock, "Soporte · historial de sesiones", PalAction::Go(Page::Sessions)),
-            (IconName::Activity, "Monitoreo · alertas", PalAction::Go(Page::Monitoring)),
-            (IconName::SquareTerminal, "Terminal remota", PalAction::Go(Page::Monitoring)),
-            (IconName::Workflow, "Automatización y calendario", PalAction::Go(Page::Automation)),
+            (IconName::Workflow, "IA y automatización · scripts y calendario", PalAction::Go(Page::Automation)),
+            (IconName::Sparkles, "IA y automatización · configuración de IA", PalAction::Go(Page::Ai)),
+            (IconName::Bell, "Alertas y umbrales", PalAction::Go(Page::Monitoring)),
+            (IconName::SquareTerminal, "Terminal remota", PalAction::GoTerminal),
             (IconName::ChartNoAxesColumn, "Informes", PalAction::Go(Page::Reports)),
             (IconName::Settings, "Ajustes · servidor", PalAction::Go(Page::Settings)),
             (IconName::Users, "Ajustes · usuarios y MFA", PalAction::Go(Page::UsersMfa)),
@@ -719,9 +730,13 @@ impl Client {
             }
             PalAction::Go(page) => {
                 if page == Page::Monitoring {
-                    self.monitor_tab = "metrics";
+                    self.monitor_tab = "alerts";
                 }
                 self.go(page, cx)
+            }
+            PalAction::GoTerminal => {
+                self.monitor_tab = "terminal";
+                self.go(Page::Monitoring, cx)
             }
             PalAction::ToggleTheme => self.toggle_theme(cx),
         }
@@ -2978,14 +2993,22 @@ impl Client {
         }
     }
 
-    /// Refresca el estado de los equipos solo, cada 20 s (cada 5 s mientras se espera que
-    /// encienda uno por Wake-on-LAN).
+    /// Refresca el estado de los equipos: al instante cuando el servidor avisa que uno se
+    /// conectó o se desconectó, y además cada 20 s (cada 3 s mientras se espera que vuelva
+    /// uno para reconectar o que encienda por Wake-on-LAN).
     pub fn tick_device_status(&mut self, cx: &mut Context<Self>) {
+        let creds = self
+            .auth
+            .as_ref()
+            .filter(|a| a.token != "demo")
+            .map(|a| (self.base_url(cx), a.token.clone()));
+        self.dev_events.set_creds(creds);
         if self.dev_refresh_inflight || self.auth.as_ref().is_none_or(|a| a.token == "demo") {
             return;
         }
-        let every = if self.wol_watch.is_some() { 5 } else { 20 };
-        if self.last_dev_refresh.elapsed() < std::time::Duration::from_secs(every) {
+        let pushed = self.dev_events.take_dirty();
+        let every = if self.wol_watch.is_some() || self.auto_reconnect.is_some() { 3 } else { 20 };
+        if !pushed && self.last_dev_refresh.elapsed() < std::time::Duration::from_secs(every) {
             return;
         }
         self.refresh_device_status(cx);
@@ -4099,6 +4122,78 @@ pub fn fmt_idle(secs: u64) -> String {
 }
 
 /// Lista de equipos del servidor (bloqueante; llamar desde el executor de fondo).
+/// Escucha `/api/v1/events` (SSE) del servidor en un hilo aparte y marca `dirty` cuando un
+/// equipo se conecta, se desconecta o se da de alta. Antes el estado tardaba hasta 20 s en
+/// cambiar y la reconexión automática esperaba a ese refresco.
+#[derive(Default)]
+pub struct DeviceEvents {
+    creds: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+    dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    started: bool,
+}
+
+impl DeviceEvents {
+    pub fn set_creds(&mut self, creds: Option<(String, String)>) {
+        if let Ok(mut c) = self.creds.lock() {
+            if *c != creds {
+                *c = creds;
+            }
+        }
+        if !self.started {
+            self.started = true;
+            let creds = self.creds.clone();
+            let dirty = self.dirty.clone();
+            std::thread::Builder::new()
+                .name("agentdesk-events".into())
+                .spawn(move || device_events_loop(creds, dirty))
+                .ok();
+        }
+    }
+
+    pub fn take_dirty(&self) -> bool {
+        self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
+fn device_events_loop(
+    creds: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+    dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::io::BufRead;
+    loop {
+        let cur = creds.lock().ok().and_then(|c| c.clone());
+        let Some((base, tok)) = cur else {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            continue;
+        };
+        let resp = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            // Sin timeout total: la conexión queda abierta; el servidor manda keep-alive.
+            .timeout(None)
+            .build()
+            .ok()
+            .and_then(|c| c.get(format!("{base}/api/v1/events")).bearer_auth(&tok).send().ok())
+            .filter(|r| r.status().is_success());
+        if let Some(resp) = resp {
+            // Al (re)conectar puede haberse perdido algo: refrescar una vez.
+            dirty.store(true, std::sync::atomic::Ordering::Release);
+            for line in std::io::BufReader::new(resp).lines() {
+                let Ok(line) = line else { break };
+                if let Some(ev) = line.strip_prefix("event:") {
+                    if matches!(ev.trim(), "device.online" | "device.offline" | "device.enrolled") {
+                        dirty.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                // Cambió la cuenta o el servidor: volver a conectar con lo nuevo.
+                if creds.lock().ok().and_then(|c| c.clone()) != Some((base.clone(), tok.clone())) {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
+}
+
 pub fn fetch_devices(base: &str, tok: &str) -> Result<Vec<agentdesk_protocol::DeviceDto>, String> {
     reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(10))

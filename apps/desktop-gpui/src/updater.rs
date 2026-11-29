@@ -295,6 +295,54 @@ pub(crate) fn swap_in(exe: &Path, new_exe: &Path) -> Result<(), InstallError> {
     Ok(())
 }
 
+/// Actualización pedida por el servidor ("Forzar actualización" en Informes), sin nadie
+/// frente al equipo. Responde enseguida y reinstala en segundo plano: el servicio reemplaza
+/// su exe y se reinicia; un cliente sin servicio se reemplaza y se vuelve a abrir.
+/// Devuelve lo mismo que un diagnóstico: (ok, datos, captura, error).
+pub fn remote_self_update(base: &str) -> (bool, serde_json::Value, Option<String>, Option<String>) {
+    let info = match fetch_update(base) {
+        Ok(Some(i)) => i,
+        Ok(None) => {
+            return (
+                true,
+                serde_json::json!({ "started": false, "message": format!("ya tiene la última versión ({CURRENT_VERSION})") }),
+                None,
+                None,
+            )
+        }
+        Err(e) => return (false, serde_json::Value::Null, None, Some(format!("no pude consultar la versión nueva: {e}"))),
+    };
+    let base = base.to_string();
+    let to = info.version.clone();
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        if crate::winsvc::in_service() {
+            match crate::winsvc::service::apply_update(&base) {
+                Ok(Some(_)) => crate::winsvc::service::restart_self(),
+                Ok(None) => {}
+                Err(e) => crate::winsvc::service::svc_log(&format!("remote update failed: {e}")),
+            }
+            return;
+        }
+        let progress = AtomicU64::new(0);
+        match download_verified(&base, &info, &progress).map_err(InstallError::Other).and_then(|p| install_and_relaunch(&p)) {
+            Ok(()) => std::process::exit(0),
+            Err(InstallError::NoPermission) => {
+                agentdesk_protocol::telemetry::tlog("updater", "actualización remota: sin permiso sobre la carpeta del exe".to_string())
+            }
+            Err(InstallError::Other(e)) => {
+                agentdesk_protocol::telemetry::tlog("updater", format!("actualización remota falló: {e}"))
+            }
+        }
+    });
+    (
+        true,
+        serde_json::json!({ "started": true, "message": format!("actualizando de {CURRENT_VERSION} a {to}; vuelve en línea en menos de un minuto") }),
+        None,
+        None,
+    )
+}
+
 /// Llamar al principio de `main`, antes del mutex de instancia única: si nos
 /// lanzó el actualizador, espera a que la versión anterior cierre y borra su exe.
 pub fn after_update_startup() {

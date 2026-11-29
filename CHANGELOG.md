@@ -4,6 +4,20 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.9 — 2026-11-29
+- El estado En línea / Desconectado de los equipos cambia al instante: el cliente escucha los avisos del servidor en vez de esperar el refresco cada 20 segundos.
+- Reconexión más rápida cuando un equipo vuelve (por ejemplo, después de actualizarse o de abrir la tapa): mientras espera, revisa el estado cada 3 segundos y reconecta apenas aparece en línea.
+- Si para reconectar hace falta la contraseña del equipo, la ventana principal pasa al frente para pedirla (antes quedaba escondida detrás de la sesión).
+- Texto del aviso «El equipo remoto se desconectó» corregido.
+
+## 0.2.8 — 2026-11-29
+- Actualizar equipos sin conectarte: en Informes, el botón de descarga del árbol actualiza todos los equipos en línea que tienen una versión vieja, y el de cada equipo actualiza solo ese. Los servidores Linux se actualizan con cualquier versión del agente; los equipos con Windows, desde la 0.2.8.
+- Cuando el equipo remoto deja de responder (tapa cerrada, suspensión, sin red o reinicio), la imagen ya no queda congelada sin aviso: a los 5 segundos se ve «Sin respuesta del equipo» y a los 12 «El equipo remoto se desconectó», con un botón para cerrar la sesión. Se reconecta solo cuando el equipo vuelve.
+- La versión de cada equipo se informa al conectarse, así Informes muestra la que tiene de verdad.
+- El panel en vivo de un equipo con agente viejo dice qué versión tiene, en vez de «timeout esperando respuesta del agente».
+- El icono del sistema operativo aparece a la derecha en las notificaciones y en el árbol de Informes.
+- Monitoreo se reemplazó por «IA y automatización»: scripts, automatizaciones y calendario, configuración de IA, alertas y umbrales, y terminal remota. La salud de cada equipo está en Informes.
+
 ## 0.2.7 — 2026-11-29
 - Una sola pestaña por equipo: si la conexión se corta y se reconecta, ya no queda una pestaña congelada al lado de la nueva.
 - Si un equipo deja de responder (20 segundos sin imagen), la conexión se reconecta sola y reemplaza la pestaña colgada.

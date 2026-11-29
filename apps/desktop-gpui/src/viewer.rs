@@ -214,6 +214,8 @@ pub struct RemoteSession {
     /// Sin nada del equipo por un rato la sesión está congelada: se reemplaza o se corta.
     opened_at: Instant,
     last_rx_at: Option<Instant>,
+    /// Segundos sin respuesta que muestra el aviso (para redibujar solo cuando cambian).
+    lag_shown_secs: u64,
     /// Cerrar la ventana del explorador en el próximo render (al terminar la sesión).
     close_file_browser: bool,
     /// Estado de la barra flotante (solo presentación).
@@ -238,7 +240,10 @@ impl ToolbarUi {
 }
 
 /// Segundos sin nada del equipo (tras haber tenido contacto) para dar la sesión por colgada.
-const STALL_SECS: u64 = 20;
+const STALL_SECS: u64 = 12;
+/// Segundos sin nada del equipo para avisar sobre la imagen que puede estar congelada
+/// (el visor manda un ping cada 2 s, así que 5 s ya es mucho).
+const LAG_NOTICE_SECS: u64 = 5;
 /// Segundos sin ningún contacto desde que se abrió para considerarla reemplazable.
 const NO_CONTACT_SECS: u64 = 25;
 
@@ -876,6 +881,7 @@ impl RemoteSession {
             notified_end: false,
             opened_at: Instant::now(),
             last_rx_at: None,
+            lag_shown_secs: 0,
             close_file_browser: false,
             ui: ToolbarUi::new(launch.allow_control),
         }
@@ -1048,9 +1054,93 @@ impl RemoteSession {
             changed = true;
         }
 
+        let lag = self.lag_secs();
+        if lag != self.lag_shown_secs {
+            self.lag_shown_secs = lag;
+            changed = true;
+        }
+
         if changed {
             cx.notify();
         }
+    }
+
+    /// Segundos sin nada del equipo (0 si todavía no hubo contacto o si está al día).
+    fn lag_secs(&self) -> u64 {
+        match self.last_rx_at {
+            Some(t) if !self.closed => {
+                let s = t.elapsed().as_secs();
+                if s >= LAG_NOTICE_SECS { s } else { 0 }
+            }
+            _ => 0,
+        }
+    }
+
+    /// Aviso sobre la última imagen cuando el equipo dejó de responder (tapa cerrada,
+    /// suspensión, sin red, reinicio por actualización): antes quedaba la imagen congelada
+    /// sin ninguna señal.
+    fn render_lag_overlay(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let lag = self.lag_shown_secs;
+        let ended = self.notified_end && !self.manual_disconnect;
+        if self.current_frame.is_none() || (lag == 0 && !ended) {
+            return None;
+        }
+        let (title, detail) = if ended || lag >= STALL_SECS {
+            (
+                "El equipo remoto se desconectó".to_string(),
+                "Puede estar suspendido, con la tapa cerrada, sin red o reiniciándose (por ejemplo, al actualizarse). Se reconecta solo apenas vuelva."
+                    .to_string(),
+            )
+        } else {
+            (
+                format!("Sin respuesta del equipo hace {lag} s"),
+                "La imagen puede estar congelada. Si no vuelve en unos segundos, se reconecta solo.".to_string(),
+            )
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x0000_0099))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_2()
+                        .max_w(px(420.))
+                        .px(px(22.))
+                        .py(px(18.))
+                        .rounded(px(12.))
+                        .bg(rgb(p.panel))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(p.text)).child(title))
+                        .child(div().text_sm().text_center().text_color(rgb(p.muted)).child(detail))
+                        .child(
+                            div()
+                                .id("lag-close")
+                                .mt(px(6.))
+                                .px(px(14.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .bg(rgb(p.raised))
+                                .border_1()
+                                .border_color(rgb(p.border))
+                                .text_sm()
+                                .text_color(rgb(p.text))
+                                .child("Cerrar esta sesión")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.finish_session(false);
+                                    cx.notify();
+                                })),
+                        ),
+                ),
+        )
     }
 
     /// Hubo contacto con el equipo y después nada por `STALL_SECS`.
@@ -1484,6 +1574,7 @@ impl Render for RemoteSession {
         let popover = self.render_toolbar_popover(p, cx);
         let toast = self.render_status_toast(p);
         let transfer_toast = self.render_transfer_toast(p, cx);
+        let lag_overlay = self.render_lag_overlay(p, cx);
         if self.close_file_browser {
             self.close_file_browser = false;
             if let Some(h) = self.files_win.take() {
@@ -1853,6 +1944,7 @@ impl Render for RemoteSession {
                                         .child(self.status_line.clone()),
                                 )
                             })
+                            .when_some(lag_overlay, |this, o| this.child(o))
                             .when_some(self.remote_cursor, |this, (cx_n, cy_n, visible, _shape)| {
                                 if !visible {
                                     return this;

@@ -265,8 +265,8 @@ pub fn start_embedded_host(
                 server.clone()
             };
             let ws_url = format!(
-                "{ws_base}/ws/agent?device_id={}&token={}",
-                reg.device_id, reg.device_token
+                "{ws_base}/ws/agent?device_id={}&token={}&v={}",
+                reg.device_id, reg.device_token, env!("CARGO_PKG_VERSION")
             );
 
             let ws_stream = match connect_ws(&ws_url).await {

@@ -266,8 +266,8 @@ pub fn start_embedded_host(
                 server.clone()
             };
             let ws_url = format!(
-                "{ws_base}/ws/agent?device_id={}&token={}",
-                reg.device_id, reg.device_token
+                "{ws_base}/ws/agent?device_id={}&token={}&v={}",
+                reg.device_id, reg.device_token, env!("CARGO_PKG_VERSION")
             );
 
             let ws_stream = match connect_ws(&ws_url).await {
@@ -403,8 +403,13 @@ pub fn start_embedded_host(
                             }
                             ServerToAgentMessage::RunDiagnostic { request_id, kind } => {
                                 let tx_rep = ctrl_tx.clone();
+                                let upd_server = server.clone();
                                 tokio::task::spawn_blocking(move || {
-                                    let (ok, data, shot, err) = run_local_diagnostic(&kind);
+                                    let (ok, data, shot, err) = if kind == "self_update" {
+                                        crate::updater::remote_self_update(&upd_server)
+                                    } else {
+                                        run_local_diagnostic(&kind)
+                                    };
                                     let _ = tx_rep.send(AgentToServerMessage::DiagnosticResult {
                                         request_id,
                                         ok,
