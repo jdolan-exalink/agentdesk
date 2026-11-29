@@ -415,6 +415,10 @@ pub struct Client {
     pub connect_auth_reset: bool,
     /// Tokens de reconexión (1 h) de equipos gestionados, solo en memoria.
     pub managed_grants: std::collections::HashMap<Uuid, (String, i64)>,
+    /// Conexiones pedidas al servidor y todavía sin respuesta, por equipo ("m:<id>" o
+    /// "d:<código>"). Evita abrir dos sesiones al mismo equipo con dos clics o con la
+    /// auto-reconexión reintentando mientras la primera sigue en camino.
+    pub connects_in_flight: std::collections::HashMap<String, Instant>,
     pub page: Page,
     pub dark: bool,
     pub brand_logo: Arc<RenderImage>,
@@ -733,6 +737,7 @@ impl Client {
             connect_auth_popup: None,
             connect_auth_reset: false,
             managed_grants: Default::default(),
+            connects_in_flight: Default::default(),
             connect_auth_pw_input: mk(window, cx, "Contraseña del equipo remoto", "", true),
             page: Page::Home,
             dark,
@@ -1006,6 +1011,17 @@ impl Client {
                         });
                     })
                     .detach();
+                });
+            }
+            // AGENTDESK_DEMO_PAGE=tabsrace: dos sesiones al mismo equipo que llegan cruzadas
+            // (como la auto-reconexión duplicada) y una a otro equipo: deben quedar 2 pestañas.
+            if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "tabsrace") {
+                cx.defer_in(window, |this, _, cx| {
+                    let devs: Vec<_> = this.devices.iter().take(2).cloned().collect();
+                    for d in [&devs[0], &devs[0], &devs[1]] {
+                        let t = ReconnectTarget::Managed { device_id: d.id, label: d.hostname.clone(), allow_control: true };
+                        this.open_viewer_with_panel(Uuid::new_v4(), "ws://127.0.0.1:9/demo".into(), true, d.hostname.clone(), Some(t), None, cx);
+                    }
                 });
             }
             // AGENTDESK_DEMO_PAGE=reports|reports-org|notif: Informes / bandeja con datos de ejemplo
@@ -1354,10 +1370,10 @@ impl Client {
                 self.auto_reconnect = None;
                 self.connect_status.clear();
                 dirty = true;
-            } else if self.active_viewer_count > 0 {
-                self.auto_reconnect = None;
-                self.connect_status = "Auto-reconexión completada".into();
-                dirty = true;
+            } else if self.connect_pending(Self::connect_key(tdev, &tcode), false) {
+                // El pedido anterior sigue en camino: esperar su respuesta, no duplicarlo.
+                // (Antes otra pestaña abierta, aunque fuera de otro equipo, cancelaba la
+                // reconexión; y si el servidor tardaba más de 4 s se pedía otra sesión.)
             } else if Instant::now() >= last && last.elapsed() >= Duration::from_secs(4) {
                 if attempts >= 150 {
                     self.auto_reconnect = None;
@@ -1941,6 +1957,10 @@ impl Client {
             .as_ref()
             .map(|a| a.user.display_name.clone())
             .or_else(|| Some(format!("Equipo {}", self.local_connection_id)));
+        let flight_key = Self::connect_key(None, &connection_id);
+        if self.connect_pending(flight_key.clone(), true) {
+            return;
+        }
         self.connect_status = format!("Conectando a {connection_id}…");
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -2007,6 +2027,7 @@ impl Client {
                         this.connect_status.clear();
                     }
                     Err(e) => {
+                        this.connects_in_flight.remove(&flight_key);
                         if let Some(pop) = &mut this.connect_auth_popup {
                             pop.busy = false;
                             pop.error = Some(e.clone());
@@ -2056,6 +2077,13 @@ impl Client {
         // Una sola conexión por equipo: si ya está abierta, se trae esa pestaña.
         let code = self.devices.iter().find(|d| d.id == device_id).map(|d| d.public_code.clone()).unwrap_or_default();
         if self.focus_existing_connection(Some(device_id), &code, &label, cx) {
+            return;
+        }
+        // Ya se pidió y el servidor todavía no contestó (doble clic, o la auto-reconexión
+        // reintentando): no abrir una segunda sesión al mismo equipo.
+        if self.connect_pending(Self::connect_key(Some(device_id), ""), false) {
+            self.connect_status = format!("Conectando con {label}…");
+            cx.notify();
             return;
         }
         let m = ManagedConnect { device_id, ticket_id, label, panel: initial_panel };
@@ -2115,6 +2143,10 @@ impl Client {
         let token = auth.token.clone();
         let used_token = reconnect_token.is_some();
         let ManagedConnect { device_id, ticket_id, label, panel: initial_panel } = m.clone();
+        let flight_key = Self::connect_key(Some(device_id), "");
+        if self.connect_pending(flight_key.clone(), true) {
+            return;
+        }
         self.connect_status = format!("Iniciando sesión en {label}…");
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -2179,6 +2211,7 @@ impl Client {
                         this.connect_status.clear();
                     }
                     Err((401, msg)) => {
+                        this.connects_in_flight.remove(&flight_key);
                         this.connect_status.clear();
                         this.managed_grants.remove(&device_id);
                         let err = if used_token || msg == "device_password_required" {
@@ -2200,6 +2233,7 @@ impl Client {
                         }
                     }
                     Err((_, e)) => {
+                        this.connects_in_flight.remove(&flight_key);
                         if let Some(pop) = this.connect_auth_popup.as_mut().filter(|p| p.managed.is_some()) {
                             pop.busy = false;
                             pop.error = Some(e.clone());
@@ -2252,6 +2286,16 @@ impl Client {
             on_ended: self.viewer_end_tx.clone(),
         };
         let _ = label_title;
+        // Equipo de esta conexión: si quedó otra pestaña al mismo (dos pedidos cruzados, o
+        // una congelada), se cierra y queda solo esta.
+        let (target_dev, target_code) = match &launch.target {
+            Some(ReconnectTarget::Managed { device_id, .. }) => (Some(*device_id), String::new()),
+            Some(ReconnectTarget::Direct { connection_id, .. }) => (None, connection_id.clone()),
+            None => (None, String::new()),
+        };
+        if launch.target.is_some() {
+            self.connects_in_flight.remove(&Self::connect_key(target_dev, &target_code));
+        }
         // Las conexiones se abren como pestañas de la ventana principal de conexiones.
         let primary = cx
             .windows()
@@ -2263,10 +2307,13 @@ impl Client {
             let added = h.update(cx, |tabs, window, cx| {
                 let l = launch_opt.take().expect("una vez");
                 let view = cx.new(|cx| RemoteSession::new(l, window, cx));
+                let id = view.entity_id();
                 tabs.add(session_tabs::Tab::Remote(view), cx);
                 window.activate_window();
+                id
             });
-            if added.is_ok() {
+            if let Ok(id) = added {
+                self.drop_duplicate_tabs(id, target_dev, &target_code, cx);
                 return;
             }
             if let Some(l) = launch_opt {
@@ -2275,6 +2322,20 @@ impl Client {
             return;
         }
         self.open_viewer_window(launch, cx);
+    }
+
+    /// Cierra en todas las ventanas las pestañas del mismo equipo que no sean `keep`.
+    fn drop_duplicate_tabs(&mut self, keep: EntityId, device_id: Option<Uuid>, conn: &str, cx: &mut Context<Self>) {
+        if device_id.is_none() && conn.is_empty() {
+            return;
+        }
+        let devices = self.devices.clone();
+        let conn = conn.to_string();
+        for h in cx.windows().into_iter().filter_map(|w| w.downcast::<session_tabs::SessionTabs>()) {
+            let _ = h.update(cx, |t, _, cx| {
+                t.drop_other_remote(keep, cx, &|s| session_targets(&devices, s, device_id, &conn));
+            });
+        }
     }
 
     fn open_viewer_window(&mut self, launch: ViewerLaunch, cx: &mut Context<Self>) {
@@ -2312,19 +2373,26 @@ impl Client {
 
     /// ¿La sesión está conectada a este equipo? (por id gestionado o por ID de conexión).
     fn session_matches(&self, s: &RemoteSession, device_id: Option<Uuid>, conn: &str) -> bool {
-        let conn = normalize_conn_code(conn);
-        let code_of = |did: Uuid| {
-            self.devices.iter().find(|d| d.id == did).map(|d| normalize_conn_code(&d.public_code))
-        };
-        match s.target_ref() {
-            Some(ReconnectTarget::Managed { device_id: d, .. }) => {
-                Some(*d) == device_id || (!conn.is_empty() && code_of(*d).as_deref() == Some(conn.as_str()))
-            }
-            Some(ReconnectTarget::Direct { connection_id, .. }) => {
-                let c = normalize_conn_code(connection_id);
-                (!conn.is_empty() && c == conn) || device_id.and_then(code_of).is_some_and(|dc| dc == c)
-            }
-            None => false,
+        session_targets(&self.devices, s, device_id, conn)
+    }
+
+    /// ¿Hay un pedido de conexión en camino a este equipo? (y lo anota si `mark`).
+    fn connect_pending(&mut self, key: String, mark: bool) -> bool {
+        self.connects_in_flight.retain(|_, t| t.elapsed() < Duration::from_secs(20));
+        if self.connects_in_flight.contains_key(&key) {
+            return true;
+        }
+        if mark {
+            self.connects_in_flight.insert(key, Instant::now());
+        }
+        false
+    }
+
+    /// Clave de "pedido en camino" para un equipo.
+    fn connect_key(device_id: Option<Uuid>, conn: &str) -> String {
+        match device_id {
+            Some(id) => format!("m:{id}"),
+            None => format!("d:{}", normalize_conn_code(conn)),
         }
     }
 
@@ -2368,26 +2436,11 @@ impl Client {
                 return true;
             }
         }
-        let matcher = |s: &RemoteSession| me.session_matches(s, device_id, conn);
-        let _ = &matcher;
         let devices = self.devices.clone();
-        let conn_n = normalize_conn_code(conn);
+        let conn = conn.to_string();
         for h in hosts {
-            let devices = devices.clone();
-            let conn_n = conn_n.clone();
             let _ = h.update(cx, |t, _, cx| {
-                t.drop_ended_remote(cx, &|s| match s.target_ref() {
-                    Some(ReconnectTarget::Managed { device_id: d, .. }) => {
-                        Some(*d) == device_id
-                            || devices.iter().any(|x| x.id == *d && normalize_conn_code(&x.public_code) == conn_n && !conn_n.is_empty())
-                    }
-                    Some(ReconnectTarget::Direct { connection_id, .. }) => {
-                        let c = normalize_conn_code(connection_id);
-                        (!conn_n.is_empty() && c == conn_n)
-                            || device_id.is_some_and(|did| devices.iter().any(|x| x.id == did && normalize_conn_code(&x.public_code) == c))
-                    }
-                    None => false,
-                });
+                t.drop_ended_remote(cx, &|s| session_targets(&devices, s, device_id, &conn));
             });
         }
         false
@@ -7635,5 +7688,22 @@ Running  Spooler            Cola de impresión".into(), exit: Some(0), ms: 412 }
                 };
             }
         }
+    }
+}
+
+/// ¿La sesión `s` está conectada a este equipo? (por id gestionado o por ID de conexión;
+/// un equipo gestionado y su código de conexión son el mismo equipo).
+fn session_targets(devices: &[DeviceDto], s: &RemoteSession, device_id: Option<Uuid>, conn: &str) -> bool {
+    let conn = normalize_conn_code(conn);
+    let code_of = |did: Uuid| devices.iter().find(|d| d.id == did).map(|d| normalize_conn_code(&d.public_code));
+    match s.target_ref() {
+        Some(ReconnectTarget::Managed { device_id: d, .. }) => {
+            Some(*d) == device_id || (!conn.is_empty() && code_of(*d).as_deref() == Some(conn.as_str()))
+        }
+        Some(ReconnectTarget::Direct { connection_id, .. }) => {
+            let c = normalize_conn_code(connection_id);
+            (!conn.is_empty() && c == conn) || device_id.and_then(code_of).is_some_and(|dc| dc == c)
+        }
+        None => false,
     }
 }

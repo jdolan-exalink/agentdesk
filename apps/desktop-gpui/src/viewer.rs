@@ -210,6 +210,10 @@ pub struct RemoteSession {
     /// Terminate already sent to host + server (idempotent session teardown).
     terminate_sent: bool,
     notified_end: bool,
+    /// Cuándo se abrió la pestaña y cuándo llegó lo último del equipo (imagen, pong, chat…).
+    /// Sin nada del equipo por un rato la sesión está congelada: se reemplaza o se corta.
+    opened_at: Instant,
+    last_rx_at: Option<Instant>,
     /// Cerrar la ventana del explorador en el próximo render (al terminar la sesión).
     close_file_browser: bool,
     /// Estado de la barra flotante (solo presentación).
@@ -232,6 +236,11 @@ impl ToolbarUi {
         Self { pop: None, last_activity: Instant::now(), granted_control, pinned: false }
     }
 }
+
+/// Segundos sin nada del equipo (tras haber tenido contacto) para dar la sesión por colgada.
+const STALL_SECS: u64 = 20;
+/// Segundos sin ningún contacto desde que se abrió para considerarla reemplazable.
+const NO_CONTACT_SECS: u64 = 25;
 
 impl RemoteSession {
     pub fn new(launch: ViewerLaunch, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -849,6 +858,8 @@ impl RemoteSession {
             manual_disconnect: false,
             terminate_sent: false,
             notified_end: false,
+            opened_at: Instant::now(),
+            last_rx_at: None,
             close_file_browser: false,
             ui: ToolbarUi::new(launch.allow_control),
         }
@@ -864,6 +875,9 @@ impl RemoteSession {
 
         while let Ok(ev) = self.rx.try_recv() {
             changed = true;
+            if !matches!(ev, TunnelEvent::Stage(_) | TunnelEvent::Ended(_) | TunnelEvent::Terminated(_)) {
+                self.last_rx_at = Some(Instant::now());
+            }
             match ev {
                 TunnelEvent::Frame { width, height, bgra, kbps } => {
                     latest_frame = Some((width, height, bgra, kbps));
@@ -1003,8 +1017,37 @@ impl RemoteSession {
             }
         }
 
+        // Vigía: el visor manda un ping cada 2 s y el equipo contesta. Si ya hubo contacto y
+        // pasan STALL_SECS sin nada (ni imagen ni pong), la conexión quedó colgada (p. ej. el
+        // servicio pasó la sesión a otra instancia): se marca cortada para que se reconecte y
+        // la pestaña nueva reemplace a esta en vez de quedar dos.
+        if !self.notified_end && !self.manual_disconnect && self.stalled() {
+            self.notified_end = true;
+            self.status_line = "El equipo dejó de responder: reconectando…".into();
+            let _ = self.on_ended.send(ViewerEndedNotice {
+                reason: "el equipo dejó de responder".into(),
+                reboot_pending: false,
+                target: self.target.clone(),
+            });
+            changed = true;
+        }
+
         if changed {
             cx.notify();
+        }
+    }
+
+    /// Hubo contacto con el equipo y después nada por `STALL_SECS`.
+    fn stalled(&self) -> bool {
+        self.last_rx_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(STALL_SECS))
+    }
+
+    /// Abierta pero sin respuesta del equipo: colgada tras el contacto, o sin ningún contacto
+    /// después de `NO_CONTACT_SECS`. Una conexión nueva al mismo equipo la reemplaza.
+    pub fn is_stale(&self) -> bool {
+        match self.last_rx_at {
+            Some(_) => self.stalled(),
+            None => self.opened_at.elapsed() >= Duration::from_secs(NO_CONTACT_SECS),
         }
     }
 
