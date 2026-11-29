@@ -11,6 +11,7 @@ viñetas pensando en el técnico que las va a leer, no en el código.
 - El aviso del equipo controlado, minimizado, quedó mínimo: logo, punto de estado y tiempo.
 - Ajustes › General: tema con sol y luna, inicio con Windows con un tilde y ahora arranca minimizado en la bandeja.
 - "Usuarios y roles" solo aparece para administradores; tocando "visor abierto" en Inicio traés las conexiones al frente.
+- El botón de AgentDesk AI ahora es un robot junto a la campana de notificaciones.
 
 ## 0.1.22 — 2026-11-28
 - Propiedades del equipo: la contraseña queda guardada (cifrada), los colores se eligen en círculos, el cambio de color funciona bien y el diseño está renovado.
