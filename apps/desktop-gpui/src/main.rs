@@ -601,6 +601,8 @@ pub struct Client {
     pub script_body_in: Entity<gpui_kit::component::input::TextareaState>,
     pub script_goal_in: Entity<InputState>,
     pub script_time_in: Entity<InputState>,
+    /// Automatización 0.2.0 (tareas firmadas, políticas, asistente).
+    pub auto: crate::scripts_ui::AutoState,
     /// SSH a servidores Linux: equipo elegido (id, nombre) y usuario.
     pub ssh_prompt: Option<(Uuid, String)>,
     pub ssh_user_in: Entity<InputState>,
@@ -667,6 +669,7 @@ impl Client {
         let owner_val = cfg.owner_email.clone();
 
         let script_inputs = crate::scripts_ui::new_inputs(window, cx);
+        let auto_state = crate::scripts_ui::new_auto_state(window, cx);
         let mk = |window: &mut Window, cx: &mut Context<Self>, ph: &'static str, val: &str, mask: bool| {
             let v = val.to_string();
             cx.new(|cx| {
@@ -862,6 +865,7 @@ impl Client {
             script_body_in: script_inputs.1,
             script_goal_in: script_inputs.2,
             script_time_in: script_inputs.3,
+            auto: auto_state,
             ssh_prompt: None,
             ssh_user_in: mk(window, cx, "usuario (ej. root)", "root", false),
             ssh_pw_in: mk(window, cx, "contraseña del servidor en AgentDesk (si tiene)", "", true),
