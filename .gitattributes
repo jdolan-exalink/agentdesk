@@ -1,4 +1,1 @@
-# Las migraciones van con LF: sqlx guarda su checksum y una copia con CRLF
-# (checkout en Windows) hace que el servidor no arranque.
-migrations/*.sql text eol=lf
 *.sh text eol=lf
