@@ -12,6 +12,7 @@ mod session_tabs;
 mod scripts_ui;
 mod shell;
 mod ssh;
+mod ssh_term;
 mod theme;
 mod os_icons;
 mod quick_menu;
@@ -2097,7 +2098,7 @@ impl Client {
             let added = h.update(cx, |tabs, window, cx| {
                 let l = launch_opt.take().expect("una vez");
                 let view = cx.new(|cx| RemoteSession::new(l, window, cx));
-                tabs.add(view, cx);
+                tabs.add(session_tabs::Tab::Remote(view), cx);
                 window.activate_window();
             });
             if added.is_ok() {
@@ -2114,8 +2115,34 @@ impl Client {
     fn open_viewer_window(&mut self, launch: ViewerLaunch, cx: &mut Context<Self>) {
         let label = launch.label.clone();
         session_tabs::open_session_window(true, None, label, cx, move |window, cx| {
-            vec![cx.new(|cx| RemoteSession::new(launch, window, cx))]
+            vec![session_tabs::Tab::Remote(cx.new(|cx| RemoteSession::new(launch, window, cx)))]
         });
+    }
+
+    /// Abre la terminal SSH de un servidor Linux como pestaña de la ventana de conexiones.
+    pub fn open_ssh_tab(&mut self, launch: crate::ssh_term::SshLaunch, cx: &mut Context<Self>) {
+        let primary = cx
+            .windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<session_tabs::SessionTabs>())
+            .find(|h| h.read(cx).is_ok_and(|t| t.primary));
+        let mut l = Some(launch);
+        if let Some(h) = primary {
+            let ok = h.update(cx, |tabs, window, cx| {
+                let view = cx.new(|cx| crate::ssh_term::SshTerm::new(l.take().expect("una vez"), window, cx));
+                tabs.add(session_tabs::Tab::Ssh(view), cx);
+                window.activate_window();
+            });
+            if ok.is_ok() {
+                return;
+            }
+        }
+        if let Some(launch) = l {
+            let label = format!("{} (SSH)", launch.hostname);
+            session_tabs::open_session_window(true, None, label, cx, move |window, cx| {
+                vec![session_tabs::Tab::Ssh(cx.new(|cx| crate::ssh_term::SshTerm::new(launch, window, cx)))]
+            });
+        }
     }
 
     /// Trae al frente las ventanas de conexiones abiertas.
@@ -6794,6 +6821,31 @@ fn main() {
 
     if std::env::args().any(|a| a == "--fs-demo") {
         file_browser::run_demo(|cx| apply_theme(cx, ThemeMode::Dark));
+        return;
+    }
+    // `--ssh-demo host:puerto usuario`: la terminal SSH integrada por TCP directo (sin servidor AgentDesk).
+    if let Some(i) = std::env::args().position(|a| a == "--ssh-demo") {
+        let args: Vec<String> = std::env::args().collect();
+        let addr = args.get(i + 1).cloned().unwrap_or_else(|| "127.0.0.1:22".into());
+        let user = args.get(i + 2).cloned().unwrap_or_else(|| "root".into());
+        application().with_assets(crate::os_icons::AppAssets).run(move |cx| {
+            gpui_kit::init(cx);
+            let launch = crate::ssh_term::SshLaunch {
+                device_id: Uuid::nil(),
+                hostname: addr.clone(),
+                public_code: "DEMO".into(),
+                user,
+                device_password: None,
+                server_url: format!("tcp://{addr}"),
+                auth_token: String::new(),
+                dark: true,
+                known_fingerprint: None,
+                on_fingerprint: Arc::new(|_, _| {}),
+            };
+            session_tabs::open_session_window(true, None, "SSH demo".into(), cx, move |window, cx| {
+                vec![session_tabs::Tab::Ssh(cx.new(|cx| crate::ssh_term::SshTerm::new(launch, window, cx)))]
+            });
+        });
         return;
     }
     if std::env::args().any(|a| a == "--copilot-demo") {

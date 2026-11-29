@@ -3,6 +3,8 @@
 //! todas sus sesiones (antes cada visor tenía su ventana y su bucle).
 
 use crate::ui::{tip, MONO};
+use crate::ssh_term::SshTerm;
+use crate::theme::Palette;
 use crate::viewer::RemoteSession;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt;
@@ -11,8 +13,63 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::time::Duration;
 
+/// Una pestaña: escritorio remoto (Windows) o terminal SSH (servidor Linux).
+#[derive(Clone)]
+pub enum Tab {
+    Remote(Entity<RemoteSession>),
+    Ssh(Entity<SshTerm>),
+}
+
+impl Tab {
+    fn label(&self, cx: &App) -> String {
+        match self {
+            Tab::Remote(t) => t.read(cx).label().to_string(),
+            Tab::Ssh(t) => t.read(cx).label(),
+        }
+    }
+    fn is_live(&self, cx: &App) -> bool {
+        match self {
+            Tab::Remote(t) => t.read(cx).is_live(),
+            Tab::Ssh(t) => t.read(cx).is_live(),
+        }
+    }
+    fn unread(&self, cx: &App) -> usize {
+        match self {
+            Tab::Remote(t) => t.read(cx).unread_chat() as usize,
+            Tab::Ssh(_) => 0,
+        }
+    }
+    fn is_closed(&self, cx: &App) -> bool {
+        match self {
+            Tab::Remote(t) => t.read(cx).is_closed(),
+            Tab::Ssh(t) => t.read(cx).is_closed(),
+        }
+    }
+    fn finish(&self, cx: &mut App) {
+        match self {
+            Tab::Remote(t) => t.update(cx, |s, _| s.finish_session(false)),
+            Tab::Ssh(t) => t.update(cx, |s, _| s.finish()),
+        }
+    }
+    fn palette(&self, cx: &App) -> Palette {
+        match self {
+            Tab::Remote(t) => t.read(cx).palette_pub(),
+            Tab::Ssh(t) => t.read(cx).palette(),
+        }
+    }
+    fn is_ssh(&self) -> bool {
+        matches!(self, Tab::Ssh(_))
+    }
+    fn element(&self) -> AnyElement {
+        match self {
+            Tab::Remote(t) => t.clone().into_any_element(),
+            Tab::Ssh(t) => t.clone().into_any_element(),
+        }
+    }
+}
+
 pub struct SessionTabs {
-    tabs: Vec<Entity<RemoteSession>>,
+    tabs: Vec<Tab>,
     active: usize,
     /// La ventana principal de pestañas (las nuevas conexiones se abren acá).
     pub primary: bool,
@@ -20,7 +77,7 @@ pub struct SessionTabs {
 }
 
 impl SessionTabs {
-    pub fn new(tabs: Vec<Entity<RemoteSession>>, primary: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(tabs: Vec<Tab>, primary: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Un solo bucle por ventana: procesa los eventos de todas las pestañas.
         let weak = cx.entity().downgrade();
         window
@@ -40,7 +97,7 @@ impl SessionTabs {
         Self { tabs, active: 0, primary, last_title: String::new() }
     }
 
-    pub fn add(&mut self, view: Entity<RemoteSession>, cx: &mut Context<Self>) {
+    pub fn add(&mut self, view: Tab, cx: &mut Context<Self>) {
         self.tabs.push(view);
         self.active = self.tabs.len() - 1;
         cx.notify();
@@ -52,18 +109,20 @@ impl SessionTabs {
 
     /// Cierra todas las sesiones (cerrar la ventana termina sus conexiones).
     pub fn finish_all(&mut self, cx: &mut Context<Self>) {
-        for t in &self.tabs {
-            t.update(cx, |s, _| s.finish_session(false));
+        for t in self.tabs.clone() {
+            t.finish(cx);
         }
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         for t in self.tabs.clone() {
-            t.update(cx, |s, cx| s.drain_events(window, cx));
+            if let Tab::Remote(t) = t {
+                t.update(cx, |s, cx| s.drain_events(window, cx));
+            }
         }
         // Sesiones cerradas (Desconectar en la barra, o terminó del otro lado y se cerró).
         let before = self.tabs.len();
-        self.tabs.retain(|t| !t.read(cx).is_closed());
+        self.tabs.retain(|t| !t.is_closed(cx));
         if self.tabs.len() != before {
             self.active = self.active.min(self.tabs.len().saturating_sub(1));
             cx.notify();
@@ -72,7 +131,7 @@ impl SessionTabs {
             window.remove_window();
             return false;
         }
-        let title = format!("{} — AgentDesk", self.tabs[self.active].read(cx).label());
+        let title = format!("{} — AgentDesk", self.tabs[self.active].label(cx));
         if title != self.last_title {
             window.set_window_title(&title);
             self.last_title = title;
@@ -82,7 +141,7 @@ impl SessionTabs {
 
     fn close_tab(&mut self, idx: usize, cx: &mut Context<Self>) {
         if let Some(t) = self.tabs.get(idx).cloned() {
-            t.update(cx, |s, _| s.finish_session(false));
+            t.finish(cx);
         }
     }
 
@@ -102,12 +161,12 @@ impl SessionTabs {
 
 /// Abre una ventana de pestañas con estas sesiones ya creadas.
 pub fn open_tabs_window(
-    tabs: Vec<Entity<RemoteSession>>,
+    tabs: Vec<Tab>,
     primary: bool,
     bounds: Option<Bounds<Pixels>>,
     cx: &mut App,
 ) -> Option<WindowHandle<SessionTabs>> {
-    let label = tabs.first().map(|t| t.read(cx).label().to_string()).unwrap_or_default();
+    let label = tabs.first().map(|t| t.label(cx)).unwrap_or_default();
     open_session_window(primary, bounds, label, cx, move |_, _| tabs)
 }
 
@@ -117,7 +176,7 @@ pub fn open_session_window(
     bounds: Option<Bounds<Pixels>>,
     label: String,
     cx: &mut App,
-    make: impl FnOnce(&mut Window, &mut App) -> Vec<Entity<RemoteSession>> + 'static,
+    make: impl FnOnce(&mut Window, &mut App) -> Vec<Tab> + 'static,
 ) -> Option<WindowHandle<SessionTabs>> {
     let title = format!("{label} — AgentDesk");
     let mut make = Some(make);
@@ -152,7 +211,7 @@ impl Render for SessionTabs {
         let Some(active) = self.tabs.get(self.active).cloned() else {
             return div().size_full().bg(rgb(0x090B0E));
         };
-        let p = active.read(cx).palette_pub();
+        let p = active.palette(cx);
         let multi = self.tabs.len() > 1;
         let mut strip = div()
             .id("session-tab-strip")
@@ -168,9 +227,8 @@ impl Render for SessionTabs {
             .overflow_x_scroll();
         for (i, t) in self.tabs.iter().enumerate() {
             let on = i == self.active;
-            let s = t.read(cx);
-            let label = s.label().to_string();
-            let (live, unread) = (s.is_live(), s.unread_chat());
+            let label = t.label(cx);
+            let (live, unread, ssh) = (t.is_live(cx), t.unread(cx), t.is_ssh());
             strip = strip.child(
                 div()
                     .id(SharedString::from(format!("stab-{i}")))
@@ -194,6 +252,7 @@ impl Render for SessionTabs {
                         cx.notify();
                     }))
                     .child(div().flex_none().size(px(7.)).rounded_full().bg(rgb(if live { p.success } else { p.warning })))
+                    .when(ssh, |d| d.child(Icon::new(IconName::SquareTerminal).size(px(12.))))
                     .child(div().min_w_0().truncate().child(label))
                     .when(unread > 0, |d| {
                         d.child(
@@ -246,6 +305,6 @@ impl Render for SessionTabs {
             .flex_col()
             .bg(rgb(0x090B0E))
             .when(multi, |d| d.child(strip))
-            .child(div().flex_1().min_h_0().child(active))
+            .child(div().flex_1().min_h_0().child(active.element()))
     }
 }

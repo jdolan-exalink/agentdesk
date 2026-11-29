@@ -158,6 +158,64 @@ impl Client {
         cx.notify();
     }
 
+}
+
+/// Huellas SSH conocidas (código del equipo → SHA256), en su propio archivo.
+fn known_hosts_path() -> std::path::PathBuf {
+    crate::config::DesktopConfig::config_path().with_file_name("ssh_known_hosts.json")
+}
+
+pub fn known_fingerprint(code: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(known_hosts_path()).ok()?;
+    let map: std::collections::HashMap<String, String> = serde_json::from_str(&raw).ok()?;
+    map.get(code).cloned()
+}
+
+pub fn remember_fingerprint(code: &str, fp: &str) {
+    let path = known_hosts_path();
+    let mut map: std::collections::HashMap<String, String> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|r| serde_json::from_str(&r).ok())
+        .unwrap_or_default();
+    map.insert(code.to_string(), fp.to_string());
+    if let Ok(txt) = serde_json::to_string_pretty(&map) {
+        let _ = std::fs::write(path, txt);
+    }
+}
+
+impl Client {
+    /// Abre la terminal SSH integrada como pestaña (la opción por defecto).
+    fn start_ssh_tab(&mut self, cx: &mut Context<Self>) {
+        let Some((device_id, hostname)) = self.ssh_prompt.clone() else { return };
+        let Some(auth) = &self.auth else { return };
+        let user = self.ssh_user_in.read(cx).value().trim().to_string();
+        if !valid_ssh_user(&user) {
+            self.ssh_status = "Usuario inválido (solo letras, números, punto, guion y guion bajo).".into();
+            cx.notify();
+            return;
+        }
+        self.cfg.ssh_users.insert(device_id.to_string(), user.clone());
+        let _ = self.cfg.save(&self.config_path);
+        let code = self.devices.iter().find(|d| d.id == device_id).map(|d| d.public_code.clone()).unwrap_or_default();
+        let launch = crate::ssh_term::SshLaunch {
+            device_id,
+            hostname,
+            public_code: code.clone(),
+            user,
+            device_password: Some(self.ssh_pw_in.read(cx).value().trim().to_string()).filter(|p| !p.is_empty()),
+            server_url: self.base_url(cx),
+            auth_token: auth.token.clone(),
+            dark: self.dark,
+            known_fingerprint: known_fingerprint(&code),
+            on_fingerprint: std::sync::Arc::new(|code: String, fp: String| remember_fingerprint(&code, &fp)),
+        };
+        self.ssh_prompt = None;
+        self.open_ssh_tab(launch, cx);
+        cx.notify();
+    }
+}
+
+impl Client {
     fn start_ssh(&mut self, cx: &mut Context<Self>) {
         let Some((device_id, hostname)) = self.ssh_prompt.clone() else { return };
         let Some(auth) = &self.auth else { return };
@@ -294,8 +352,13 @@ impl Client {
                                     cx.notify();
                                 })))
                                 .child(
-                                    primary_btn("ssh-go", Some(IconName::SquareTerminal), "Abrir terminal", p)
+                                    ghost_btn("ssh-ext", Some(IconName::ExternalLink), "En WezTerm", p)
+                                        .tooltip(tip("Abrir con la terminal del sistema (WezTerm o Windows Terminal)"))
                                         .on_click(cx.listener(|this, _, _, cx| this.start_ssh(cx))),
+                                )
+                                .child(
+                                    primary_btn("ssh-go", Some(IconName::SquareTerminal), "Abrir terminal", p)
+                                        .on_click(cx.listener(|this, _, _, cx| this.start_ssh_tab(cx))),
                                 ),
                         ),
                 ),
