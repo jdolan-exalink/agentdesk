@@ -26,6 +26,10 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 SKIP_BUILD="${SKIP_BUILD:-0}"
 
+# codesign/AMFI no acepta un plist de entitlements con fin de línea CRLF (checkout de Windows).
+ENTITLEMENTS="$WORK_DIR/entitlements.plist"
+tr -d '' <"$SCRIPT_DIR/entitlements.plist" >"$ENTITLEMENTS"
+
 # Identidad de firma. Orden: SIGN_IDENTITY explícita (p. ej. un Developer ID) → certificado
 # local estable creado por setup-signing-identity.sh → ad-hoc. Con ad-hoc cada compilación
 # tiene otro requisito designado y macOS olvida Grabación de pantalla/Accesibilidad al actualizar.
@@ -117,7 +121,7 @@ assemble_app() {
     if [ "$SIGN_KIND" = "adhoc" ]; then
         codesign --force --deep \
             --identifier "$bundle_id" \
-            --entitlements "$SCRIPT_DIR/entitlements.plist" \
+            --entitlements "$ENTITLEMENTS" \
             --sign - \
             "$app_dir"
     elif [ "$SIGN_KIND" = "local" ]; then
@@ -125,13 +129,13 @@ assemble_app() {
         codesign --force --deep \
             "${SIGN_KEYCHAIN_ARGS[@]}" \
             --identifier "$bundle_id" \
-            --entitlements "$SCRIPT_DIR/entitlements.plist" \
+            --entitlements "$ENTITLEMENTS" \
             --sign "$SIGN_IDENTITY" \
             "$app_dir"
     else
         codesign --force --deep \
             --options runtime --timestamp \
-            --entitlements "$SCRIPT_DIR/entitlements.plist" \
+            --entitlements "$ENTITLEMENTS" \
             --sign "$SIGN_IDENTITY" \
             "$app_dir"
     fi

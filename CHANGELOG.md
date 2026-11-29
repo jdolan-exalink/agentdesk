@@ -4,6 +4,14 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.11 — 2026-11-29
+- macOS: la primera vez que se abre AgentDesk (y cada vez que alguien se conecta sin permisos) aparece una guía para activar Grabación de pantalla y Accesibilidad, con un botón que abre el panel justo de Ajustes del Sistema. Se da cuenta sola cuando quedan activados y ofrece reabrir AgentDesk cuando macOS lo pide.
+- macOS: si AgentDesk figura activado pero igual dice que falta el permiso (pasaba después de actualizar), «Restablecer» limpia el permiso viejo para volver a activarlo.
+- macOS: las versiones nuevas se firman siempre con el mismo certificado, así los permisos ya no se pierden en cada actualización.
+- AgentDesk QuickSupport para Mac muestra los mismos pasos de permisos.
+- El técnico ve en la sesión qué permiso falta en el Mac y que la persona del otro lado está recibiendo la guía.
+- Se quitó el circulito azul que aparecía junto al puntero del mouse en la sesión remota.
+
 ## 0.2.10 — 2026-11-29
 - AgentDesk para Linux: un AppImage que anda en cualquier distro (Debian, Ubuntu, Fedora, Arch y derivadas) y trae su ffmpeg. Con --install queda el servicio de acceso desatendido, como en Windows.
 - Desde un AppImage, «Instalar en este equipo» copia el AppImage completo.

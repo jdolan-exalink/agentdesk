@@ -26,7 +26,7 @@ chmod 700 "$DIR"
 
 if [ ! -f "$PASS_FILE" ]; then
     # Contraseña aleatoria solo para este llavero de compilación (no es la del usuario).
-    LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 >"$PASS_FILE"
+    openssl rand -hex 24 >"$PASS_FILE"
     chmod 600 "$PASS_FILE"
 fi
 KC_PASS="$(cat "$PASS_FILE")"

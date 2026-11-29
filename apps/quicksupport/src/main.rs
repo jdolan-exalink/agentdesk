@@ -344,6 +344,11 @@ struct QuickSupportApp {
     ticket_code: Option<String>,
     ticket_status: String,
     sending_ticket: bool,
+    /// macOS: permisos de Grabación de pantalla y Accesibilidad (se re-chequean cada segundo
+    /// mientras falte alguno).
+    mac_perms: agentdesk_capture::PlatformPermissions,
+    mac_perms_checked: std::time::Instant,
+    mac_screen_asked: bool,
 }
 
 impl QuickSupportApp {
@@ -387,6 +392,9 @@ impl QuickSupportApp {
             ticket_code: None,
             ticket_status: String::new(),
             sending_ticket: false,
+            mac_perms: agentdesk_capture::check_platform_permissions(),
+            mac_perms_checked: std::time::Instant::now(),
+            mac_screen_asked: false,
         };
         app.restart_host(cx);
 
@@ -465,6 +473,17 @@ impl QuickSupportApp {
 
     fn poll_host(&mut self, cx: &mut Context<Self>) {
         let mut dirty = false;
+        if cfg!(target_os = "macos")
+            && !self.mac_perms.all_granted()
+            && self.mac_perms_checked.elapsed() >= Duration::from_secs(1)
+        {
+            self.mac_perms_checked = std::time::Instant::now();
+            let now = agentdesk_capture::check_platform_permissions();
+            if now != self.mac_perms {
+                self.mac_perms = now;
+                dirty = true;
+            }
+        }
         while let Ok(ev) = self.host_rx.try_recv() {
             dirty = true;
             match ev {
@@ -811,6 +830,72 @@ impl Render for QuickSupportApp {
         };
 
         let tab = self.tab;
+        let perms = self.mac_perms;
+        let mac_card = (cfg!(target_os = "macos") && !perms.all_granted()).then(|| {
+            let row = |id: &'static str, title: &'static str, ok: bool, screen: bool, cx: &mut Context<Self>| {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(if ok { p.success } else { p.text }))
+                            .child(if ok { format!("\u{2713} {title}") } else { title.to_string() }),
+                    )
+                    .when(!ok, |d| {
+                        d.child(
+                            div()
+                                .id(id)
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .bg(rgb(p.accent))
+                                .text_color(rgb(0xFFFFFF))
+                                .text_xs()
+                                .font_semibold()
+                                .child("Activar")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if screen {
+                                        this.mac_screen_asked = true;
+                                        agentdesk_capture::request_screen_recording_permission();
+                                        agentdesk_capture::open_privacy_settings("screen");
+                                    } else {
+                                        agentdesk_capture::request_accessibility_permission();
+                                        agentdesk_capture::open_privacy_settings("accessibility");
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+            };
+            card()
+                .border_color(rgb(0xF59E0B))
+                .child(div().text_sm().font_semibold().text_color(rgb(0xF59E0B)).child("Permisos de macOS"))
+                .child(div().text_xs().text_color(rgb(p.muted)).child(
+                    "Para que tu técnico vea la pantalla y use el mouse, activá AgentDesk QuickSupport en \
+                     Ajustes del Sistema › Privacidad y seguridad.",
+                ))
+                .child(row("qs-tcc-screen", "Grabación de pantalla", perms.screen_recording, true, cx))
+                .child(row("qs-tcc-ax", "Accesibilidad", perms.accessibility, false, cx))
+                .when(!perms.screen_recording && (self.mac_screen_asked || perms.accessibility), |d| {
+                    d.child(
+                        div()
+                            .id("qs-tcc-relaunch")
+                            .text_xs()
+                            .text_color(rgb(p.accent))
+                            .cursor_pointer()
+                            .child("¿Ya la activaste y sigue pendiente? Tocá acá para reabrir QuickSupport.")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                if agentdesk_capture::relaunch_current_app() {
+                                    cx.quit();
+                                }
+                            })),
+                    )
+                })
+        });
         let help_card = card()
             .gap(px(14.))
             .child(
@@ -1196,6 +1281,7 @@ impl Render for QuickSupportApp {
                                         ),
                                 )
                             })
+                            .children(mac_card)
                             .when(tab == QsTab::Help, |this| this.child(help_card))
                             .when(tab == QsTab::Call, |this| this.child(call_card)),
                     )
