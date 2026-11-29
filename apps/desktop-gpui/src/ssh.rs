@@ -136,7 +136,41 @@ fn open_terminal(port: u16, user: &str, code: &str, title: &str) -> anyhow::Resu
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = title;
+        let has_wezterm = std::process::Command::new("which")
+            .arg("wezterm")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if has_wezterm {
+            std::process::Command::new("wezterm")
+                .args(["start", "--", "ssh"])
+                .args(&ssh_args)
+                .spawn()?;
+        } else {
+            let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+            let shell_cmd = std::iter::once("ssh".to_string())
+                .chain(ssh_args.iter().map(|a| sq(a)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let as_cmd = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+            std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "tell application \"Terminal\"",
+                    "-e",
+                    &format!("do script \"{as_cmd}\""),
+                    "-e",
+                    "activate",
+                    "-e",
+                    "end tell",
+                ])
+                .spawn()?;
+        }
+        Ok(())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = title;
         std::process::Command::new("x-terminal-emulator").arg("-e").arg("ssh").args(&ssh_args).spawn()?;

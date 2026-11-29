@@ -17,3 +17,15 @@ zune-jpeg.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+futures-util.workspace = true
+libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
+x11rb = { version = "0.13", features = ["shm", "randr", "xfixes", "xtest", "damage", "screensaver", "shape", "allow-unsafe-code"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

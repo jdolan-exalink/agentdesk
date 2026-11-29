@@ -109,12 +109,42 @@ impl Default for DesktopConfig {
     }
 }
 
+/// Directorio persistente por usuario para configuración, identidad y logs.
+pub fn app_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("AgentDesk")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Library")
+            .join("Application Support")
+            .join("AgentDesk")
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .join(".config")
+            })
+            .join("agentdesk")
+    }
+}
+
 impl DesktopConfig {
     pub fn config_path() -> PathBuf {
-        let base = std::env::var("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("."));
-        base.join("AgentDesk").join("desktop_config.json")
+        app_data_dir().join("desktop_config.json")
     }
 
     pub fn load() -> (Self, PathBuf) {
@@ -312,7 +342,80 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "HOME no definido".to_string())?;
+    let dir = PathBuf::from(home).join("Library").join("LaunchAgents");
+    let plist_path = dir.join("com.exalink.agentdesk.desktop.plist");
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let exe_esc = exe
+            .to_string_lossy()
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.exalink.agentdesk.desktop</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_esc}</string>
+        <string>--minimized</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <false/>
+</dict>
+</plist>
+"#
+        );
+        std::fs::write(&plist_path, plist).map_err(|e| e.to_string())
+    } else {
+        if plist_path.exists() {
+            std::fs::remove_file(&plist_path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
+        .ok_or_else(|| "HOME no definido".to_string())?;
+    let dir = base.join("autostart");
+    let desktop_path = dir.join("agentdesk.desktop");
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=AgentDesk\nExec=\"{}\" --minimized\nX-GNOME-Autostart-enabled=true\n",
+            exe.display()
+        );
+        std::fs::write(&desktop_path, content).map_err(|e| e.to_string())
+    } else {
+        if desktop_path.exists() {
+            std::fs::remove_file(&desktop_path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn set_windows_autostart(_enabled: bool) -> Result<(), String> {
     Ok(())
 }

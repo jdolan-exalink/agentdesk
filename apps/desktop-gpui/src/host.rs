@@ -48,10 +48,57 @@ pub fn desktop_identity_path() -> PathBuf {
     if crate::winsvc::in_service() {
         return crate::winsvc::service_identity_path();
     }
-    let base = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    base.join("AgentDesk").join("desktop_identity.dpapi")
+    #[cfg(windows)]
+    let filename = "desktop_identity.dpapi";
+    #[cfg(not(windows))]
+    let filename = "desktop_identity.key";
+    crate::config::app_data_dir().join(filename)
+}
+
+fn default_host_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macOS-Desktop"
+    } else if cfg!(target_os = "linux") {
+        "Linux-Desktop"
+    } else {
+        "Windows-Desktop"
+    }
+}
+
+fn detect_os_name() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+        {
+            if out.status.success() {
+                let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !ver.is_empty() {
+                    return format!("macOS {ver}");
+                }
+            }
+        }
+        return "macOS".into();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/etc/os-release") {
+            for line in raw.lines() {
+                if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+                    let clean = val.trim().trim_matches('"').trim();
+                    if !clean.is_empty() {
+                        return clean.to_string();
+                    }
+                }
+            }
+        }
+        return "Linux".into();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        std::env::consts::OS.to_string()
+    }
 }
 
 /// The access password the server currently has for this host. Every (re)registration sends
@@ -125,7 +172,8 @@ pub fn start_embedded_host(
         let host_name = hostname::get()
             .ok()
             .and_then(|s| s.into_string().ok())
-            .unwrap_or_else(|| "Windows-Desktop".into());
+            .unwrap_or_else(|| default_host_label().into());
+        let os_name = detect_os_name();
 
         let (screen_w, screen_h) = {
             let cap = WindowsCapturer::new();
@@ -156,7 +204,7 @@ pub fn start_embedded_host(
                 .json(&QuickRegisterRequest {
                     ed25519_pubkey: identity.public_key_hex(),
                     hostname: host_name.clone(),
-                    os_name: std::env::consts::OS.to_string(),
+                    os_name: os_name.clone(),
                     os_arch: std::env::consts::ARCH.to_string(),
                     agent_version: env!("CARGO_PKG_VERSION").to_string(),
                     screen_width: screen_w as i32,

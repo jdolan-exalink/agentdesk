@@ -234,6 +234,106 @@ impl Client {
             );
         }
 
+        // Banner de permisos TCC en macOS (Grabación de pantalla y Accesibilidad)
+        if cfg!(target_os = "macos") {
+            let perms = agentdesk_capture::check_platform_permissions();
+            if !perms.screen_recording || !perms.accessibility {
+                root = root.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(p.warning))
+                        .bg(rgb(p.panel))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(rgb(p.warning))
+                                        .child("Permisos de macOS requeridos para recibir control remoto"),
+                                )
+                                .child(
+                                    subtle_button("Volver a comprobar", "recheck-tcc", p)
+                                        .id("recheck-tcc")
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(if perms.screen_recording { p.success } else { p.text }))
+                                                .child(if perms.screen_recording {
+                                                    "Grabación de pantalla: OK"
+                                                } else {
+                                                    "Grabación de pantalla: Pendiente"
+                                                }),
+                                        )
+                                        .when(!perms.screen_recording, |d| {
+                                            d.child(
+                                                subtle_button("Solicitar / Abrir Ajustes", "tcc-screen-btn", p)
+                                                    .id("tcc-screen-btn")
+                                                    .on_click(cx.listener(|_, _, _, cx| {
+                                                        agentdesk_capture::request_screen_recording_permission();
+                                                        agentdesk_capture::open_privacy_settings("screen");
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(if perms.accessibility { p.success } else { p.text }))
+                                                .child(if perms.accessibility {
+                                                    "Accesibilidad (mouse/teclado): OK"
+                                                } else {
+                                                    "Accesibilidad (mouse/teclado): Pendiente"
+                                                }),
+                                        )
+                                        .when(!perms.accessibility, |d| {
+                                            d.child(
+                                                subtle_button("Solicitar / Abrir Ajustes", "tcc-ax-btn", p)
+                                                    .id("tcc-ax-btn")
+                                                    .on_click(cx.listener(|_, _, _, cx| {
+                                                        agentdesk_capture::request_accessibility_permission();
+                                                        agentdesk_capture::open_privacy_settings("accessibility");
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                ),
+                        ),
+                );
+            }
+        }
+
         if tab_sessions {
             let mut panel = div()
                 .flex()
@@ -3334,6 +3434,18 @@ impl Client {
             return root;
         }
 
+        let target_linux = self
+            .devices
+            .iter()
+            .find(|d| d.id == did)
+            .is_some_and(|d| crate::is_linux_os(&d.os_name, &d.kind));
+        let shell_label = if target_linux {
+            "bash"
+        } else if self.rmm_shell == "bash" {
+            "powershell"
+        } else {
+            self.rmm_shell.as_str()
+        };
         // Terminal Remota
         root.child(
             workspace_panel("Terminal Remota Auditable", p)
@@ -3343,13 +3455,15 @@ impl Client {
                         .gap_2()
                         .child(
                             subtle_button(
-                                format!("Shell: {}", self.rmm_shell),
+                                format!("Shell: {shell_label}"),
                                 "toggle-rmm-shell",
                                 p,
                             )
                             .id("toggle-rmm-shell")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.rmm_shell = if this.rmm_shell == "powershell" {
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.rmm_shell = if target_linux {
+                                    "bash".into()
+                                } else if this.rmm_shell == "powershell" {
                                     "cmd".into()
                                 } else {
                                     "powershell".into()
@@ -3732,7 +3846,7 @@ impl Client {
                 ))
                 .child(row_item(
                     IconName::Power,
-                    "Iniciar con Windows",
+                    "Iniciar con el sistema",
                     "Arranca minimizado en la bandeja.",
                     {
                         let on = self.cfg.start_with_windows;
@@ -3763,7 +3877,16 @@ impl Client {
                             })))
                     },
                 ))
-                .when(crate::winsvc::installer_enabled(), |d| d.child(self.render_unattended_install(p, cx))),
+                .when(crate::winsvc::installer_enabled(), |d| {
+                    #[cfg(any(windows, target_os = "linux"))]
+                    {
+                        d.child(self.render_unattended_install(p, cx))
+                    }
+                    #[cfg(not(any(windows, target_os = "linux")))]
+                    {
+                        d
+                    }
+                }),
             "network" => workspace_panel("Red y Servidor AgentDesk", p)
                 .child(div().text_xs().text_color(rgb(p.muted)).child("Dirección URL del servidor central (LAN, WAN o Localhost)."))
                 .child(Input::new(&self.server_url).w(px(460.)))

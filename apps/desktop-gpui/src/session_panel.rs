@@ -71,7 +71,14 @@ fn screen_bottom() -> i32 {
     unsafe { GetSystemMetrics(SM_CYSCREEN) }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn screen_bottom() -> i32 {
+    agentdesk_capture::win::monitor_desktop_rect(0)
+        .map(|(_, y, _, h)| y + h)
+        .unwrap_or(720)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn screen_bottom() -> i32 {
     720
 }
@@ -114,7 +121,13 @@ fn work_area_rect() -> (i32, i32, i32, i32) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn work_area_rect() -> (i32, i32, i32, i32) {
+    let (x, y, w, h) = agentdesk_capture::win::monitor_desktop_rect(0).unwrap_or((0, 0, 1280, 720));
+    (x, y + 30, x + w, y + h - 4)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn work_area_rect() -> (i32, i32, i32, i32) {
     (0, 0, 1280, 720)
 }

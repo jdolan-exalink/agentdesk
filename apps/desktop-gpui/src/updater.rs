@@ -23,6 +23,23 @@ use std::time::Duration;
 /// `%LOCALAPPDATA%\AgentDesk\release-signing.key`, protegida con DPAPI).
 pub const RELEASE_PUBKEY_HEX: &str = "64299d5e222291646ab16c088d14553d205086b046ac7695ac5a74ccf766c249";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(windows)]
+const PRODUCT: &str = "desktop";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const PRODUCT: &str = "desktop-macos-arm64";
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const PRODUCT: &str = "desktop-macos-x64";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const PRODUCT: &str = "desktop-linux-x64";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const PRODUCT: &str = "desktop-linux-arm64";
+#[cfg(not(any(
+    windows,
+    all(target_os = "macos", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
+)))]
 const PRODUCT: &str = "desktop";
 const FIRST_CHECK: Duration = Duration::from_secs(20);
 /// Mientras el cliente está abierto consulta cada minuto (pedido de Juan).
@@ -142,8 +159,16 @@ pub fn download_verified(base: &str, info: &UpdateInfo, progress: &AtomicU64) ->
 }
 
 pub(crate) fn download_verified_to(dir: &Path, base: &str, info: &UpdateInfo, progress: &AtomicU64) -> Result<PathBuf, String> {
-    let part = dir.join(format!("{}.download", info.filename));
+    let safe_name = Path::new(&info.filename)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && !n.contains(".."))
+        .ok_or_else(|| "nombre de descarga inválido".to_string())?;
+    let part = dir.join(format!("{safe_name}.download"));
+    #[cfg(windows)]
     let done = dir.join(format!("agentdesk-desktop-v{}.new.exe", info.version));
+    #[cfg(not(windows))]
+    let done = dir.join(safe_name);
 
     let mut resp = http()?
         .get(format!("{base}{}", info.download_path))
@@ -186,6 +211,18 @@ pub(crate) fn download_verified_to(dir: &Path, base: &str, info: &UpdateInfo, pr
     }
     let _ = std::fs::remove_file(&done);
     std::fs::rename(&part, &done).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let lower = safe_name.to_ascii_lowercase();
+        let is_pkg_archive = lower.ends_with(".dmg")
+            || lower.ends_with(".pkg")
+            || lower.ends_with(".deb")
+            || lower.ends_with(".tar.gz");
+        if !is_pkg_archive {
+            let _ = std::fs::set_permissions(&done, std::fs::Permissions::from_mode(0o755));
+        }
+    }
     Ok(done)
 }
 
@@ -198,6 +235,19 @@ pub enum InstallError {
 /// Reemplaza el exe en uso (Windows permite renombrar un exe que está
 /// corriendo) y lanza la versión nueva, que espera a que este proceso termine.
 pub fn install_and_relaunch(new_exe: &Path) -> Result<(), InstallError> {
+    #[cfg(target_os = "macos")]
+    {
+        let lower = new_exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if lower.ends_with(".dmg") || lower.ends_with(".pkg") {
+            let _ = std::process::Command::new("open").arg(new_exe).spawn();
+            return Err(InstallError::NoPermission);
+        }
+    }
+
     let exe = current_exe().map_err(InstallError::Other)?;
     swap_in(&exe, new_exe)?;
     let old = old_exe_path(&exe);
@@ -235,6 +285,11 @@ pub(crate) fn swap_in(exe: &Path, new_exe: &Path) -> Result<(), InstallError> {
     if let Err(e) = placed {
         let _ = std::fs::rename(&old, &exe);
         return Err(InstallError::Other(format!("no pude colocar la versión nueva: {e}")));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755));
     }
     let _ = std::fs::remove_file(new_exe);
     Ok(())
@@ -327,7 +382,23 @@ fn wait_for_process_exit(pid: u32, timeout: Duration) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn wait_for_process_exit(pid: u32, timeout: Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    let pid_str = pid.to_string();
+    while std::time::Instant::now() < deadline {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid_str])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
 fn wait_for_process_exit(_pid: u32, timeout: Duration) {
     std::thread::sleep(timeout.min(Duration::from_secs(2)));
 }
@@ -339,8 +410,15 @@ fn reveal_in_explorer(path: &Path) {
             .arg(format!("/select,{}", path.display()))
             .spawn();
     }
-    #[cfg(not(windows))]
-    let _ = path;
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let target = path.parent().unwrap_or(path);
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -975,7 +1053,7 @@ mod tests {
     fn signed(key: &DeviceIdentity, version: &str, exe: &[u8]) -> (UpdateInfo, Vec<u8>) {
         let filename = format!("agentdesk-desktop-v{version}-x64.exe");
         let info = UpdateInfo {
-            product: "desktop".into(),
+            product: PRODUCT.into(),
             version: version.into(),
             download_path: format!("/downloads/file/{filename}"),
             filename,
@@ -1001,7 +1079,7 @@ mod tests {
         let exe = vec![7u8; 700_000];
         let (info, manifest) = signed(&key, "9.9.9", &exe);
         let base = serve(vec![
-            ("/api/v1/updates/desktop".into(), manifest),
+            (format!("/api/v1/updates/{PRODUCT}"), manifest),
             (info.download_path.clone(), exe.clone()),
         ]);
         let got = fetch_update_with(&base, &key.public_key_hex(), "0.1.7").unwrap().unwrap();

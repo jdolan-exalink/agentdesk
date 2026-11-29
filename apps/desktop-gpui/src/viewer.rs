@@ -406,6 +406,13 @@ impl RemoteSession {
             let _ = tunnel
                 .send_packet(&DataPacket::Control(ControlMessage::RequestHardwareResources))
                 .await;
+            if !agentdesk_capture::supports_h264_decode() {
+                let _ = tunnel
+                    .send_packet(&DataPacket::Control(ControlMessage::VideoCodecPolicy {
+                        preference: VideoCodecPreference::HybridTiles,
+                    }))
+                    .await;
+            }
 
             // Level 3: Bind UDP socket and start parallel LAN + STUN discovery for Direct P2P upgrade.
             let mut session_nonce = [0u8; 16];
@@ -787,6 +794,11 @@ impl RemoteSession {
         let initial_users = launch.initial_panel.as_deref() == Some("users");
         let local_printers = enumerate_printers();
 
+        let initial_codec_pref = if agentdesk_capture::supports_h264_decode() {
+            VideoCodecPreference::Auto
+        } else {
+            VideoCodecPreference::HybridTiles
+        };
         Self {
             session_id: launch.session_id,
             closed: false,
@@ -825,8 +837,12 @@ impl RemoteSession {
             audio_mute_flag,
             mic_on: false,
             mic_flag,
-            codec_pref: VideoCodecPreference::Auto,
-            active_codec_label: "Auto".into(),
+            codec_pref: initial_codec_pref,
+            active_codec_label: if initial_codec_pref == VideoCodecPreference::HybridTiles {
+                "Tiles".into()
+            } else {
+                "Auto".into()
+            },
             active_codec_hw: false,
             last_bgra_frame: None,
             whiteboard_active: false,
@@ -3543,4 +3559,8 @@ fn flash_window(window: &mut Window) {
 }
 
 #[cfg(not(windows))]
-fn flash_window(_window: &mut Window) {}
+fn flash_window(_window: &mut Window) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["AgentDesk", "Nuevo mensaje en la sesión remota"])
+        .spawn();
+}

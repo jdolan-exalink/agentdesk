@@ -90,6 +90,100 @@ pub fn nv12_to_bgra(
     }
 }
 
+/// Integer BT.601 BGRA -> planar YUV420p conversion (even dimensions required).
+pub fn bgra_to_yuv420p(
+    bgra: &[u8],
+    w: u32,
+    h: u32,
+    y_out: &mut Vec<u8>,
+    u_out: &mut Vec<u8>,
+    v_out: &mut Vec<u8>,
+) {
+    let w = (w & !1) as usize;
+    let h = (h & !1) as usize;
+    if w == 0 || h == 0 || bgra.len() < w * h * 4 {
+        y_out.clear();
+        u_out.clear();
+        v_out.clear();
+        return;
+    }
+    let y_len = w * h;
+    let uv_len = y_len / 4;
+    y_out.resize(y_len, 0);
+    u_out.resize(uv_len, 0);
+    v_out.resize(uv_len, 0);
+
+    for row in 0..h {
+        let src_row = &bgra[row * w * 4..(row + 1) * w * 4];
+        let y_row = &mut y_out[row * w..(row + 1) * w];
+        for col in 0..w {
+            let p = col * 4;
+            let b = src_row[p] as i32;
+            let g = src_row[p + 1] as i32;
+            let r = src_row[p + 2] as i32;
+            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            y_row[col] = y.clamp(16, 235) as u8;
+        }
+    }
+
+    let cw = w / 2;
+    for row2 in 0..(h / 2) {
+        let r0 = &bgra[(row2 * 2) * w * 4..(row2 * 2 + 1) * w * 4];
+        let r1 = &bgra[(row2 * 2 + 1) * w * 4..(row2 * 2 + 2) * w * 4];
+        let u_row = &mut u_out[row2 * cw..(row2 + 1) * cw];
+        let v_row = &mut v_out[row2 * cw..(row2 + 1) * cw];
+        for col2 in 0..cw {
+            let p0 = col2 * 8;
+            let b = (r0[p0] as i32 + r0[p0 + 4] as i32 + r1[p0] as i32 + r1[p0 + 4] as i32 + 2) >> 2;
+            let g = (r0[p0 + 1] as i32 + r0[p0 + 5] as i32 + r1[p0 + 1] as i32 + r1[p0 + 5] as i32 + 2) >> 2;
+            let r = (r0[p0 + 2] as i32 + r0[p0 + 6] as i32 + r1[p0 + 2] as i32 + r1[p0 + 6] as i32 + 2) >> 2;
+            let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            u_row[col2] = u.clamp(16, 240) as u8;
+            v_row[col2] = v.clamp(16, 240) as u8;
+        }
+    }
+}
+
+/// Integer BT.601 planar YUV420p -> BGRA conversion.
+pub fn yuv420p_to_bgra(
+    y_plane: &[u8],
+    u_plane: &[u8],
+    v_plane: &[u8],
+    w: usize,
+    h: usize,
+    sy: usize,
+    su: usize,
+    sv: usize,
+    out: &mut Vec<u8>,
+) {
+    if w == 0 || h == 0 {
+        out.clear();
+        return;
+    }
+    out.resize(w * h * 4, 255);
+    for row in 0..h {
+        let y_row = &y_plane[row * sy..row * sy + w];
+        let u_row = &u_plane[(row / 2) * su..(row / 2) * su + (w / 2)];
+        let v_row = &v_plane[(row / 2) * sv..(row / 2) * sv + (w / 2)];
+        let dst = &mut out[row * w * 4..(row + 1) * w * 4];
+        for col in 0..w {
+            let y = (y_row[col] as i32 - 16).max(0);
+            let d = u_row[col / 2] as i32 - 128;
+            let e = v_row[col / 2] as i32 - 128;
+            let c298 = 298 * y;
+            let r = (c298 + 409 * e + 128) >> 8;
+            let g = (c298 - 100 * d - 208 * e + 128) >> 8;
+            let b = (c298 + 516 * d + 128) >> 8;
+            let p = col * 4;
+            dst[p] = b.clamp(0, 255) as u8;
+            dst[p + 1] = g.clamp(0, 255) as u8;
+            dst[p + 2] = r.clamp(0, 255) as u8;
+            dst[p + 3] = 255;
+        }
+    }
+}
+
 #[cfg(windows)]
 mod win_mf {
     use super::*;
@@ -832,80 +926,642 @@ mod win_mf {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 mod win_mf {
+    use std::ffi::c_void;
+    use std::time::Duration;
+
+    extern "C" {
+        fn ad_mac_vt_free(p: *mut c_void);
+        fn ad_mac_h264_enc_create(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            allow_hw: bool,
+            allow_sw: bool,
+            out_is_hw: *mut bool,
+        ) -> *mut c_void;
+        fn ad_mac_h264_enc_set_bitrate(enc: *mut c_void, bitrate_bps: u32);
+        fn ad_mac_h264_enc_encode_bgra(
+            enc: *mut c_void,
+            bgra: *const u8,
+            w: u32,
+            h: u32,
+            force_keyframe: bool,
+            out_data: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> i32;
+        fn ad_mac_h264_enc_destroy(enc: *mut c_void);
+
+        fn ad_mac_h264_dec_create() -> *mut c_void;
+        fn ad_mac_h264_dec_decode(
+            dec: *mut c_void,
+            annex_b: *const u8,
+            len: usize,
+            out_bgra: *mut *mut u8,
+            out_w: *mut u32,
+            out_h: *mut u32,
+        ) -> i32;
+        fn ad_mac_h264_dec_destroy(dec: *mut c_void);
+    }
+
     pub struct MfH264Encoder {
+        raw: *mut c_void,
+        width: u32,
+        height: u32,
+        bitrate_bps: u32,
         pub codec_name: String,
         pub is_hardware: bool,
     }
 
+    unsafe impl Send for MfH264Encoder {}
+
     impl MfH264Encoder {
-        pub fn try_new(_width: u32, _height: u32, _fps: u32, _bitrate_bps: u32) -> Option<Self> {
-            None
+        pub fn try_new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Option<Self> {
+            Self::try_new_with(width, height, fps, bitrate_bps, true, true)
         }
 
         pub fn try_new_with(
-            _width: u32,
-            _height: u32,
-            _fps: u32,
-            _bitrate_bps: u32,
-            _allow_hw: bool,
-            _allow_sw: bool,
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            allow_hw: bool,
+            allow_sw: bool,
         ) -> Option<Self> {
-            None
+            let w = width & !1;
+            let h = height & !1;
+            if w < 2 || h < 2 {
+                return None;
+            }
+            let mut is_hw = allow_hw;
+            let raw = unsafe {
+                ad_mac_h264_enc_create(w, h, fps.max(1), bitrate_bps, allow_hw, allow_sw, &mut is_hw)
+            };
+            if raw.is_null() {
+                return None;
+            }
+            Some(Self {
+                raw,
+                width: w,
+                height: h,
+                bitrate_bps,
+                codec_name: if is_hw {
+                    "VideoToolbox H.264 (HW)".into()
+                } else {
+                    "VideoToolbox H.264 (SW)".into()
+                },
+                is_hardware: is_hw,
+            })
         }
 
         pub fn dimensions(&self) -> (u32, u32) {
-            (0, 0)
+            (self.width, self.height)
         }
 
         pub fn bitrate(&self) -> u32 {
-            0
+            self.bitrate_bps
         }
 
-        pub fn poll_output(
-            &mut self,
-            _max_wait: std::time::Duration,
-        ) -> Result<Option<Vec<u8>>, String> {
+        pub fn poll_output(&mut self, _max_wait: Duration) -> Result<Option<Vec<u8>>, String> {
             Ok(None)
         }
 
-        pub fn set_bitrate(&mut self, _bitrate_bps: u32) {}
+        pub fn set_bitrate(&mut self, bitrate_bps: u32) {
+            self.bitrate_bps = bitrate_bps;
+            unsafe { ad_mac_h264_enc_set_bitrate(self.raw, bitrate_bps) };
+        }
 
         pub fn encode_bgra(
             &mut self,
-            _bgra: &[u8],
-            _w: u32,
-            _h: u32,
-            _force_keyframe: bool,
+            bgra: &[u8],
+            w: u32,
+            h: u32,
+            force_keyframe: bool,
         ) -> Result<Option<Vec<u8>>, String> {
-            Err("H.264 MFT not available on non-Windows".into())
+            if bgra.len() < (w as usize) * (h as usize) * 4 {
+                return Err("BGRA frame smaller than dimensions".into());
+            }
+            let mut out_ptr: *mut u8 = std::ptr::null_mut();
+            let mut out_len: usize = 0;
+            let rc = unsafe {
+                ad_mac_h264_enc_encode_bgra(
+                    self.raw,
+                    bgra.as_ptr(),
+                    w,
+                    h,
+                    force_keyframe,
+                    &mut out_ptr,
+                    &mut out_len,
+                )
+            };
+            if rc < 0 {
+                return Err("VideoToolbox encode failed".into());
+            }
+            if rc == 0 || out_ptr.is_null() || out_len == 0 {
+                return Ok(None);
+            }
+            let vec = unsafe { std::slice::from_raw_parts(out_ptr, out_len) }.to_vec();
+            unsafe { ad_mac_vt_free(out_ptr as *mut c_void) };
+            Ok(Some(vec))
         }
     }
 
-    pub struct MfH264Decoder;
+    impl Drop for MfH264Encoder {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { ad_mac_h264_enc_destroy(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+
+    pub struct MfH264Decoder {
+        raw: *mut c_void,
+    }
+
+    unsafe impl Send for MfH264Decoder {}
 
     impl MfH264Decoder {
         pub fn try_new() -> Option<Self> {
-            None
+            let raw = unsafe { ad_mac_h264_dec_create() };
+            if raw.is_null() {
+                None
+            } else {
+                Some(Self { raw })
+            }
         }
 
         pub fn decode_to_bgra(
             &mut self,
-            _annex_b: &[u8],
+            annex_b: &[u8],
             _hint_w: u32,
             _hint_h: u32,
         ) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
-            Err("H.264 MFT not available on non-Windows".into())
+            if annex_b.is_empty() {
+                return Ok(None);
+            }
+            let mut out_ptr: *mut u8 = std::ptr::null_mut();
+            let mut w = 0u32;
+            let mut h = 0u32;
+            let rc = unsafe {
+                ad_mac_h264_dec_decode(
+                    self.raw,
+                    annex_b.as_ptr(),
+                    annex_b.len(),
+                    &mut out_ptr,
+                    &mut w,
+                    &mut h,
+                )
+            };
+            if rc < 0 {
+                return Err("VideoToolbox decode failed".into());
+            }
+            if rc == 0 || out_ptr.is_null() || w == 0 || h == 0 {
+                return Ok(None);
+            }
+            let needed = (w as usize) * (h as usize) * 4;
+            let vec = unsafe { std::slice::from_raw_parts(out_ptr, needed) }.to_vec();
+            unsafe { ad_mac_vt_free(out_ptr as *mut c_void) };
+            Ok(Some((w, h, vec)))
+        }
+    }
+
+    impl Drop for MfH264Decoder {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { ad_mac_h264_dec_destroy(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+mod win_mf {
+    use super::{bgra_to_nv12, bgra_to_yuv420p, yuv420p_to_bgra};
+    use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::time::Duration;
+
+    extern "C" {
+        fn ad_h264_dec_new() -> *mut c_void;
+        fn ad_h264_dec_decode(
+            d: *mut c_void,
+            data: *const u8,
+            len: c_int,
+            out_y: *mut *const u8,
+            out_u: *mut *const u8,
+            out_v: *mut *const u8,
+            out_w: *mut c_int,
+            out_h: *mut c_int,
+            out_sy: *mut c_int,
+            out_su: *mut c_int,
+            out_sv: *mut c_int,
+            out_fmt: *mut c_int,
+        ) -> c_int;
+        fn ad_h264_dec_free(d: *mut c_void);
+
+        fn ad_h264_enc_new(
+            w: c_int,
+            h: c_int,
+            fps: c_int,
+            bitrate_bps: c_int,
+            allow_hw: c_int,
+            allow_sw: c_int,
+            name_out: *mut c_char,
+            name_cap: c_int,
+            is_hw_out: *mut c_int,
+        ) -> *mut c_void;
+        fn ad_h264_enc_is_nv12(e: *const c_void) -> c_int;
+        fn ad_h264_enc_set_bitrate(e: *mut c_void, bitrate_bps: c_int);
+        fn ad_h264_enc_encode(
+            e: *mut c_void,
+            y: *const u8,
+            u: *const u8,
+            v: *const u8,
+            force_kf: c_int,
+            out_ptr: *mut *const u8,
+            out_len: *mut c_int,
+        ) -> c_int;
+        fn ad_h264_enc_free(e: *mut c_void);
+    }
+
+    pub struct MfH264Encoder {
+        raw: *mut c_void,
+        width: u32,
+        height: u32,
+        bitrate_bps: u32,
+        is_nv12: bool,
+        pub codec_name: String,
+        pub is_hardware: bool,
+        nv12_buf: Vec<u8>,
+        y_buf: Vec<u8>,
+        u_buf: Vec<u8>,
+        v_buf: Vec<u8>,
+    }
+
+    unsafe impl Send for MfH264Encoder {}
+
+    impl Drop for MfH264Encoder {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { ad_h264_enc_free(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl MfH264Encoder {
+        pub fn try_new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Option<Self> {
+            Self::try_new_with(width, height, fps, bitrate_bps, true, true)
+        }
+
+        pub fn try_new_with(
+            width: u32,
+            height: u32,
+            fps: u32,
+            bitrate_bps: u32,
+            allow_hw: bool,
+            allow_sw: bool,
+        ) -> Option<Self> {
+            let ew = width & !1;
+            let eh = height & !1;
+            if ew < 2 || eh < 2 {
+                return None;
+            }
+            let mut name_buf = [0 as c_char; 64];
+            let mut is_hw: c_int = 0;
+            let raw = unsafe {
+                ad_h264_enc_new(
+                    ew as c_int,
+                    eh as c_int,
+                    fps.max(1) as c_int,
+                    bitrate_bps.clamp(100_000, i32::MAX as u32) as c_int,
+                    i32::from(allow_hw),
+                    i32::from(allow_sw),
+                    name_buf.as_mut_ptr(),
+                    name_buf.len() as c_int,
+                    &mut is_hw,
+                )
+            };
+            if raw.is_null() {
+                return None;
+            }
+            let is_nv12 = unsafe { ad_h264_enc_is_nv12(raw) } != 0;
+            let codec_name = unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            Some(Self {
+                raw,
+                width: ew,
+                height: eh,
+                bitrate_bps,
+                is_nv12,
+                codec_name,
+                is_hardware: is_hw != 0,
+                nv12_buf: Vec::new(),
+                y_buf: Vec::new(),
+                u_buf: Vec::new(),
+                v_buf: Vec::new(),
+            })
+        }
+
+        pub fn dimensions(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        pub fn bitrate(&self) -> u32 {
+            self.bitrate_bps
+        }
+
+        pub fn poll_output(&mut self, _max_wait: Duration) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+
+        pub fn set_bitrate(&mut self, bitrate_bps: u32) {
+            self.bitrate_bps = bitrate_bps;
+            if !self.raw.is_null() {
+                unsafe {
+                    ad_h264_enc_set_bitrate(
+                        self.raw,
+                        bitrate_bps.clamp(100_000, i32::MAX as u32) as c_int,
+                    )
+                };
+            }
+        }
+
+        pub fn encode_bgra(
+            &mut self,
+            bgra: &[u8],
+            w: u32,
+            h: u32,
+            force_keyframe: bool,
+        ) -> Result<Option<Vec<u8>>, String> {
+            let ew = w & !1;
+            let eh = h & !1;
+            if ew != self.width || eh != self.height {
+                return Err("frame dimensions do not match encoder".into());
+            }
+            if bgra.len() < (w as usize) * (h as usize) * 4 {
+                return Err("bgra buffer too small".into());
+            }
+
+            let mut out_ptr: *const u8 = std::ptr::null();
+            let mut out_len: c_int = 0;
+
+            let rc = if self.is_nv12 {
+                bgra_to_nv12(bgra, ew, eh, &mut self.nv12_buf);
+                let y_len = (ew as usize) * (eh as usize);
+                let y = self.nv12_buf.as_ptr();
+                let uv = unsafe { self.nv12_buf.as_ptr().add(y_len) };
+                unsafe {
+                    ad_h264_enc_encode(
+                        self.raw,
+                        y,
+                        uv,
+                        std::ptr::null(),
+                        c_int::from(force_keyframe),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                }
+            } else {
+                bgra_to_yuv420p(
+                    bgra,
+                    ew,
+                    eh,
+                    &mut self.y_buf,
+                    &mut self.u_buf,
+                    &mut self.v_buf,
+                );
+                unsafe {
+                    ad_h264_enc_encode(
+                        self.raw,
+                        self.y_buf.as_ptr(),
+                        self.u_buf.as_ptr(),
+                        self.v_buf.as_ptr(),
+                        c_int::from(force_keyframe),
+                        &mut out_ptr,
+                        &mut out_len,
+                    )
+                }
+            };
+
+            if rc < 0 {
+                return Err("FFmpeg H.264 encode failed".into());
+            }
+            if rc == 0 || out_ptr.is_null() || out_len <= 0 {
+                return Ok(None);
+            }
+            let slice = unsafe { std::slice::from_raw_parts(out_ptr, out_len as usize) };
+            Ok(Some(slice.to_vec()))
+        }
+    }
+
+    pub struct MfH264Decoder {
+        raw: *mut c_void,
+        bgra_out: Vec<u8>,
+    }
+
+    unsafe impl Send for MfH264Decoder {}
+
+    impl Drop for MfH264Decoder {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { ad_h264_dec_free(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl MfH264Decoder {
+        pub fn try_new() -> Option<Self> {
+            let raw = unsafe { ad_h264_dec_new() };
+            if raw.is_null() {
+                None
+            } else {
+                Some(Self {
+                    raw,
+                    bgra_out: Vec::new(),
+                })
+            }
+        }
+
+        pub fn decode_to_bgra(
+            &mut self,
+            annex_b: &[u8],
+            _hint_w: u32,
+            _hint_h: u32,
+        ) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+            if annex_b.is_empty() {
+                return Ok(None);
+            }
+            let mut py: *const u8 = std::ptr::null();
+            let mut pu: *const u8 = std::ptr::null();
+            let mut pv: *const u8 = std::ptr::null();
+            let mut w: c_int = 0;
+            let mut h: c_int = 0;
+            let mut sy: c_int = 0;
+            let mut su: c_int = 0;
+            let mut sv: c_int = 0;
+            let mut fmt: c_int = 0;
+
+            let rc = unsafe {
+                ad_h264_dec_decode(
+                    self.raw,
+                    annex_b.as_ptr(),
+                    annex_b.len().min(i32::MAX as usize) as c_int,
+                    &mut py,
+                    &mut pu,
+                    &mut pv,
+                    &mut w,
+                    &mut h,
+                    &mut sy,
+                    &mut su,
+                    &mut sv,
+                    &mut fmt,
+                )
+            };
+            if rc < 0 {
+                return Err("FFmpeg H.264 decode failed".into());
+            }
+            if rc == 0 || w <= 0 || h <= 0 || py.is_null() || pu.is_null() {
+                return Ok(None);
+            }
+
+            let uw = w as usize;
+            let uh = h as usize;
+            let usy = sy.max(w) as usize;
+            let usu = su.max(1) as usize;
+            if fmt == 1 {
+                // NV12 directo desde líneas Y / UV del AVFrame.
+                let y_slice = unsafe { std::slice::from_raw_parts(py, usy * uh) };
+                let uv_slice = unsafe { std::slice::from_raw_parts(pu, usu * (uh / 2)) };
+                self.bgra_out.resize(uw * uh * 4, 255);
+                for row in 0..uh {
+                    let y_row = &y_slice[row * usy..row * usy + uw];
+                    let uv_row = &uv_slice[(row / 2) * usu..(row / 2) * usu + uw];
+                    let dst = &mut self.bgra_out[row * uw * 4..(row + 1) * uw * 4];
+                    for col in 0..uw {
+                        let y = (y_row[col] as i32 - 16).max(0);
+                        let uv_idx = col & !1;
+                        let d = uv_row[uv_idx] as i32 - 128;
+                        let e = uv_row[uv_idx + 1] as i32 - 128;
+                        let c298 = 298 * y;
+                        let r = (c298 + 409 * e + 128) >> 8;
+                        let g = (c298 - 100 * d - 208 * e + 128) >> 8;
+                        let b = (c298 + 516 * d + 128) >> 8;
+                        let p = col * 4;
+                        dst[p] = b.clamp(0, 255) as u8;
+                        dst[p + 1] = g.clamp(0, 255) as u8;
+                        dst[p + 2] = r.clamp(0, 255) as u8;
+                        dst[p + 3] = 255;
+                    }
+                }
+            } else {
+                if pv.is_null() {
+                    return Err("missing V plane in YUV420p frame".into());
+                }
+                let usv = sv.max(1) as usize;
+                let y_slice = unsafe { std::slice::from_raw_parts(py, usy * uh) };
+                let u_slice = unsafe { std::slice::from_raw_parts(pu, usu * (uh / 2)) };
+                let v_slice = unsafe { std::slice::from_raw_parts(pv, usv * (uh / 2)) };
+                yuv420p_to_bgra(
+                    y_slice,
+                    u_slice,
+                    v_slice,
+                    uw,
+                    uh,
+                    usy,
+                    usu,
+                    usv,
+                    &mut self.bgra_out,
+                );
+            }
+            Ok(Some((w as u32, h as u32, self.bgra_out.clone())))
         }
     }
 }
 
 pub use win_mf::{MfH264Decoder, MfH264Encoder};
 
+/// Returns `true` if the current platform has a working H.264 decoder backend.
+pub fn supports_h264_decode() -> bool {
+    cfg!(any(windows, target_os = "macos", target_os = "linux"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_h264_roundtrip_bgra() {
+        let (w, h) = (640u32, 360u32);
+        let mut enc = MfH264Encoder::try_new(w, h, 30, 2_000_000).expect("VT H.264 encoder");
+        let mut dec = MfH264Decoder::try_new().expect("VT H.264 decoder");
+
+        let mut decoded_frames = 0usize;
+        for i in 0..5u8 {
+            let mut bgra = vec![0u8; (w * h * 4) as usize];
+            let shade = 40u8.saturating_add(i * 35);
+            for px in bgra.chunks_exact_mut(4) {
+                px[0] = shade;
+                px[1] = shade;
+                px[2] = shade;
+                px[3] = 255;
+            }
+            let nal = enc
+                .encode_bgra(&bgra, w, h, i == 0)
+                .expect("encode")
+                .expect("Annex-B output");
+            if i == 0 {
+                assert!(
+                    crate::h264_annexb_has_idr(&nal),
+                    "first frame must contain IDR + SPS/PPS"
+                );
+            }
+            if let Some((dw, dh, out)) = dec.decode_to_bgra(&nal, w, h).expect("decode") {
+                assert_eq!((dw, dh), (w, h));
+                assert_eq!(out.len(), (w * h * 4) as usize);
+                let mid = (h as usize / 2 * w as usize + w as usize / 2) * 4;
+                assert!(
+                    (out[mid + 1] as i32 - shade as i32).abs() < 24,
+                    "expected ~{shade}, got {}",
+                    out[mid + 1]
+                );
+                decoded_frames += 1;
+            }
+        }
+        assert!(decoded_frames >= 4, "expected decoded frames, got {decoded_frames}");
+    }
+
+    #[test]
+    fn h264_encode_decode_roundtrip() {
+        let (w, h) = (128u32, 128u32);
+        let mut enc = MfH264Encoder::try_new(w, h, 30, 1_500_000).expect("FFmpeg H.264 encoder");
+        let mut dec = MfH264Decoder::try_new().expect("FFmpeg H.264 decoder");
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            bgra.extend_from_slice(&[40u8, 180u8, 60u8, 255u8]);
+        }
+        let mut decoded_ok = 0usize;
+        for i in 0..5 {
+            let nal = enc
+                .encode_bgra(&bgra, w, h, i == 0)
+                .expect("encode")
+                .expect("annex-b packet");
+            assert!(!nal.is_empty());
+            if let Some((dw, dh, out)) = dec.decode_to_bgra(&nal, w, h).expect("decode") {
+                assert_eq!((dw, dh), (w, h));
+                let center = ((64 * w + 64) * 4) as usize;
+                assert!((out[center + 1] as i32 - 180).abs() < 25);
+                decoded_ok += 1;
+            }
+        }
+        assert!(decoded_ok >= 3, "decoded only {decoded_ok} frames");
+    }
 
     #[test]
     fn bgra_nv12_roundtrip_preserves_colors() {
