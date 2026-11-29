@@ -107,6 +107,8 @@ enum TunnelEvent {
     /// El usuario remoto borró la pizarra desde su panel.
     WhiteboardCleared,
     Ended(String),
+    /// El equipo remoto cortó a propósito: no se reconecta solo.
+    Terminated(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,6 +121,8 @@ enum SidePanel {
 }
 
 pub struct RemoteSession {
+    /// Se terminó (Desconectar / cerrar pestaña): la ventana de pestañas la saca.
+    closed: bool,
     session_id: Uuid,
     label: SharedString,
     allow_control: bool,
@@ -717,7 +721,7 @@ impl RemoteSession {
                                 fs.handle(m);
                             }
                             Ok(DataPacket::Control(ControlMessage::Terminate { reason })) => {
-                                let _ = ev_tx.send(TunnelEvent::Ended(reason));
+                                let _ = ev_tx.send(TunnelEvent::Terminated(reason));
                                 break;
                             }
                             Err(_) => {
@@ -754,26 +758,8 @@ impl RemoteSession {
         });
         let focus_handle = cx.focus_handle();
 
-        let entity_weak = cx.entity().downgrade();
-        window
-            .spawn(cx, async move |cx| loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(8))
-                    .await;
-                let keep_going = cx
-                    .update(|window, cx| {
-                        let Some(entity) = entity_weak.upgrade() else {
-                            return false;
-                        };
-                        entity.update(cx, |this, cx| this.drain_events(window, cx));
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            })
-            .detach();
+        // El bucle de eventos lo corre la ventana de pestañas que muestra esta sesión
+        // (session_tabs.rs), así la sesión puede pasar de una ventana a otra.
 
         let initial_side = match launch.initial_panel.as_deref() {
             Some("resources") => SidePanel::Resources,
@@ -787,6 +773,7 @@ impl RemoteSession {
 
         Self {
             session_id: launch.session_id,
+            closed: false,
             label: launch.label.into(),
             allow_control: launch.allow_control,
             server_url: launch.server_url,
@@ -868,7 +855,7 @@ impl RemoteSession {
         if self.dark { DARK } else { LIGHT }
     }
 
-    fn drain_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn drain_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut latest_frame: Option<(u32, u32, Vec<u8>, f32)> = None;
         let mut changed = false;
 
@@ -987,6 +974,13 @@ impl RemoteSession {
                         });
                     }
                 }
+                TunnelEvent::Terminated(reason) => {
+                    self.status_line = format!("Sesión finalizada: {reason}");
+                    if !self.manual_disconnect && !self.notified_end {
+                        self.notified_end = true;
+                        let _ = self.on_ended.send(ViewerEndedNotice { reason, reboot_pending: false, target: None });
+                    }
+                }
             }
         }
 
@@ -1019,7 +1013,29 @@ impl RemoteSession {
     /// the view being dropped): tells the host and the server, and tells the main window so its
     /// "sesiones abiertas" count goes down. Before this, closing the window left the tunnel
     /// streaming and the session listed as connected.
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn label(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    /// Con imagen y sin cortarse.
+    pub fn is_live(&self) -> bool {
+        self.current_frame.is_some() && !self.notified_end
+    }
+
+    pub fn unread_chat(&self) -> usize {
+        self.chat_unread
+    }
+
+    pub fn palette_pub(&self) -> Palette {
+        self.palette()
+    }
+
     pub fn finish_session(&mut self, reboot_arm: bool) {
+        self.closed = true;
         self.manual_disconnect = true;
         self.close_file_browser = true;
         if !self.notified_end {
@@ -1059,9 +1075,9 @@ impl RemoteSession {
         }
     }
 
-    fn terminate_and_close(&mut self, reboot_arm: bool, window: &mut Window) {
+    fn terminate_and_close(&mut self, reboot_arm: bool, _window: &mut Window) {
+        // La pestaña se cierra sola (y la ventana si era la última).
         self.finish_session(reboot_arm);
-        window.remove_window();
     }
 
     fn send_file(&mut self, cx: &mut Context<Self>) {

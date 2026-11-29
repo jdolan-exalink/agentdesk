@@ -232,22 +232,6 @@ impl Client {
             }))
             .child(div().flex_1())
             .child(
-                rail_btn("rail-ai", IconName::Sparkles, "AgentDesk AI", self.show_ai, p).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.show_ai = !this.show_ai;
-                        if this.show_ai {
-                            this.show_notifications = false;
-                            if this.auth.is_some() {
-                                this.load_ai_settings(cx);
-                                this.load_ai_chat_sessions(cx);
-                                this.load_ai_usage(cx);
-                            }
-                        }
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
                 rail_btn("rail-settings", IconName::Settings, "Ajustes", cur == Page::Settings, p)
                     .on_click(cx.listener(|this, _, _, cx| this.go(Page::Settings, cx))),
             )
@@ -410,6 +394,22 @@ impl Client {
             .child(div().flex_1())
             .when_some(tabs, |d, t| d.child(t))
             .when_some(update_badge, |d, b| d.child(b))
+            .child(
+                icon_btn("topbar-ai", IconName::Bot, "AgentDesk AI", self.show_ai, p).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.show_ai = !this.show_ai;
+                        if this.show_ai {
+                            this.show_notifications = false;
+                            if this.auth.is_some() {
+                                this.load_ai_settings(cx);
+                                this.load_ai_chat_sessions(cx);
+                                this.load_ai_usage(cx);
+                            }
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
             .child(
                 icon_btn("topbar-bell", IconName::Bell, "Notificaciones", show_notif, p)
                     .relative()
@@ -1491,18 +1491,24 @@ impl Client {
         if self.active_viewer_count > 0 {
             sess_list = sess_list.child(
                 div()
+                    .id("hs-open-viewers")
                     .flex()
                     .items_center()
                     .gap(px(10.))
                     .h(px(44.))
                     .px(px(10.))
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.raised)))
+                    .tooltip(tip("Traer las conexiones al frente"))
+                    .on_click(cx.listener(|this, _, _, cx| this.focus_viewers(cx)))
                     .child(dot(p.success))
                     .child(div().flex_1().min_w_0().truncate().text_sm().font_semibold().child(format!(
                         "{} {} en este equipo",
                         self.active_viewer_count,
                         if self.active_viewer_count == 1 { "visor abierto" } else { "visores abiertos" },
                     )))
-                    .child(tag("Visor", p)),
+                    .child(Icon::new(IconName::AppWindow).size(px(15.)).text_color(rgb(p.muted))),
             );
         }
         for s in live_server {

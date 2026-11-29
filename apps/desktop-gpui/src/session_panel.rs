@@ -54,8 +54,8 @@ const PANEL_W: i32 = 344;
 const PANEL_H: i32 = 206;
 const PANEL_H_CHAT: i32 = 470;
 /// Pestaña colapsada: tarjeta azul de AgentDesk pegada al borde derecho.
-const TAB_W: i32 = 196;
-const TAB_H: i32 = 56;
+const TAB_W: i32 = 112;
+const TAB_H: i32 = 34;
 
 #[cfg(windows)]
 fn work_area_rect() -> (i32, i32, i32, i32) {
@@ -445,30 +445,26 @@ impl Render for FloatingSessionPanel {
         };
 
         if self.compact {
-            // Pestaña bien visible (azul de la marca en ambos temas): el usuario tiene que
-            // notar que hay alguien conectado aunque el panel esté minimizado.
+            // Mínima: logo, punto (verde = conectado, rojo = control en pausa) y tiempo.
             let pulse = elapsed % 2 == 0;
+            let dot_col = if self.control_paused { 0xEF4444 } else { 0x2BE07A };
             return div()
                 .id("panel-compact-tab")
                 .size_full()
                 .flex()
                 .items_center()
-                .gap(px(9.))
-                .pl(px(10.))
+                .gap(px(7.))
+                .pl(px(6.))
                 .pr(px(8.))
-                .rounded_tl(px(16.))
+                .rounded_tl(px(10.))
                 .border_1()
                 .border_r_0()
                 .border_b_0()
                 .border_color(rgba(0xFFFFFF40))
-                .bg(linear_gradient(
-                    135.,
-                    linear_color_stop(rgb(0x3B7BFF), 0.),
-                    linear_color_stop(rgb(0x2457D6), 1.),
-                ))
+                .bg(rgb(0x2457D6))
                 .text_color(rgb(0xFFFFFF))
                 .cursor_pointer()
-                .hover(|s| s.opacity(0.94))
+                .hover(|s| s.bg(rgb(0x3B7BFF)))
                 .tooltip(panel_tip("Sesión remota activa · abrir el panel"))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.compact = false;
@@ -477,57 +473,38 @@ impl Render for FloatingSessionPanel {
                 }))
                 .child(
                     div()
+                        .relative()
                         .flex()
                         .flex_none()
                         .items_center()
                         .justify_center()
-                        .size(px(34.))
-                        .rounded(px(9.))
+                        .size(px(22.))
+                        .rounded(px(6.))
                         .bg(rgb(0xFFFFFF))
-                        .child(img(ImageSource::Render(self.logo.clone())).size(px(24.)).rounded(px(5.))),
+                        .child(img(ImageSource::Render(self.logo.clone())).size(px(16.)).rounded(px(3.)))
+                        .when(self.unread > 0, |b| {
+                            b.child(
+                                div()
+                                    .absolute()
+                                    .top(px(-4.))
+                                    .right(px(-4.))
+                                    .size(px(10.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(rgb(0xFFFFFF))
+                                    .bg(rgb(p.danger)),
+                            )
+                        }),
                 )
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(div().text_sm().font_semibold().whitespace_nowrap().child("AgentDesk"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .size(px(7.))
-                                        .rounded_full()
-                                        .bg(rgb(0x2BE07A))
-                                        .opacity(if pulse { 1.0 } else { 0.35 }),
-                                )
-                                .child(div().font_family("Consolas").child(clock.clone())),
-                        ),
+                        .flex_none()
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(rgb(dot_col))
+                        .opacity(if pulse { 1.0 } else { 0.45 }),
                 )
-                .when(self.mic_on, |b| b.child(Icon::new(IconName::Mic).size(px(15.)).text_color(rgb(0xFFFFFF))))
-                .when(self.unread > 0, |b| {
-                    b.child(
-                        div()
-                            .min_w(px(18.))
-                            .h(px(18.))
-                            .px(px(4.))
-                            .rounded_full()
-                            .bg(rgb(p.danger))
-                            .text_color(rgb(0xFFFFFF))
-                            .text_size(px(11.))
-                            .font_semibold()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(self.unread.to_string()),
-                    )
-                })
-                .child(Icon::new(IconName::ChevronLeft).size(px(16.)).text_color(rgb(0xFFFFFF)));
+                .child(div().text_xs().font_family("Consolas").whitespace_nowrap().child(clock.clone()));
         }
 
         // Botón de acción redondo (icono + tooltip), estilo de la barra de la sesión.

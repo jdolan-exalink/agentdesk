@@ -55,6 +55,14 @@ async fn run_server(
         .await?;
 
     sqlx::migrate!("../../migrations").run(&pool).await?;
+    // Al arrancar no hay ningún túnel abierto: las sesiones que quedaron "activas" de una
+    // ejecución anterior ya no existen (aparecían como fantasmas en Sesiones activas).
+    let _ = sqlx::query(
+        "UPDATE remote_sessions SET status = 'ended', ended_at = COALESCE(ended_at, now())
+         WHERE status IN ('pending', 'active')",
+    )
+    .execute(&pool)
+    .await;
 
     let bootstrap_token = cfg
         .bootstrap_token

@@ -285,7 +285,8 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
         }
         let result = if enabled {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-            let data = to_wide(&format!("\"{}\"", exe.display()));
+            // Arranca minimizado en la bandeja al iniciar Windows.
+            let data = to_wide(&format!("\"{}\" --minimized", exe.display()));
             let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
             let rc = RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), 0, REG_SZ, Some(bytes));
             if rc.is_err() {

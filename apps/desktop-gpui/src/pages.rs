@@ -3474,7 +3474,7 @@ impl Client {
                 this.settings_section = "auth";
                 cx.notify();
             })))
-            .when(self.auth.is_some(), |d| {
+            .when(self.is_admin(), |d| {
                 d.child(nav_sec("users", IconName::Users, "Usuarios y roles").on_click(cx.listener(|this, _, _, cx| {
                     this.settings_section = "users";
                     this.load_users(cx);
@@ -3591,58 +3591,55 @@ impl Client {
                 }
                 mfa_panel
             }
-            "general" => workspace_panel("General, Tema e Inicio con Windows", p)
+            "general" => workspace_panel("General", p)
                 .child(row_item(
                     IconName::SunMoon,
-                    "Apariencia Claro / Oscuro",
-                    "Cambiá entre tema claro estilo TeamViewer o modo oscuro.",
-                    div().child(
-                        subtle_button(
-                            if self.dark { "Modo actual: Oscuro" } else { "Modo actual: Claro" },
-                            "set-theme-btn",
-                            p,
+                    "Tema",
+                    "Claro u oscuro.",
+                    crate::ui::seg(p)
+                        .child(
+                            crate::ui::seg_btn("theme-light", IconName::Sun, "Claro", !self.dark, p).on_click(cx.listener(
+                                |this, _, _, cx| this.set_theme_dark(false, cx),
+                            )),
                         )
-                        .id("set-theme-btn")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dark = !this.dark;
-                            this.cfg.set_dark(this.dark);
-                            let _ = this.cfg.save(&this.config_path);
-                            crate::apply_theme(
-                                cx,
-                                if this.dark {
-                                    gpui_kit::component::ThemeMode::Dark
-                                } else {
-                                    gpui_kit::component::ThemeMode::Light
-                                },
-                            );
-                            cx.notify();
-                        })),
-                    ),
+                        .child(
+                            crate::ui::seg_btn("theme-dark", IconName::Moon, "Oscuro", self.dark, p).on_click(cx.listener(
+                                |this, _, _, cx| this.set_theme_dark(true, cx),
+                            )),
+                        ),
                 ))
                 .child(row_item(
-                    IconName::RefreshCw,
-                    "Inicio automático con Windows",
-                    "Inicia AgentDesk minimizado en systray al iniciar sesión.",
-                    div().child(
-                        subtle_button(
-                            if self.cfg.start_with_windows { "Activado" } else { "Activar" },
-                            "toggle-win-autostart",
-                            p,
-                        )
-                        .id("toggle-win-autostart")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let next = !this.cfg.start_with_windows;
-                            match set_windows_autostart(next) {
-                                Ok(()) => {
-                                    this.cfg.start_with_windows = next;
-                                    let _ = this.cfg.save(&this.config_path);
-                                    this.server_status = "Inicio automático actualizado".into();
+                    IconName::Power,
+                    "Iniciar con Windows",
+                    "Arranca minimizado en la bandeja.",
+                    {
+                        let on = self.cfg.start_with_windows;
+                        div().child(div()
+                            .id("toggle-win-autostart")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(30.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(rgb(if on { p.accent } else { p.line2 }))
+                            .bg(rgb(if on { p.accent } else { p.raised }))
+                            .text_color(rgb(0xFFFFFF))
+                            .when(on, |d| d.child(Icon::new(IconName::Check).size(px(18.))))
+                            .tooltip(crate::ui::tip(if on { "Activado" } else { "Desactivado" }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = !this.cfg.start_with_windows;
+                                match set_windows_autostart(next) {
+                                    Ok(()) => {
+                                        this.cfg.start_with_windows = next;
+                                        let _ = this.cfg.save(&this.config_path);
+                                    }
+                                    Err(e) => this.server_status = format!("Error autostart: {e}"),
                                 }
-                                Err(e) => this.server_status = format!("Error autostart: {e}"),
-                            }
-                            cx.notify();
-                        })),
-                    ),
+                                cx.notify();
+                            })))
+                    },
                 ))
                 .child(
                     div()

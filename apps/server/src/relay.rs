@@ -581,12 +581,37 @@ async fn handle_relay_socket(
         tot_msgs + win_msgs,
         (tot_bytes + win_bytes) as f64 / 1_048_576.0
     );
-    {
+    let stale = {
         let mut rooms = state.relay_rooms.write().await;
-        if let Some(room) = rooms.get_mut(&session_id) {
-            if cleanup_relay_peer(room, role_is_host, &tx) {
-                rooms.remove(&session_id);
+        match rooms.get_mut(&session_id) {
+            Some(room) => {
+                // Otro socket del mismo rol ya ocupó el lugar (reconexión): no es el fin.
+                let replaced = if role_is_host {
+                    room.host_tx.as_ref().is_some_and(|h| !h.same_channel(&tx))
+                } else {
+                    room.viewer_tx.as_ref().is_some_and(|v| !v.same_channel(&tx))
+                };
+                if cleanup_relay_peer(room, role_is_host, &tx) {
+                    rooms.remove(&session_id);
+                }
+                replaced
             }
+            None => false,
+        }
+    };
+    // El técnico cerró el visor o tocó Desconectar: la sesión terminó (se cuelga también al
+    // equipo). Si se cae el equipo no se cierra acá: el visor se entera y sale él.
+    if !stale && !role_is_host {
+        let _ = sqlx::query(
+            "UPDATE remote_sessions SET status = 'ended', ended_at = now()
+             WHERE id = $1 AND status IN ('pending', 'active')",
+        )
+        .bind(session_id)
+        .execute(&state.pool)
+        .await;
+        let rooms = state.relay_rooms.read().await;
+        if let Some(close) = rooms.get(&session_id).and_then(|r| r.close_tx.as_ref()) {
+            let _ = close.send(true);
         }
     }
 }

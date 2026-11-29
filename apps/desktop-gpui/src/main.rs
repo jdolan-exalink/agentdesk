@@ -7,6 +7,7 @@ mod host;
 mod insights_ui;
 mod pages;
 mod session_panel;
+mod session_tabs;
 mod scripts_ui;
 mod shell;
 mod ssh;
@@ -911,6 +912,14 @@ impl Client {
         // Vista previa de la libreta en árbol sin servidor: AGENTDESK_TREE_DEMO=1.
         if std::env::var("AGENTDESK_TREE_DEMO").is_ok_and(|v| v == "1") {
             client.apply_tree_demo();
+            // AGENTDESK_DEMO_PAGE=tabs: tres conexiones (sin servidor) en pestañas.
+            if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "tabs") {
+                cx.defer_in(window, |this, _, cx| {
+                    for name in ["ADM2", "ISLA 1", "Milagros Oficina"] {
+                        this.open_viewer_with_panel(Uuid::new_v4(), "ws://127.0.0.1:9/demo".into(), true, name.into(), None, None, cx);
+                    }
+                });
+            }
         }
         // AGENTDESK_QUICK_MENU_DEMO=1 (o =texto, que se escribe en el cuadro): Inicio con el
         // desplegable de recientes abierto.
@@ -1040,6 +1049,14 @@ impl Client {
             }
         })
         .detach();
+    }
+
+    pub fn set_theme_dark(&mut self, dark: bool, cx: &mut Context<Self>) {
+        self.dark = dark;
+        self.cfg.set_dark(dark);
+        let _ = self.cfg.save(&self.config_path);
+        apply_theme(cx, if dark { ThemeMode::Dark } else { ThemeMode::Light });
+        cx.notify();
     }
 
     pub fn is_admin(&self) -> bool {
@@ -1197,7 +1214,10 @@ impl Client {
                     self.connect_status =
                         "Reinicio remoto detectado: auto-reconexión programada".into();
                 } else if self.auto_reconnect.is_none() {
-                    self.reconnect_prompt = Some((notice.reason, target));
+                    // Se cortó sin que nadie colgara: reconectar solo, con el token de
+                    // reconexión o la contraseña guardada. Solo se pide contraseña si cambió.
+                    self.connect_status = format!("Se cortó la conexión ({}): reconectando…", notice.reason);
+                    self.auto_reconnect = Some((target, Instant::now(), 0));
                 }
             }
         }
@@ -1212,9 +1232,16 @@ impl Client {
                     self.auto_reconnect = None;
                     self.connect_status =
                         "Auto-reconexión cancelada tras 10 minutos sin respuesta".into();
+                } else if !self.reconnect_target_ready(&target) {
+                    // Equipo todavía apagado o reiniciando: esperar sin crear sesiones.
+                    self.auto_reconnect = Some((target.clone(), Instant::now(), attempts + 1));
                 } else {
                     self.auto_reconnect = Some((target.clone(), Instant::now(), attempts + 1));
                     self.execute_reconnect_target(target, cx);
+                    if self.connect_auth_popup.is_some() {
+                        // Hace falta la contraseña nueva: la pide el popup, se deja de reintentar.
+                        self.auto_reconnect = None;
+                    }
                 }
                 dirty = true;
             }
@@ -1238,6 +1265,18 @@ impl Client {
         }
     }
 
+    /// Para equipos gestionados: reintentar solo cuando el servidor lo ve en línea.
+    fn reconnect_target_ready(&self, target: &ReconnectTarget) -> bool {
+        match target {
+            ReconnectTarget::Managed { device_id, .. } => self
+                .devices
+                .iter()
+                .find(|d| d.id == *device_id)
+                .is_none_or(|d| d.status.to_lowercase().contains("online")),
+            ReconnectTarget::Direct { .. } => true,
+        }
+    }
+
     fn execute_reconnect_target(&mut self, target: ReconnectTarget, cx: &mut Context<Self>) {
         match target {
             ReconnectTarget::Direct {
@@ -1246,7 +1285,24 @@ impl Client {
                 allow_control,
                 ..
             } => {
-                self.connect_direct(connection_id, String::new(), reconnect_token, allow_control, cx);
+                // Token de la última conexión (1 h) o, si venció, el más nuevo del historial;
+                // sin ninguno vigente se pide la contraseña.
+                let now = now_unix();
+                let norm = normalize_conn_code(&connection_id);
+                let tok = self
+                    .cfg
+                    .connection_history
+                    .iter()
+                    .find(|h| normalize_conn_code(&h.connection_id) == norm && h.is_trust_valid(now))
+                    .and_then(|h| h.reconnect_token.clone())
+                    .or(reconnect_token);
+                match tok {
+                    Some(t) => self.connect_direct(connection_id, String::new(), Some(t), allow_control, cx),
+                    None => {
+                        self.auto_reconnect = None;
+                        self.initiate_connect_by_id(connection_id, allow_control, None, cx);
+                    }
+                }
             }
             ReconnectTarget::Managed {
                 device_id,
@@ -2024,34 +2080,44 @@ impl Client {
             initial_panel: initial_panel.map(str::to_string),
             on_ended: self.viewer_end_tx.clone(),
         };
-        let mut launch_opt = Some(launch);
-        let _ = open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: point(px(100.), px(70.)),
-                    size: size(px(1340.), px(840.)),
-                })),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(format!("{label_title} — AgentDesk").into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            cx,
-            move |window, cx| {
-                #[cfg(windows)]
-                let _ = apply_win32_window_branding(window, &format!("{label_title} — AgentDesk"));
-                let l = launch_opt.take().expect("single viewer init");
+        let _ = label_title;
+        // Las conexiones se abren como pestañas de la ventana principal de conexiones.
+        let primary = cx
+            .windows()
+            .into_iter()
+            .filter_map(|w| w.downcast::<session_tabs::SessionTabs>())
+            .find(|h| h.read(cx).is_ok_and(|t| t.primary));
+        if let Some(h) = primary {
+            let mut launch_opt = Some(launch);
+            let added = h.update(cx, |tabs, window, cx| {
+                let l = launch_opt.take().expect("una vez");
                 let view = cx.new(|cx| RemoteSession::new(l, window, cx));
-                // Closing the viewer with the window's X must end the session too.
-                let weak_view = view.downgrade();
-                window.on_window_should_close(cx, move |_, cx| {
-                    let _ = weak_view.update(cx, |this, _| this.finish_session(false));
-                    true
-                });
-                view
-            },
-        );
+                tabs.add(view, cx);
+                window.activate_window();
+            });
+            if added.is_ok() {
+                return;
+            }
+            if let Some(l) = launch_opt {
+                self.open_viewer_window(l, cx);
+            }
+            return;
+        }
+        self.open_viewer_window(launch, cx);
+    }
+
+    fn open_viewer_window(&mut self, launch: ViewerLaunch, cx: &mut Context<Self>) {
+        let label = launch.label.clone();
+        session_tabs::open_session_window(true, None, label, cx, move |window, cx| {
+            vec![cx.new(|cx| RemoteSession::new(launch, window, cx))]
+        });
+    }
+
+    /// Trae al frente las ventanas de conexiones abiertas.
+    pub fn focus_viewers(&mut self, cx: &mut Context<Self>) {
+        for h in cx.windows().into_iter().filter_map(|w| w.downcast::<session_tabs::SessionTabs>()) {
+            let _ = h.update(cx, |_, window, _| window.activate_window());
+        }
     }
 
     pub fn login(&mut self, cx: &mut Context<Self>) {
@@ -6773,6 +6839,8 @@ fn main() {
                 KeyBinding::new("ctrl-k", shell::TogglePalette, None),
                 KeyBinding::new("escape", shell::CloseOverlays, Some("AgentDeskClient")),
             ]);
+            // Inicio con Windows (`--minimized`): la ventana nace oculta y queda en la bandeja.
+            let start_hidden = cfg!(windows) && std::env::args().any(|a| a == "--minimized");
             open_window(
                 WindowOptions {
                     window_bounds: Some(init_bounds),
@@ -6780,6 +6848,7 @@ fn main() {
                         title: Some("AgentDesk".into()),
                         ..Default::default()
                     }),
+                    show: !start_hidden,
                     ..Default::default()
                 },
                 cx,
@@ -6802,6 +6871,20 @@ fn main() {
                                 this.main_hwnd = Some(hwnd);
                             });
                             spawn_client_tray(hwnd, tray_ready.clone(), allow_quit.clone());
+                            if start_hidden {
+                                // Si la bandeja no aparece, mostrar la ventana igual: nunca
+                                // dejar el cliente abierto e inaccesible.
+                                let ready = tray_ready.clone();
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(std::time::Duration::from_secs(20));
+                                    if !ready.load(Ordering::Relaxed) {
+                                        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
+                                        unsafe {
+                                            let _ = ShowWindow(HWND(hwnd as *mut _), SW_SHOW);
+                                        }
+                                    }
+                                });
+                            }
                             window.on_window_should_close(cx, move |window, cx| {
                                 if let Some(sb) = extract_saved_bounds(window) {
                                     let _ = weak_root.update(cx, |this, _| {
