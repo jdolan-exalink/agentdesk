@@ -1300,7 +1300,7 @@ impl Client {
             );
         }
         editor = editor
-            .child(div().font_family(MONO).text_xs().child(Textarea::new(&self.script_body_in).h(px(180.))))
+            .child(div().font_family(MONO).text_xs().child(Textarea::new(&self.script_body_in).h(px(140.))))
             .child(
                 div()
                     .flex()
@@ -2051,6 +2051,109 @@ impl Client {
             }
         }
         div().flex().items_start().gap_3().child(chat).child(brief)
+    }
+}
+
+impl Client {
+    /// Vista previa sin servidor: `AGENTDESK_DEMO_PAGE=auto-tasks|auto-policies|auto-runs|auto-assistant`
+    /// (con `AGENTDESK_TREE_DEMO=1`). `AGENTDESK_DEMO_TEMPLATES` = JSON de `/api/v1/task-templates`.
+    pub fn apply_auto_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = std::env::var("AGENTDESK_DEMO_PAGE").ok().and_then(|v| v.strip_prefix("auto-").map(|s| s.to_string())) else {
+            return;
+        };
+        let now = chrono::Utc::now();
+        if let Some(t) = std::env::var("AGENTDESK_DEMO_TEMPLATES").ok().and_then(|p| std::fs::read_to_string(p).ok()) {
+            self.auto.templates = serde_json::from_str(&t).unwrap_or_default();
+        }
+        let sig = serde_json::json!({ "signer": "AAAA", "signature": "BBBB" });
+        let ids: Vec<Uuid> = self.devices.iter().map(|d| d.id).collect();
+        let d = |i: usize| ids.get(i).copied().unwrap_or_default();
+        let g0 = self.groups.first().map(|g| g.id);
+        self.scripts = serde_json::from_value(serde_json::json!([
+            {"id": Uuid::from_u128(11), "name": "Instalar programa", "description": "", "shell": "powershell", "body": "& $winget install --id $env:AD_PROGRAMA -e --silent", "timeout_secs": 1800, "updated_at": now, "kind": "action", "template": "install", "version": 2, "signature": sig, "signer_name": "Juan",
+             "params": [{"name": "programa", "label": "Programa", "kind": "package", "required": true, "help": "ID de winget (ej. 7zip.7zip)"}]},
+            {"id": Uuid::from_u128(12), "name": "Revisar disco", "description": "", "shell": "powershell", "body": "Write-Output \"AGENTDESK_CHECK: ok\"", "timeout_secs": 120, "updated_at": now, "kind": "check", "template": "disk", "version": 1, "signature": sig, "signer_name": "Juan",
+             "params": [{"name": "unidad", "label": "Unidad", "kind": "path"}, {"name": "aviso", "label": "Aviso desde (% usado)", "kind": "number", "default": "85", "required": true}, {"name": "critico", "label": "Crítico desde (% usado)", "kind": "number", "default": "95", "required": true}]},
+            {"id": Uuid::from_u128(13), "name": "Limpiar temporales", "description": "", "shell": "powershell", "body": "Remove-Item $env:TEMP\\* -Recurse", "timeout_secs": 600, "updated_at": now, "kind": "action", "template": "cleanup", "version": 1, "signature": sig, "signer_name": "Juan", "params": []},
+            {"id": Uuid::from_u128(14), "name": "Quitar Java 8", "description": "", "shell": "powershell", "body": "...", "timeout_secs": 600, "updated_at": now, "kind": "action", "template": "uninstall", "version": 1, "dangerous": true, "params": []},
+            {"id": Uuid::from_u128(15), "name": "Actualizar paquetes (Linux)", "description": "", "shell": "bash", "body": "apt-get -y upgrade", "timeout_secs": 3600, "updated_at": now, "kind": "action", "template": "updates", "version": 1, "signature": sig, "signer_name": "Juan", "params": []}
+        ]))
+        .unwrap_or_default();
+        self.auto.signers = serde_json::from_value(serde_json::json!([
+            {"id": Uuid::from_u128(41), "user_id": null, "user_name": "Juan", "cert": {"name": "Juan", "pubkey": "demo-root-key-AAAAAAAAAAAA"}, "active": true, "created_at": now},
+            {"id": Uuid::from_u128(42), "user_id": null, "user_name": "Ana", "cert": {"name": "Ana", "pubkey": "demo-ana-key-BBBBBBBBBBBB"}, "active": false, "created_at": now}
+        ]))
+        .unwrap_or_default();
+        self.auto.my_pubkey = Some("demo-root-key-AAAAAAAAAAAA".into());
+        self.script_runs = serde_json::from_value(serde_json::json!([
+            {"id": Uuid::from_u128(51), "script_id": Uuid::from_u128(14), "script_name": "Quitar Java 8", "shell": "powershell", "target_label": "grupo ALBA", "created_at": now, "finished_at": null, "total": 212, "ok": 0, "failed": 0, "pending": 212, "status": "awaiting_approval", "created_by_name": "Ana"},
+            {"id": Uuid::from_u128(52), "script_id": Uuid::from_u128(11), "script_name": "Instalar programa", "shell": "powershell", "target_label": "grupo AXION", "created_at": now, "finished_at": null, "total": 96, "ok": 61, "failed": 3, "pending": 18, "queued": 14, "status": "running"},
+            {"id": Uuid::from_u128(53), "script_id": Uuid::from_u128(12), "script_name": "Revisar disco", "shell": "powershell", "target_label": "grupo ALBA", "created_at": now, "finished_at": now, "total": 212, "ok": 201, "warning": 9, "failed": 2, "pending": 0, "status": "done"},
+            {"id": Uuid::from_u128(54), "script_id": Uuid::from_u128(11), "script_name": "Instalar programa", "shell": "powershell", "target_label": "8 equipos", "created_at": now, "finished_at": now, "total": 8, "ok": 0, "failed": 1, "pending": 0, "status": "stopped", "stop_reason": "frenada: falló en 1 de 1 equipos del piloto (más del 20 %)"}
+        ]))
+        .unwrap_or_default();
+        self.script_run_open = serde_json::from_value(serde_json::json!(
+            {"id": Uuid::from_u128(52), "script_id": Uuid::from_u128(11), "script_name": "Instalar programa", "shell": "powershell", "target_label": "grupo AXION", "created_at": now, "finished_at": null, "total": 96, "ok": 61, "failed": 3, "pending": 18, "queued": 14, "status": "running", "created_by_name": "Juan",
+             "results": [
+                {"device_id": d(0), "hostname": "ADM1", "status": "failed", "exit_code": 1, "stdout": "", "stderr": "", "summary": "no se pudo instalar 7zip.7zip (código -1978335212)", "duration_ms": 9000, "stage": 1},
+                {"device_id": d(1), "hostname": "ADM2", "status": "ok", "exit_code": 0, "stdout": "", "stderr": "", "summary": "7zip.7zip instalado", "duration_ms": 41000, "stage": 1},
+                {"device_id": d(2), "hostname": "ISLA 1", "status": "running", "exit_code": null, "stdout": "", "stderr": "", "duration_ms": null, "stage": 2},
+                {"device_id": d(3), "hostname": "ISLA2", "status": "queued", "exit_code": null, "stdout": "", "stderr": "esperando que el equipo se conecte", "duration_ms": null, "stage": 2},
+                {"device_id": d(4), "hostname": "SHOP", "status": "blocked", "exit_code": -3, "stdout": "", "stderr": "", "summary": "este equipo solo acepta tareas firmadas de la biblioteca y esta no está firmada", "duration_ms": 0, "stage": 2}
+             ]}
+        ))
+        .ok();
+        self.script_schedules = serde_json::from_value(serde_json::json!([
+            {"id": Uuid::from_u128(31), "script_id": Uuid::from_u128(12), "script_name": "Revisar disco", "target_label": "grupo ALBA", "next_run_at": now, "every_minutes": 360, "enabled": true, "group_id": g0, "kind": "check",
+             "params": {"aviso": "85", "critico": "95"}, "remediation_script_id": Uuid::from_u128(13), "remediation_name": "Limpiar temporales", "auto_remediate": true, "queue_hours": 48, "last_run_id": Uuid::from_u128(53), "counts": {"ok": 201, "warning": 9, "critical": 2}},
+            {"id": Uuid::from_u128(32), "script_id": Uuid::from_u128(11), "script_name": "Instalar programa", "target_label": "grupo ALBA", "next_run_at": now, "every_minutes": 10080, "enabled": true, "group_id": g0, "kind": "action",
+             "params": {"programa": "Google.Chrome"}, "window": {"start_min": 1380, "end_min": 360, "tz_offset_min": -180}, "queue_hours": 48, "counts": {"ok": 198, "queued": 14}},
+            {"id": Uuid::from_u128(33), "script_id": Uuid::from_u128(15), "script_name": "Actualizar paquetes (Linux)", "target_label": "SERVER01", "next_run_at": now, "every_minutes": 1440, "enabled": false, "kind": "action", "queue_hours": 48}
+        ]))
+        .unwrap_or_default();
+        self.auto.chat = vec![ChatTurn {
+            ask: "Instalá 7-Zip en todo ALBA, pero no en servidores".into(),
+            reply: "Encontré 212 equipos en ALBA; 2 son servidores Linux y los dejo afuera. Te propongo esto:".into(),
+            plan: serde_json::from_value(serde_json::json!({
+                "summary": "Instalar 7-Zip en ALBA (Windows)", "script_id": Uuid::from_u128(11), "script_name": "Instalar programa", "target_label": "grupo ALBA",
+                "total": 210, "online": 174, "schedule_label": "ahora", "needs_signature": false, "needs_second_admin": true,
+                "run": {"script_id": Uuid::from_u128(11), "group_id": g0, "params": {"programa": "7zip.7zip"}}
+            }))
+            .ok(),
+            outcome: None,
+        }];
+        self.auto.brief = serde_json::from_value(serde_json::json!({
+            "generated_at": now,
+            "ai_summary": "Lo urgente son los dos discos llenos de ADM1 e ISLA2: limpialos antes de que se traben. Después aprobá la desinstalación de Java que pidió Ana y mirá los 6 equipos que no aparecen hace una semana.",
+            "items": [
+                {"level": "warning", "kind": "approval", "title": "«Quitar Java 8» espera aprobación", "detail": "grupo ALBA · pedida por Ana", "run_id": Uuid::from_u128(51)},
+                {"level": "critical", "kind": "disk", "title": "Revisar disco en 2 equipos", "detail": "ADM1, ISLA2", "device_ids": [d(0), d(3)], "fix_script_id": Uuid::from_u128(13), "fix_label": "Arreglar"},
+                {"level": "warning", "kind": "offline", "title": "6 equipos sin conectarse hace más de 7 días", "detail": "PC-SUELTA, NOCHERO, …"},
+                {"level": "warning", "kind": "failed_run", "title": "«Instalar programa» falló", "detail": "3 de 96 equipos", "run_id": Uuid::from_u128(52), "fix_label": "Reintentar"},
+                {"level": "ok", "kind": "policy", "title": "398 tareas y chequeos salieron bien en las últimas 24 h"}
+            ]
+        }))
+        .ok();
+        if tab == "tasks" {
+            if let Some(s) = self.scripts.first().cloned() {
+                self.select_script(Some(s), window, cx);
+                if let Some((_, input)) = self.auto.values.first() {
+                    input.update(cx, |st, cx| st.set_value("7zip.7zip", window, cx));
+                }
+            }
+            if let Some(g) = g0 {
+                self.script_target = ScriptTarget::Group(g);
+            }
+            self.auto.pilot = 5;
+            self.auto.signers_open = true;
+        }
+        self.auto.tab = match tab.as_str() {
+            "policies" => "policies",
+            "runs" => "runs",
+            "assistant" => "assistant",
+            _ => "tasks",
+        };
+        self.page = crate::Page::Automation;
     }
 }
 

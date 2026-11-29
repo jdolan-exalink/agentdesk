@@ -3385,7 +3385,7 @@ impl Client {
         let p = self.palette();
         let root = div().flex().flex_col().gap_4().child(page_heading(
             "Automatización y Calendario",
-            "Agenda de mantenimientos y base de conocimiento.",
+            "Tareas firmadas, políticas por grupo, ejecuciones en muchos equipos y asistente.",
             p,
         ));
         if self.auth.is_none() {

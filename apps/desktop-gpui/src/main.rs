@@ -925,6 +925,7 @@ impl Client {
         // Vista previa de la libreta en árbol sin servidor: AGENTDESK_TREE_DEMO=1.
         if std::env::var("AGENTDESK_TREE_DEMO").is_ok_and(|v| v == "1") {
             client.apply_tree_demo();
+            client.apply_auto_demo(window, cx);
             // AGENTDESK_DEMO_PAGE=tabs: tres conexiones (sin servidor) en pestañas.
             // AGENTDESK_DEMO_PAGE=tabsdup: dos conexiones abiertas (ws de prueba en :9771) y a
             // los 3 s se vuelve a pedir la primera: debe traer esa pestaña, no abrir otra.
