@@ -50,6 +50,14 @@ fn log(msg: &str) {
     super::service::svc_log(&format!("[install] {msg}"));
 }
 
+/// Pasos visibles para el asistente de instalación.
+pub static PROGRESS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn step(msg: &str) {
+    log(msg);
+    PROGRESS.lock().unwrap_or_else(|e| e.into_inner()).push(msg.to_string());
+}
+
 fn message_box(text: &str, error: bool) {
     let t = wide(text);
     let c = wide("AgentDesk");
@@ -61,6 +69,23 @@ fn message_box(text: &str, error: bool) {
             MB_OK | if error { MB_ICONERROR } else { MB_ICONINFORMATION },
         );
     }
+}
+
+pub fn message_box_pub(text: &str, error: bool) {
+    message_box(text, error);
+}
+
+/// Relanza este exe con "Ejecutar como administrador" sin esperar.
+pub fn relaunch_elevated_detached(args: &[String]) -> Result<(), String> {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let params = args.iter().map(|a| format!("\"{a}\"")).collect::<Vec<_>>().join(" ");
+    let (verb, file, par) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&params));
+    let r = unsafe {
+        ShellExecuteW(None, PCWSTR(verb.as_ptr()), PCWSTR(file.as_ptr()), PCWSTR(par.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL)
+    };
+    if r.0 as isize > 32 { Ok(()) } else { Err("Se canceló el permiso de administrador (UAC).".into()) }
 }
 
 pub fn is_elevated() -> bool {
@@ -288,12 +313,21 @@ fn stop_service(mgr: &ServiceManager, name: &str, delete: bool) {
     }
 }
 
-fn do_install(args: &[String]) -> Result<String, String> {
+pub(crate) fn do_install(args: &[String]) -> Result<String, String> {
     let mut notes = Vec::new();
     let src = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = install_dir();
     let dest = installed_exe();
     log(&format!("install v{} from {}", env!("CARGO_PKG_VERSION"), src.display()));
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let (no_service, no_desktop, no_autostart) = (flag("--no-service"), flag("--no-desktop-shortcut"), flag("--no-autostart"));
+    if flag("--close-clients") {
+        step("Cerrando AgentDesk si está abierto");
+        let me = std::process::id().to_string();
+        for image in ["agentdesk-desktop*", INSTALLED_EXE_NAME] {
+            run_quiet("taskkill.exe", &["/F", "/IM", image, "/FI", &format!("PID ne {me}")]);
+        }
+    }
 
     let mgr = ServiceManager::local_computer(
         None::<&str>,
@@ -307,6 +341,7 @@ fn do_install(args: &[String]) -> Result<String, String> {
     }
 
     // 1. Archivos.
+    step(&format!("Copiando archivos a {}", dir.display()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if !paths_equal(&src, &dest) {
         if dest.exists() {
@@ -319,6 +354,7 @@ fn do_install(args: &[String]) -> Result<String, String> {
     }
 
     // 2. Datos del servicio.
+    step("Preparando los datos del equipo (mismo ID)");
     let data = data_dir();
     std::fs::create_dir_all(data.join("logs")).map_err(|e| e.to_string())?;
     lock_down(&data, true);
@@ -334,11 +370,24 @@ fn do_install(args: &[String]) -> Result<String, String> {
     }
     std::fs::write(service_config_path(), serde_json::to_vec_pretty(&cfg).unwrap_or_default())
         .map_err(|e| format!("service.json: {e}"))?;
-    if let Some(n) = migrate_identity(arg_value(args, "--identity-from").as_deref()) {
+    if cfg.server_url.is_empty() || arg_value(args, "--server").is_none() {
+        let (ucfg, _) = crate::config::DesktopConfig::load();
+        if arg_value(args, "--server").is_none() && !ucfg.server_url.trim().is_empty() {
+            cfg.server_url = crate::config::normalize_server_url(&ucfg.server_url);
+        }
+        if arg_value(args, "--owner").is_none() && cfg.owner_email.is_empty() {
+            cfg.owner_email = ucfg.owner_email.trim().to_string();
+        }
+        let _ = std::fs::write(service_config_path(), serde_json::to_vec_pretty(&cfg).unwrap_or_default());
+    }
+    let ident_from = arg_value(args, "--identity-from")
+        .or_else(|| Some(crate::host::desktop_identity_path().to_string_lossy().to_string()));
+    if let Some(n) = migrate_identity(ident_from.as_deref()) {
         notes.push(n);
     }
 
     // 3. Servicio.
+    step(if no_service { "Sin servicio (acceso desatendido desactivado)" } else { "Instalando el servicio de acceso desatendido" });
     let info = ServiceInfo {
         name: OsString::from(SERVICE_NAME),
         display_name: OsString::from(SERVICE_DISPLAY_NAME),
@@ -375,18 +424,29 @@ fn do_install(args: &[String]) -> Result<String, String> {
         actions: Some(vec![restart.clone(), restart.clone(), restart]),
     });
     let _ = svc.set_failure_actions_on_non_crash_failures(true);
-    svc.start::<&str>(&[]).map_err(|e| format!("iniciar servicio: {e}"))?;
+    if no_service {
+        let _ = svc.stop();
+        let _ = svc.delete();
+    } else {
+        svc.start::<&str>(&[]).map_err(|e| format!("iniciar servicio: {e}"))?;
+    }
 
     // 4. Accesos directos, inicio automático, Aplicaciones instaladas, firewall.
-    for lnk in shortcut_paths() {
+    step("Creando accesos directos y la entrada en Aplicaciones instaladas");
+    for lnk in shortcut_paths().into_iter().filter(|l| !(no_desktop && l.to_string_lossy().contains(r"\Desktop\"))) {
         if let Err(e) = create_shortcut(&lnk, &dest) {
             log(&format!("shortcut {}: {e}", lnk.display()));
         }
     }
-    reg_set_sz(HKEY_LOCAL_MACHINE, RUN_KEY, RUN_VALUE, &format!("\"{}\" --minimized", dest.display()));
+    if no_autostart {
+        reg_delete_value(HKEY_LOCAL_MACHINE, RUN_KEY, RUN_VALUE);
+    } else {
+        reg_set_sz(HKEY_LOCAL_MACHINE, RUN_KEY, RUN_VALUE, &format!("\"{}\" --minimized", dest.display()));
+    }
     // El inicio automático del usuario apuntaba a la copia portable.
     reg_delete_value(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE);
     write_uninstall_entry(&dest);
+    step("Agregando la regla del firewall");
     let prog = format!("program={}", dest.display());
     run_quiet("netsh.exe", &["advfirewall", "firewall", "delete", "rule", &format!("name={FIREWALL_RULE}")]);
     run_quiet(

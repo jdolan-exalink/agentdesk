@@ -23,6 +23,8 @@ pub mod install;
 pub mod service;
 #[cfg(windows)]
 pub mod session_ui;
+#[cfg(windows)]
+pub mod setup_wizard;
 
 pub const SERVICE_NAME: &str = "AgentDesk";
 pub const SERVICE_DISPLAY_NAME: &str = "AgentDesk (acceso desatendido)";
