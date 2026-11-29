@@ -1752,6 +1752,11 @@ impl Client {
         let Some(h) = self.cfg.connection_history.get(idx).cloned() else {
             return;
         };
+        let norm = normalize_conn_code(&h.connection_id);
+        let dev_id = self.devices.iter().find(|d| normalize_conn_code(&d.public_code) == norm).map(|d| d.id);
+        if self.focus_existing_connection(dev_id, &h.connection_id, &h.hostname, cx) {
+            return;
+        }
         if h.is_trust_valid(now_unix()) {
             self.connect_direct(h.connection_id, String::new(), h.reconnect_token, true, cx);
         } else {
