@@ -28,8 +28,17 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// Ejecutable que se copia al instalar. Desde un AppImage `current_exe` apunta adentro del
+/// montaje temporal (sin las bibliotecas que trae al lado), así que se usa el AppImage entero.
+fn self_exe() -> Result<PathBuf, String> {
+    if let Some(p) = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file()) {
+        return Ok(p);
+    }
+    std::env::current_exe().map_err(|e| e.to_string())
+}
+
 fn run_elevated(args: &[&str]) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = self_exe()?;
     let status = if is_root() {
         Command::new(&exe)
             .args(args)
@@ -100,15 +109,19 @@ fn do_install(server_url: &str, owner_email: &str) -> Result<(), String> {
     if !is_root() {
         return Err("Se requieren permisos de root (sudo / pkexec)".into());
     }
-    let src_exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let src_exe = self_exe()?;
     let idir = install_dir();
     std::fs::create_dir_all(&idir).map_err(|e| e.to_string())?;
     let dst_exe = installed_exe();
     let tmp_exe = idir.join("agentdesk.new");
-    std::fs::copy(&src_exe, &tmp_exe).map_err(|e| format!("copiando binario: {e}"))?;
-    std::fs::set_permissions(&tmp_exe, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp_exe, &dst_exe).map_err(|e| format!("instalando binario: {e}"))?;
+    // Los paquetes .deb y .rpm ya lo dejan en su lugar y llaman a `--install`.
+    let same = std::fs::canonicalize(&src_exe).ok() == std::fs::canonicalize(&dst_exe).ok();
+    if !same {
+        std::fs::copy(&src_exe, &tmp_exe).map_err(|e| format!("copiando binario: {e}"))?;
+        std::fs::set_permissions(&tmp_exe, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp_exe, &dst_exe).map_err(|e| format!("instalando binario: {e}"))?;
+    }
 
     let _ = std::fs::remove_file(SYMLINK_PATH);
     let _ = std::os::unix::fs::symlink(&dst_exe, SYMLINK_PATH);
