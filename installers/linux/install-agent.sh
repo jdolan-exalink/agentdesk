@@ -8,6 +8,9 @@
 # Contraseña al instalar: se pregunta, o  … | sudo sh -s -- '<token>' --password 'clave'
 # Desinstalar:  curl -fsSL '<servidor>/dist/install-agent.sh' | sudo sh -s -- --uninstall
 set -eu
+# Si se corre por SSH a través de AgentDesk, el reinicio del agente corta la
+# conexión: que un "hangup" no deje la instalación a medias.
+trap '' HUP
 
 BASE="__AGENTDESK_BASE__"
 FILE="__AGENTDESK_FILE__"
@@ -112,7 +115,15 @@ EOF
 chmod 0644 "$UNIT"
 systemctl daemon-reload
 systemctl enable agentdesk-agent >/dev/null 2>&1
-systemctl restart agentdesk-agent
+if command -v systemd-run >/dev/null 2>&1 && [ -n "${SSH_CONNECTION:-}" ]; then
+  # Conectado por SSH (posiblemente a través del agente): reiniciar en 3 s, ya terminado.
+  systemd-run --on-active=3 --unit "agentdesk-agent-restart-$$" --collect --quiet systemctl restart agentdesk-agent \
+    || systemctl restart agentdesk-agent
+  RESTART_NOTE="El agente se reinicia en 3 s: si entraste por SSH desde AgentDesk, la conexión se corta un momento y se reconecta sola."
+else
+  systemctl restart agentdesk-agent
+  RESTART_NOTE=""
+fi
 
 if ! command -v sshd >/dev/null 2>&1 && [ ! -x /usr/sbin/sshd ]; then
   warn "no hay servidor SSH (openssh-server): instalalo para usar SSH desde AgentDesk"
@@ -126,3 +137,5 @@ echo "  Ver el ID:        agentdesk-agent id"
 echo "  Actualizar:       sudo agentdesk-agent update   (también se actualiza solo)"
 echo "  Contraseña:       sudo agentdesk-agent password"
 echo "  Desinstalar:      sudo agentdesk-agent uninstall"
+[ -n "$RESTART_NOTE" ] && { echo; warn "$RESTART_NOTE"; }
+exit 0

@@ -62,6 +62,8 @@ enum Ev {
     Connected,
     Data(Vec<u8>),
     Closed(String),
+    /// Se cortó el transporte (p. ej. el agente se reinició): reconectar sola.
+    Lost(String),
     AuthFailed(String),
 }
 
@@ -117,6 +119,9 @@ pub struct SshTerm {
     focus: FocusHandle,
     selecting: bool,
     want_focus: bool,
+    /// Para reconectar sola sin volver a pedirla (solo en memoria).
+    last_password: Option<String>,
+    retries: u8,
     closed: bool,
     copilot: Option<Entity<crate::ai_copilot::Copilot>>,
 }
@@ -151,6 +156,8 @@ impl SshTerm {
             focus,
             selecting: false,
             want_focus: false,
+            last_password: None,
+            retries: 0,
             closed: false,
             copilot: None,
         };
@@ -193,6 +200,9 @@ impl SshTerm {
     }
 
     fn start(&mut self, password: Option<String>, cx: &mut Context<Self>) {
+        if password.is_some() {
+            self.last_password = password.clone();
+        }
         // Cada intento usa un canal de comandos nuevo.
         let rx = match self.pending_rx.take() {
             Some(rx) => rx,
@@ -215,6 +225,7 @@ impl SshTerm {
             let _ = ev_tx.send(match res {
                 Ok(()) => Ev::Closed("La sesión SSH terminó.".into()),
                 Err(SshErr::Auth(e)) => Ev::AuthFailed(e),
+                Err(SshErr::Lost(e)) => Ev::Lost(e),
                 Err(SshErr::Other(e)) => Ev::Closed(e),
             });
         });
@@ -225,6 +236,7 @@ impl SshTerm {
                         match ev {
                             Ev::Status(s) => this.status = s,
                             Ev::Connected => {
+                                this.retries = 0;
                                 this.phase = Phase::Live;
                                 this.want_focus = true;
                                 this.status.clear();
@@ -236,6 +248,27 @@ impl SshTerm {
                                 this.phase = Phase::Login;
                                 this.live_tx = None;
                                 this.status = e;
+                            }
+                            Ev::Lost(e) => {
+                                this.live_tx = None;
+                                if !this.closed && this.retries < 6 {
+                                    this.retries += 1;
+                                    this.phase = Phase::Connecting;
+                                    this.status = format!("Se cortó la conexión ({e}). Reconectando…");
+                                    let pw = this.last_password.clone();
+                                    cx.spawn(async move |this, cx| {
+                                        cx.background_executor().timer(Duration::from_secs(4)).await;
+                                        this.update(cx, |this, cx| {
+                                            if !this.closed {
+                                                this.start(pw, cx);
+                                            }
+                                        })
+                                        .ok();
+                                    })
+                                    .detach();
+                                } else {
+                                    this.phase = Phase::Ended(format!("Se cortó la conexión: {e}"));
+                                }
                             }
                             Ev::Closed(e) => {
                                 this.live_tx = None;
@@ -435,6 +468,7 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> ReadWrite f
 
 enum SshErr {
     Auth(String),
+    Lost(String),
     Other(String),
 }
 impl<E: std::fmt::Display> From<E> for SshErr {
@@ -599,18 +633,20 @@ async fn run_ssh(
     ch.request_pty(false, "xterm-256color", cols, rows, 0, 0, &[]).await?;
     ch.request_shell(false).await?;
     let _ = ev.send(Ev::Connected);
+    let mut exited = false;
     loop {
         tokio::select! {
             msg = ch.wait() => match msg {
                 Some(russh::ChannelMsg::Data { data }) => { let _ = ev.send(Ev::Data(data.to_vec())); }
                 Some(russh::ChannelMsg::ExtendedData { data, .. }) => { let _ = ev.send(Ev::Data(data.to_vec())); }
-                Some(russh::ChannelMsg::ExitStatus { .. }) | Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) | None => break,
+                Some(russh::ChannelMsg::ExitStatus { .. }) | Some(russh::ChannelMsg::Eof) | Some(russh::ChannelMsg::Close) => { exited = true; break }
+                None => break,
                 _ => {}
             },
             c = cmds.recv() => match c {
                 Some(Cmd::Data(b)) => { ch.data(&b[..]).await?; }
                 Some(Cmd::Resize(c, r)) => { let _ = ch.window_change(c as u32, r as u32, 0, 0).await; }
-                Some(Cmd::Close) | None => break,
+                Some(Cmd::Close) | None => { exited = true; break }
             }
         }
     }
@@ -620,6 +656,9 @@ async fn run_ssh(
     }
     if let Some(sid) = session_id {
         let _ = end_session(&l, sid).await;
+    }
+    if !exited {
+        return Err(SshErr::Lost("el servidor dejó de responder".into()));
     }
     Ok(())
 }

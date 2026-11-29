@@ -17,6 +17,9 @@ use uuid::Uuid;
 pub struct AgentWsQuery {
     pub device_id: Uuid,
     pub token: String,
+    /// Versión del agente (el agente Linux la manda al conectar).
+    #[serde(default)]
+    pub v: Option<String>,
 }
 
 pub async fn ws_agent_handler(
@@ -36,6 +39,13 @@ pub async fn ws_agent_handler(
 
     let org_id: Uuid = row.get("organization_id");
     let public_code: String = row.get("public_code");
+    if let Some(v) = q.v.as_deref().filter(|v| v.len() <= 32 && v.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))) {
+        let _ = sqlx::query("UPDATE devices SET agent_version = $2 WHERE id = $1")
+            .bind(q.device_id)
+            .bind(v)
+            .execute(&state.pool)
+            .await;
+    }
 
     Ok(ws.on_upgrade(move |socket| {
         handle_agent_socket(socket, state, q.device_id, org_id, public_code)

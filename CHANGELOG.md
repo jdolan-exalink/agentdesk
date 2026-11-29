@@ -4,6 +4,11 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.25 — 2026-11-29
+- Actualizar el agente Linux por SSH desde AgentDesk ya no deja la instalación a medias: el agente se reinicia cuando el instalador terminó y la terminal integrada se reconecta sola cuando se corta la conexión.
+- "Actualizar ahora" en el menú del agente corre en segundo plano, así sigue aunque se corte la sesión.
+- AgentDesk muestra la versión real del agente de cada servidor Linux.
+
 ## 0.1.24 — 2026-11-29
 - Terminal SSH integrada: conectar a un servidor Linux abre una pestaña dentro de AgentDesk, junto a las de Windows, con una terminal completa (colores, top/htop, nano, historial con la rueda). Copiás seleccionando, pegás con clic derecho o Ctrl+Shift+V. Si tenés una llave SSH en la PC entra solo; si no, te pide la contraseña. "En WezTerm" sigue disponible como alternativa.
 - Copiloto IA dentro de la sesión: el robot de la barra de conexión abre un chat flotante que conoce el equipo conectado. Puede mirar la pantalla, revisar logs y diagnóstico, y proponerte comandos que corren en ese equipo solo cuando apretás "Ejecutar". Funciona en Windows y en las terminales SSH.

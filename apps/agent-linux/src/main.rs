@@ -519,11 +519,13 @@ async fn update_now(dir: &Path) -> anyhow::Result<()> {
             Ok(())
         }
         Some(v) => {
-            println!("Actualizando de {} a {v}…", env!("CARGO_PKG_VERSION"));
+            println!("Actualizando de {} a {v} en segundo plano…", env!("CARGO_PKG_VERSION"));
+            println!("Si estás conectado por SSH desde AgentDesk, la conexión se corta unos segundos y se reconecta sola.");
             let server = cfg.server_url.clone();
-            let st = tokio::task::spawn_blocking(move || run_installer(&server, false)).await??;
+            // Fuera de esta sesión (systemd-run): si el SSH se corta, la actualización sigue.
+            let st = tokio::task::spawn_blocking(move || run_installer(&server, true)).await??;
             if !st.success() {
-                bail!("la actualización falló");
+                bail!("no se pudo lanzar la actualización");
             }
             Ok(())
         }
@@ -562,7 +564,11 @@ async fn run(dir: &Path) -> anyhow::Result<()> {
     let (Some(device_id), Some(token)) = (cfg.device_id, cfg.device_token.clone()) else {
         bail!("este servidor no está dado de alta: corré el comando de instalación de AgentDesk");
     };
-    let url = format!("{}/ws/agent?device_id={device_id}&token={token}", ws_base(&cfg.server_url));
+    let url = format!(
+        "{}/ws/agent?device_id={device_id}&token={token}&v={}",
+        ws_base(&cfg.server_url),
+        env!("CARGO_PKG_VERSION")
+    );
     tracing::info!(server = %cfg.server_url, code = cfg.public_code.as_deref().unwrap_or("?"), "agente AgentDesk iniciado");
     if cfg.auto_update {
         spawn_auto_update(cfg.server_url.clone());
