@@ -24,13 +24,36 @@ DIST_DIR="$ROOT_DIR/dist/$ARCH_TAG"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/agentdesk-pkg.XXXXXX")"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
-SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
+
+# Identidad de firma. Orden: SIGN_IDENTITY explícita (p. ej. un Developer ID) → certificado
+# local estable creado por setup-signing-identity.sh → ad-hoc. Con ad-hoc cada compilación
+# tiene otro requisito designado y macOS olvida Grabación de pantalla/Accesibilidad al actualizar.
+LOCAL_SIGN_NAME="${AGENTDESK_SIGN_NAME:-AgentDesk Local Code Signing}"
+LOCAL_KEYCHAIN="$HOME/Library/Keychains/agentdesk-signing.keychain-db"
+LOCAL_PASS_FILE="$HOME/.agentdesk-signing/keychain-pass"
+SIGN_KEYCHAIN_ARGS=()
+SIGN_KIND="developer-id"
+if [ -z "${SIGN_IDENTITY:-}" ]; then
+    if [ -f "$LOCAL_KEYCHAIN" ] && [ -f "$LOCAL_PASS_FILE" ]; then
+        security unlock-keychain -p "$(cat "$LOCAL_PASS_FILE")" "$LOCAL_KEYCHAIN"
+        SIGN_IDENTITY="$(security find-certificate -c "$LOCAL_SIGN_NAME" -Z "$LOCAL_KEYCHAIN" | awk '/SHA-1 hash:/ {print $3; exit}')"
+        SIGN_KEYCHAIN_ARGS=(--keychain "$LOCAL_KEYCHAIN")
+        SIGN_KIND="local"
+    fi
+    if [ -z "${SIGN_IDENTITY:-}" ]; then
+        SIGN_IDENTITY="-"
+        SIGN_KIND="adhoc"
+        echo "AVISO: firma ad-hoc. Los Mac perderán los permisos de Grabación de pantalla y" >&2
+        echo "       Accesibilidad en cada actualización. Corré installers/macos/setup-signing-identity.sh" >&2
+        echo "       una vez en este Mac para tener una firma estable." >&2
+    fi
+fi
 
 echo "=== AgentDesk macOS Release Build ==="
 echo "Version:       $VERSION"
 echo "Arch:          $ARCH_TAG"
-echo "Sign identity: $SIGN_IDENTITY"
+echo "Sign identity: $SIGN_IDENTITY ($SIGN_KIND)"
 echo "Output dir:    $DIST_DIR"
 
 if [ "$SKIP_BUILD" != "1" ]; then
@@ -88,10 +111,22 @@ assemble_app() {
     printf 'APPL????' > "$app_dir/Contents/PkgInfo"
     sed "s/__VERSION__/${VERSION}/g" "$plist_in" > "$app_dir/Contents/Info.plist"
 
-    if [ "$SIGN_IDENTITY" = "-" ]; then
+    local bundle_id
+    bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_dir/Contents/Info.plist")"
+
+    if [ "$SIGN_KIND" = "adhoc" ]; then
         codesign --force --deep \
+            --identifier "$bundle_id" \
             --entitlements "$SCRIPT_DIR/entitlements.plist" \
             --sign - \
+            "$app_dir"
+    elif [ "$SIGN_KIND" = "local" ]; then
+        # Sin hardened runtime ni timestamp: es un certificado propio, no de Apple.
+        codesign --force --deep \
+            "${SIGN_KEYCHAIN_ARGS[@]}" \
+            --identifier "$bundle_id" \
+            --entitlements "$SCRIPT_DIR/entitlements.plist" \
+            --sign "$SIGN_IDENTITY" \
             "$app_dir"
     else
         codesign --force --deep \
@@ -102,6 +137,8 @@ assemble_app() {
     fi
 
     codesign --verify --deep --strict --verbose=2 "$app_dir"
+    echo "Requisito designado de $app_name:"
+    codesign -d -r- "$app_dir" 2>&1 | grep designated || true
 }
 
 assemble_app "AgentDesk" "AgentDesk" "$DESKTOP_BIN" "$SCRIPT_DIR/Info.plist.in"

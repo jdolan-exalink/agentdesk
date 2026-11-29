@@ -168,7 +168,10 @@ fn consume_host_events(rx: std::sync::mpsc::Receiver<HostEvent>) {
                 st.in_session = false;
                 st.status = "Sesión entrante finalizada".into();
             }),
-            HostEvent::IncomingChat { .. } | HostEvent::IncomingToast(_) | HostEvent::RemoteVoice(_) => {}
+            HostEvent::IncomingChat { .. }
+            | HostEvent::IncomingToast(_)
+            | HostEvent::RemoteVoice(_)
+            | HostEvent::MacPermissionsNeeded => {}
         }
     }
 }

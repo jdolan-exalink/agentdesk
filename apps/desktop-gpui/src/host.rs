@@ -146,6 +146,9 @@ pub enum HostEvent {
     /// El técnico abrió (true) o cerró su micrófono.
     RemoteVoice(bool),
     IncomingEnded,
+    /// macOS: alguien se conectó pero faltan Grabación de pantalla o Accesibilidad. La UI trae
+    /// la ventana al frente con la guía de permisos para la persona frente al Mac.
+    MacPermissionsNeeded,
 }
 
 pub fn start_embedded_host(
@@ -368,6 +371,12 @@ pub fn start_embedded_host(
                                     stop_tx: sess_stop_tx,
                                     chat_tx,
                                 });
+                                if cfg!(target_os = "macos") {
+                                    let perms = agentdesk_capture::check_platform_permissions();
+                                    if !perms.screen_recording || !perms.accessibility {
+                                        let _ = tx.send(HostEvent::MacPermissionsNeeded);
+                                    }
+                                }
                                 let relay_url = format!(
                                     "{ws_base}{relay_path}?role=host&token={host_relay_token}"
                                 );

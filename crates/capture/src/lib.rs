@@ -120,6 +120,89 @@ pub fn open_privacy_settings(pane: &str) {
     }
 }
 
+impl PlatformPermissions {
+    pub fn all_granted(&self) -> bool {
+        self.screen_recording && self.accessibility
+    }
+}
+
+/// macOS: forgets this app's Screen Recording and Accessibility entries (`tccutil reset`).
+/// After an update an unsigned/ad-hoc build no longer matches the entry the user switched on:
+/// the switch looks on in System Settings but macOS ignores it. Resetting and switching it on
+/// again fixes that. Returns whether both resets ran.
+pub fn reset_platform_permissions() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let bundle_id = "com.exalink.agentdesk";
+        let id = current_app_bundle()
+            .and_then(|b| {
+                let out = std::process::Command::new("/usr/bin/defaults")
+                    .arg("read")
+                    .arg(b.join("Contents").join("Info"))
+                    .arg("CFBundleIdentifier")
+                    .output()
+                    .ok()?;
+                let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                (!v.is_empty()).then_some(v)
+            })
+            .unwrap_or_else(|| bundle_id.to_string());
+        let mut ok = true;
+        for service in ["ScreenCapture", "Accessibility"] {
+            let ran = std::process::Command::new("/usr/bin/tccutil")
+                .args(["reset", service, &id])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            hostdiag::log(&format!("tccutil reset {service} {id}: {ran}"));
+            ok &= ran;
+        }
+        ok
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+/// macOS: path of the `.app` bundle the running executable lives in (`None` when run from a
+/// bare binary, e.g. `cargo run`).
+pub fn current_app_bundle() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors()
+        .find(|a| a.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")))
+        .map(|a| a.to_path_buf())
+}
+
+/// Starts a fresh copy of this app ~2 s from now. The caller must quit right after: macOS only
+/// hands a Screen Recording grant to a process started after the grant, and the single-instance
+/// lock is free again by the time the new copy starts.
+pub fn relaunch_current_app() -> bool {
+    #[cfg(unix)]
+    {
+        let target = match current_app_bundle() {
+            Some(bundle) if cfg!(target_os = "macos") => {
+                format!("/usr/bin/open -n \"{}\"", bundle.display())
+            }
+            _ => match std::env::current_exe() {
+                Ok(exe) => format!("\"{}\" >/dev/null 2>&1 &", exe.display()),
+                Err(_) => return false,
+            },
+        };
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("sleep 2; {target}"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 pub struct RawFrame {
     pub width: u32,
     pub height: u32,
@@ -1550,7 +1633,19 @@ impl RemoteInputInjector {
         if p.is_empty() {
             None
         } else {
-            Some(format!("\u{26A0} Control remoto: {}.", p.join("; ")))
+            #[cfg(target_os = "macos")]
+            {
+                Some(format!(
+                    "\u{26A0} Control remoto: {}. AgentDesk le está mostrando a la persona frente al Mac \
+                     cómo activarlos (Ajustes del Sistema › Privacidad y seguridad); después de activar \
+                     Grabación de pantalla hay que reabrir AgentDesk y volver a conectar.",
+                    p.join("; ")
+                ))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Some(format!("\u{26A0} Control remoto: {}.", p.join("; ")))
+            }
         }
     }
 
