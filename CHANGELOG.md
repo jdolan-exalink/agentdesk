@@ -4,6 +4,13 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.5 — 2026-11-29
+- Podés eliminar equipos desconectados de la libreta (clic derecho › Eliminar, con confirmación).
+- Limpieza automática: los equipos que no se conectan al servidor hace más de 90 días se borran y liberan su ID; los de QuickSupport, a los 7 días. Si vuelven a abrir AgentDesk, se registran de nuevo con otro ID y sin la contraseña fija.
+- El estado de los equipos se actualiza solo cada 20 segundos, y se ve «Inactivo» cuando nadie usa el equipo hace 10 minutos o más.
+- Wake-on-LAN: antes de mandarlo se fija si el equipo ya está encendido, y te avisa cuando aparece en línea.
+- Pestaña de sesión más compacta: el LED va sobre el logo y el reloj en minutos y segundos; a los 999:59 la sesión se corta y hay que volver a conectarse. Queda 2 px por encima de la barra de tareas.
+
 ## 0.2.4 — 2026-11-29
 - Este equipo aparece en Mis Dispositivos marcado como «Este equipo»: lo podés guardar en tu cuenta con un alias, fijarle contraseña y moverlo a un grupo.
 - SSH con varios usuarios: los usuarios que usás en cada servidor Linux quedan guardados y se eligen con un clic.
