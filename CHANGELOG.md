@@ -4,6 +4,15 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.2 — 2026-11-29
+- Instalador de Windows (recomendado para instalaciones desatendidas): asistente que instala AgentDesk en Program Files con un servicio. Así el técnico ve y acepta el UAC, la pantalla de bloqueo y las ventanas de administrador. Se desinstala desde Aplicaciones instaladas.
+- En Descargas hay tres opciones: el instalador, el cliente portable (se instala después desde Ajustes › «Instalar en este equipo») y QuickSupport.
+- Instalado, el equipo tiene un solo ID (el mismo que tenía) aunque haya un servicio y la ventana abiertos a la vez.
+- Una sola conexión por equipo: si ya hay una abierta, te lleva a esa pestaña y lo avisa dentro de la sesión.
+- La libreta se parece a TeamViewer: «Mis Dispositivos» por defecto, barra con +, diálogo Agregar, menú contextual con submenús y arrastrar equipos entre grupos.
+- El panel de sesión del equipo controlado ya no tapa la marca de la barra de tareas.
+- Se limpian las entradas repetidas de AgentDesk en Configuración › Barra de tareas.
+
 ## 0.2.1 — 2026-11-29
 - Actualizaciones de seguridad (Monitoreo › Automatización › Políticas): un chequeo diario en todos los equipos lista los parches que faltan (Windows Update, apt, dnf, zypper) con su gravedad, y los cruza con el catálogo de vulnerabilidades que se están explotando de CISA. Si un equipo tiene una, queda en crítico.
 - Se activa con un botón ("Activar chequeo diario"): crea la tarea, la firma y la programa todos los días a las 07:00 para todos los equipos, incluidos los que se sumen después.
