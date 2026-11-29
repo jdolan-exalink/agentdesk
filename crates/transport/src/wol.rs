@@ -153,7 +153,75 @@ pub fn enumerate_local_mac_and_ips() -> (Vec<String>, Vec<String>) {
     (macs.into_iter().collect(), ips.into_iter().collect())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn enumerate_local_mac_and_ips() -> (Vec<String>, Vec<String>) {
+    let mut macs = BTreeSet::new();
+    let mut ips = BTreeSet::new();
+
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == "lo"
+                || name.starts_with("docker")
+                || name.starts_with("veth")
+                || name.starts_with("br-")
+                || name.starts_with("virbr")
+                || name.starts_with("tun")
+                || name.starts_with("tap")
+            {
+                continue;
+            }
+            let p = entry.path();
+            let oper = std::fs::read_to_string(p.join("operstate"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let carrier = std::fs::read_to_string(p.join("carrier"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if oper != "up" && carrier != "1" {
+                continue;
+            }
+            if let Ok(raw_mac) = std::fs::read_to_string(p.join("address")) {
+                if let Some(parsed) = parse_mac(raw_mac.trim()) {
+                    macs.insert(format_mac(parsed));
+                }
+            }
+        }
+    }
+
+    if let Ok(out) = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let mut parts = line.split_whitespace();
+                while let Some(tok) = parts.next() {
+                    if tok == "inet" {
+                        if let Some(cidr) = parts.next() {
+                            let ip_part = cidr.split('/').next().unwrap_or("");
+                            if let Ok(addr) = ip_part.parse::<Ipv4Addr>() {
+                                if !addr.is_loopback()
+                                    && !addr.is_link_local()
+                                    && !addr.is_unspecified()
+                                {
+                                    ips.insert(addr.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (macs.into_iter().collect(), ips.into_iter().collect())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn enumerate_local_mac_and_ips() -> (Vec<String>, Vec<String>) {
     (Vec::new(), Vec::new())
 }

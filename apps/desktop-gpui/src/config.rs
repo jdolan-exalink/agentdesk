@@ -111,9 +111,20 @@ impl Default for DesktopConfig {
 
 impl DesktopConfig {
     pub fn config_path() -> PathBuf {
+        #[cfg(windows)]
         let base = std::env::var("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("."));
+        #[cfg(not(windows))]
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })
+            .unwrap_or_else(std::env::temp_dir);
         base.join("AgentDesk").join("desktop_config.json")
     }
 
@@ -312,7 +323,34 @@ pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn set_windows_autostart(enabled: bool) -> Result<(), String> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    let autostart_dir = base.join("autostart");
+    let desktop_file = autostart_dir.join("agentdesk.desktop");
+    if enabled {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&autostart_dir).map_err(|e| e.to_string())?;
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=AgentDesk\nExec={} --minimized\nTerminal=false\nX-GNOME-Autostart-enabled=true\n",
+            exe.display()
+        );
+        std::fs::write(&desktop_file, content).map_err(|e| e.to_string())?;
+    } else if desktop_file.exists() {
+        let _ = std::fs::remove_file(&desktop_file);
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn set_windows_autostart(_enabled: bool) -> Result<(), String> {
     Ok(())
 }

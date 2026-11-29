@@ -142,27 +142,121 @@ impl DeviceIdentity {
         let plain = serde_json::to_vec(&stored)?;
         let protected = dpapi_protect(&plain).unwrap_or(plain);
         fs::write(path, protected)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
         Ok(ident)
     }
 }
 
-/// Cifra un secreto para guardarlo en disco en esta PC y para este usuario de Windows
-/// (DPAPI). Fuera de Windows devuelve `None`: no se guarda nada en claro.
+/// Cifra un secreto para guardarlo en disco en esta PC y para este usuario (DPAPI en Windows;
+/// clave local `0600` con ChaCha20-Poly1305 en Linux/Unix).
 pub fn protect_local_secret(plain: &[u8]) -> Option<Vec<u8>> {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
         dpapi_protect(plain).ok()
-    } else {
-        None
+    }
+    #[cfg(not(windows))]
+    {
+        unix_protect(plain).ok()
     }
 }
 
 /// Descifra lo que guardó [`protect_local_secret`].
 pub fn unprotect_local_secret(cipher: &[u8]) -> Option<Vec<u8>> {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
         dpapi_unprotect(cipher).ok()
-    } else {
-        None
     }
+    #[cfg(not(windows))]
+    {
+        unix_unprotect(cipher).ok()
+    }
+}
+
+#[cfg(not(windows))]
+const UNIX_SECRET_MAGIC: &[u8; 5] = b"ADLN1";
+
+#[cfg(not(windows))]
+fn unix_local_key_path() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".config"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("AgentDesk").join(".local.key")
+}
+
+#[cfg(not(windows))]
+fn load_or_create_unix_local_key(path: &Path) -> Result<[u8; 32], IdentityError> {
+    if let Ok(raw) = fs::read(path) {
+        if raw.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&raw);
+            return Ok(key);
+        }
+    }
+    let mut key = [0u8; 32];
+    OsRng.fill_bytes(&mut key);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    fs::write(path, &key)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(key)
+}
+
+#[cfg(not(windows))]
+fn unix_protect(plain: &[u8]) -> Result<Vec<u8>, IdentityError> {
+    use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
+
+    let key = load_or_create_unix_local_key(&unix_local_key_path())?;
+    let cipher = ChaCha20Poly1305::new((&key).into());
+    let mut nonce_bytes = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plain)
+        .map_err(|e| IdentityError::Crypto(format!("encrypt local secret: {e}")))?;
+    let mut out = Vec::with_capacity(UNIX_SECRET_MAGIC.len() + 12 + ct.len());
+    out.extend_from_slice(UNIX_SECRET_MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+#[cfg(not(windows))]
+fn unix_unprotect(cipher_bytes: &[u8]) -> Result<Vec<u8>, IdentityError> {
+    use chacha20poly1305::{aead::Aead, ChaCha20Poly1305, KeyInit, Nonce};
+
+    let header = UNIX_SECRET_MAGIC.len() + 12;
+    if cipher_bytes.len() <= header || &cipher_bytes[..5] != UNIX_SECRET_MAGIC {
+        return Err(IdentityError::Crypto("invalid unix secret header".into()));
+    }
+    let key_path = unix_local_key_path();
+    let raw_key = fs::read(&key_path)?;
+    let key: [u8; 32] = raw_key
+        .try_into()
+        .map_err(|_| IdentityError::Crypto("invalid unix local key length".into()))?;
+    let cipher = ChaCha20Poly1305::new((&key).into());
+    let nonce = Nonce::from_slice(&cipher_bytes[5..17]);
+    cipher
+        .decrypt(nonce, &cipher_bytes[17..])
+        .map_err(|e| IdentityError::Crypto(format!("decrypt local secret: {e}")))
 }
 
 #[cfg(windows)]
@@ -399,5 +493,14 @@ mod tests {
         let last = cipher.len() - 1;
         cipher[last] ^= 0xFF;
         assert!(rx.decrypt(&cipher).is_err());
+    }
+
+    #[test]
+    fn local_secret_roundtrip_protects_plaintext() {
+        let secret = b"agentdesk-session-token-12345";
+        let sealed = protect_local_secret(secret).expect("local secret protection");
+        assert_ne!(sealed.as_slice(), secret);
+        let opened = unprotect_local_secret(&sealed).expect("local secret unprotect");
+        assert_eq!(opened.as_slice(), secret);
     }
 }

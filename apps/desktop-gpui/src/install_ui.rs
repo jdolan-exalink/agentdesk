@@ -37,6 +37,7 @@ impl Client {
                         .id("open-installed")
                         .on_click(cx.listener(|this, _, _, _| {
                             let _ = this.cfg.save(&this.config_path);
+                            #[cfg(windows)]
                             winsvc::install::launch_installed_and_exit();
                         })),
                 )
@@ -88,15 +89,28 @@ impl Client {
         self.server_status = "Instalando AgentDesk… aceptá el permiso de administrador".into();
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = cx
+            let res: Result<(), String> = cx
                 .background_executor()
-                .spawn(async move { winsvc::install::install_from_ui(&server, &owner) })
+                .spawn(async move {
+                    #[cfg(windows)]
+                    {
+                        winsvc::install::install_from_ui(&server, &owner)
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let _ = (server, owner);
+                        Err("Solo disponible en Windows".into())
+                    }
+                })
                 .await;
             winsvc::INSTALL_BUSY.store(false, Ordering::Release);
             this.update(cx, |this, cx| {
                 match res {
                     // Pasar a la copia instalada (usa el servicio para el ID y la contraseña).
-                    Ok(()) => winsvc::install::launch_installed_and_exit(),
+                    Ok(()) => {
+                        #[cfg(windows)]
+                        winsvc::install::launch_installed_and_exit();
+                    }
                     Err(e) => this.server_status = e,
                 }
                 cx.notify();
@@ -113,9 +127,18 @@ impl Client {
         let _ = self.cfg.save(&self.config_path);
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = cx
+            let res: Result<(), String> = cx
                 .background_executor()
-                .spawn(async move { winsvc::install::uninstall_from_ui() })
+                .spawn(async move {
+                    #[cfg(windows)]
+                    {
+                        winsvc::install::uninstall_from_ui()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        Err("Solo disponible en Windows".into())
+                    }
+                })
                 .await;
             winsvc::INSTALL_BUSY.store(false, Ordering::Release);
             this.update(cx, |this, cx| {

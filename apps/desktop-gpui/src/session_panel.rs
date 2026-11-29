@@ -73,7 +73,9 @@ fn screen_bottom() -> i32 {
 
 #[cfg(not(windows))]
 fn screen_bottom() -> i32 {
-    720
+    agentdesk_capture::win::monitor_desktop_rect(0)
+        .map(|(_, y, _, h)| y + h)
+        .unwrap_or(720)
 }
 
 /// Borde inferior donde se apoya el panel y cuánto se separa de él (px físicos): 2 px sobre
@@ -116,6 +118,9 @@ fn work_area_rect() -> (i32, i32, i32, i32) {
 
 #[cfg(not(windows))]
 fn work_area_rect() -> (i32, i32, i32, i32) {
+    if let Some((x, y, w, h)) = agentdesk_capture::win::monitor_desktop_rect(0) {
+        return (x, y, x + w, y + h);
+    }
     (0, 0, 1280, 720)
 }
 

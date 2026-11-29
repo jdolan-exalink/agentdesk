@@ -26,7 +26,6 @@ mod updater;
 mod viewer;
 mod winsvc;
 mod tray_cleanup;
-#[cfg(windows)]
 mod install_ui;
 
 use agentdesk_protocol::{
@@ -74,12 +73,25 @@ use viewer::{ReconnectTarget, RemoteSession, ViewerEndedNotice, ViewerLaunch};
 
 fn startup_log(message: &str) {
     let mut log_dirs = Vec::new();
+    #[cfg(windows)]
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
         log_dirs.push(
             std::path::PathBuf::from(local_app_data)
                 .join("AgentDesk")
                 .join("logs"),
         );
+    }
+    #[cfg(not(windows))]
+    if let Some(state_dir) = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local").join("state"))
+        })
+    {
+        log_dirs.push(state_dir.join("AgentDesk").join("logs"));
     }
     log_dirs.push(std::env::temp_dir().join("AgentDesk").join("logs"));
     for log_dir in log_dirs {
@@ -3927,6 +3939,7 @@ impl Client {
                         .text()
                         .map_err(|e| e.to_string())?;
                     let dir = std::env::var("USERPROFILE")
+                        .or_else(|_| std::env::var("HOME"))
                         .map(std::path::PathBuf::from)
                         .unwrap_or_else(|_| std::env::temp_dir())
                         .join("Downloads")

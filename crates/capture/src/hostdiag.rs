@@ -11,9 +11,20 @@ pub fn log_dir_path() -> std::path::PathBuf {
 }
 
 fn log_path() -> std::path::PathBuf {
+    #[cfg(windows)]
     let base = std::env::var("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
+    #[cfg(not(windows))]
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".local").join("state"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
     base.join("AgentDesk").join("logs").join("host-session.log")
 }
 
@@ -138,7 +149,13 @@ pub fn host_environment() -> HostEnvironment {
 
 #[cfg(not(windows))]
 pub fn host_environment() -> HostEnvironment {
-    HostEnvironment { thread_desktop: "Default".into(), input_desktop: Some("Default".into()), ..Default::default() }
+    let has_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    HostEnvironment {
+        thread_desktop: "x11".into(),
+        input_desktop: has_display.then(|| "x11".into()),
+        ..Default::default()
+    }
 }
 
 /// Seconds since the last keyboard or mouse input in this process's Windows session.

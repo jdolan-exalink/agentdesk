@@ -1,6 +1,8 @@
 pub mod audio;
 pub mod h264;
 pub mod hostdiag;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod printing;
 pub mod remote_pointer;
 pub mod stream;
@@ -37,6 +39,7 @@ pub enum CaptureError {
 pub enum CaptureBackend {
     Dxgi,
     Gdi,
+    X11,
     Stub,
 }
 
@@ -45,6 +48,7 @@ impl CaptureBackend {
         match self {
             CaptureBackend::Dxgi => "dxgi",
             CaptureBackend::Gdi => "gdi",
+            CaptureBackend::X11 => "x11",
             CaptureBackend::Stub => "stub",
         }
     }
@@ -1328,7 +1332,10 @@ pub mod win {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub use linux as win;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub mod win {
     use super::*;
     pub struct WindowsCapturer;

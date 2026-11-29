@@ -48,10 +48,26 @@ pub fn desktop_identity_path() -> PathBuf {
     if crate::winsvc::in_service() {
         return crate::winsvc::service_identity_path();
     }
-    let base = std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    base.join("AgentDesk").join("desktop_identity.dpapi")
+    #[cfg(windows)]
+    {
+        let base = std::env::var("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("."));
+        base.join("AgentDesk").join("desktop_identity.dpapi")
+    }
+    #[cfg(not(windows))]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("AgentDesk").join("desktop_identity.key")
+    }
 }
 
 /// The access password the server currently has for this host. Every (re)registration sends
@@ -125,7 +141,13 @@ pub fn start_embedded_host(
         let host_name = hostname::get()
             .ok()
             .and_then(|s| s.into_string().ok())
-            .unwrap_or_else(|| "Windows-Desktop".into());
+            .unwrap_or_else(|| {
+                if cfg!(windows) {
+                    "Windows-Desktop".into()
+                } else {
+                    "Linux-Desktop".into()
+                }
+            });
 
         let (screen_w, screen_h) = {
             let cap = WindowsCapturer::new();

@@ -90,6 +90,12 @@ fn http() -> Result<reqwest::blocking::Client, String> {
 
 /// `Ok(None)` = no hay nada más nuevo (o el servidor aún no publica manifiesto).
 pub fn fetch_update(base: &str) -> Result<Option<UpdateInfo>, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = base;
+        return Ok(None);
+    }
+    #[cfg(windows)]
     fetch_update_with(base, RELEASE_PUBKEY_HEX, CURRENT_VERSION)
 }
 

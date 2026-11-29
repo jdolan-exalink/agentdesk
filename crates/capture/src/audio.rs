@@ -540,6 +540,184 @@ mod win_audio {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_audio {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    fn spawn_rec_cmd(rate: u32, voice: bool) -> Option<Child> {
+        let rate_s = rate.to_string();
+        if voice {
+            Command::new("parecord")
+                .args(["--raw", "--rate", &rate_s, "--channels=2", "--format=s16le", "--latency-msec=40"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        } else {
+            Command::new("parecord")
+                .args([
+                    "--raw",
+                    "--rate",
+                    &rate_s,
+                    "--channels=2",
+                    "--format=s16le",
+                    "--latency-msec=40",
+                    "-d",
+                    "@DEFAULT_MONITOR@",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+        }
+    }
+
+    pub fn spawn_capture(
+        stop_rx: watch::Receiver<bool>,
+        enabled: Arc<AtomicBool>,
+        audio_tx: mpsc::Sender<DataPacket>,
+        voice: bool,
+    ) {
+        std::thread::spawn(move || {
+            let (rate, seq_flag) = if voice {
+                (VOICE_SAMPLE_RATE, VOICE_SEQ_FLAG)
+            } else {
+                (TARGET_SAMPLE_RATE, 0)
+            };
+            let chunk_frames = (rate as usize / 50).max(160); // ~20 ms
+            let chunk_bytes = chunk_frames * 4;
+            let mut raw = vec![0u8; chunk_bytes];
+            let mut pcm = vec![0i16; chunk_frames * 2];
+            let mut seq = 0u64;
+
+            while !*stop_rx.borrow() {
+                if voice && !enabled.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(120));
+                    continue;
+                }
+                let Some(mut child) = spawn_rec_cmd(rate, voice) else {
+                    std::thread::sleep(Duration::from_millis(800));
+                    continue;
+                };
+                let Some(mut stdout) = child.stdout.take() else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                };
+
+                while !*stop_rx.borrow() {
+                    if voice && !enabled.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if stdout.read_exact(&mut raw).is_err() {
+                        break;
+                    }
+                    if !enabled.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    for (dst, src) in pcm.iter_mut().zip(raw.chunks_exact(2)) {
+                        *dst = i16::from_le_bytes([src[0], src[1]]);
+                    }
+                    if !is_silence(&pcm) {
+                        let payload = encode_ima_adpcm_stereo_i16(&pcm);
+                        seq += 1;
+                        let _ = audio_tx.try_send(DataPacket::Audio(AudioPacket {
+                            seq: seq | seq_flag,
+                            sample_rate: rate,
+                            channels: 2,
+                            codec: AudioCodec::ImaAdpcm,
+                            payload,
+                        }));
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                if !*stop_rx.borrow() {
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+            }
+        });
+    }
+
+    pub fn spawn_player_thread(
+        muted: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+        rx: std::sync::mpsc::Receiver<AudioPacket>,
+    ) {
+        std::thread::spawn(move || {
+            let mut active_rate: u32 = 0;
+            let mut child: Option<Child> = None;
+            let mut stdin_handle: Option<std::process::ChildStdin> = None;
+            let mut out_bytes = Vec::<u8>::with_capacity(4096);
+
+            while !stopped.load(Ordering::Relaxed) {
+                let pkt = match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(p) => p,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                if muted.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let rate = pkt.sample_rate.clamp(8000, 48000);
+                if active_rate != rate || stdin_handle.is_none() {
+                    drop(stdin_handle.take());
+                    if let Some(mut c) = child.take() {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    let rate_s = rate.to_string();
+                    if let Ok(mut c) = Command::new("paplay")
+                        .args([
+                            "--raw",
+                            "--rate",
+                            &rate_s,
+                            "--channels=2",
+                            "--format=s16le",
+                            "--latency-msec=40",
+                        ])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        stdin_handle = c.stdin.take();
+                        child = Some(c);
+                        active_rate = rate;
+                    } else {
+                        std::thread::sleep(Duration::from_millis(250));
+                        continue;
+                    }
+                }
+
+                let i16_pcm = decode_ima_adpcm_stereo_i16(&pkt.payload);
+                out_bytes.clear();
+                out_bytes.reserve(i16_pcm.len() * 2);
+                for s in i16_pcm {
+                    out_bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                if let Some(st) = stdin_handle.as_mut() {
+                    if st.write_all(&out_bytes).is_err() {
+                        stdin_handle = None;
+                    }
+                }
+            }
+
+            drop(stdin_handle.take());
+            if let Some(mut c) = child.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        });
+    }
+}
+
 pub fn spawn_audio_capture_worker(
     stop_rx: watch::Receiver<bool>,
     enabled: Arc<AtomicBool>,
@@ -548,7 +726,10 @@ pub fn spawn_audio_capture_worker(
     #[cfg(windows)]
     win_audio::spawn_capture(stop_rx, enabled, audio_tx, false);
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    linux_audio::spawn_capture(stop_rx, enabled, audio_tx, false);
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (stop_rx, enabled, audio_tx);
     }
@@ -564,7 +745,10 @@ pub fn spawn_voice_capture_worker(
     #[cfg(windows)]
     win_audio::spawn_capture(stop_rx, enabled, audio_tx, true);
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    linux_audio::spawn_capture(stop_rx, enabled, audio_tx, true);
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (stop_rx, enabled, audio_tx);
     }
@@ -584,7 +768,9 @@ impl AudioPlayer {
 
         #[cfg(windows)]
         win_audio::spawn_player_thread(muted.clone(), stopped.clone(), rx);
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        linux_audio::spawn_player_thread(muted.clone(), stopped.clone(), rx);
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = rx;
 
         Self { tx, muted, stopped }

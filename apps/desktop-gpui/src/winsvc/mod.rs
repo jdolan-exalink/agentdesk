@@ -268,5 +268,5 @@ pub fn service_installed_cached() -> bool {
 /// Instalar en este equipo (Ajustes y doble clic del setup). Se puede apagar con
 /// AGENTDESK_INSTALLER=0.
 pub fn installer_enabled() -> bool {
-    !std::env::var("AGENTDESK_INSTALLER").is_ok_and(|v| v == "0")
+    cfg!(windows) && !std::env::var("AGENTDESK_INSTALLER").is_ok_and(|v| v == "0")
 }
