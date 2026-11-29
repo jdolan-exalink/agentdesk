@@ -4,6 +4,10 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.26 — 2026-11-29
+- Copiloto de la sesión: ya se puede escribir en el chat (el teclado no respondía).
+- Terminal SSH: las teclas van a la terminal solo cuando está seleccionada, así el copiloto abierto encima recibe lo que escribís.
+
 ## 0.1.25 — 2026-11-29
 - Actualizar el agente Linux por SSH desde AgentDesk ya no deja la instalación a medias: el agente se reinicia cuando el instalador terminó y la terminal integrada se reconecta sola cuando se corta la conexión.
 - "Actualizar ahora" en el menú del agente corre en segundo plano, así sigue aunque se corte la sesión.
