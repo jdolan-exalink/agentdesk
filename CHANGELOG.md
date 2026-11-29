@@ -4,6 +4,11 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.1.24 — 2026-11-29
+- Terminal SSH integrada: conectar a un servidor Linux abre una pestaña dentro de AgentDesk, junto a las de Windows, con una terminal completa (colores, top/htop, nano, historial con la rueda). Copiás seleccionando, pegás con clic derecho o Ctrl+Shift+V. Si tenés una llave SSH en la PC entra solo; si no, te pide la contraseña. "En WezTerm" sigue disponible como alternativa.
+- Copiloto IA dentro de la sesión: el robot de la barra de conexión abre un chat flotante que conoce el equipo conectado. Puede mirar la pantalla, revisar logs y diagnóstico, y proponerte comandos que corren en ese equipo solo cuando apretás "Ejecutar". Funciona en Windows y en las terminales SSH.
+- Monitoreo: el selector de equipos muestra si están en línea o cuándo se vieron por última vez y recarga los datos al cambiar.
+
 ## 0.1.23 — 2026-11-28
 - Varias conexiones a la vez se abren como pestañas en una sola ventana; cualquier pestaña se puede sacar a su propia ventana.
 - Si se corta la conexión, se reconecta sola con la contraseña guardada o el acceso de la última hora; solo te pide la contraseña si cambió.
