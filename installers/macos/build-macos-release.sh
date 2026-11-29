@@ -28,7 +28,7 @@ SKIP_BUILD="${SKIP_BUILD:-0}"
 
 # codesign/AMFI no acepta un plist de entitlements con fin de línea CRLF (checkout de Windows).
 ENTITLEMENTS="$WORK_DIR/entitlements.plist"
-tr -d '' <"$SCRIPT_DIR/entitlements.plist" >"$ENTITLEMENTS"
+tr -d '\r' <"$SCRIPT_DIR/entitlements.plist" >"$ENTITLEMENTS"
 
 # Identidad de firma. Orden: SIGN_IDENTITY explícita (p. ej. un Developer ID) → certificado
 # local estable creado por setup-signing-identity.sh → ad-hoc. Con ad-hoc cada compilación
