@@ -919,6 +919,25 @@ impl Client {
         if std::env::var("AGENTDESK_TREE_DEMO").is_ok_and(|v| v == "1") {
             client.apply_tree_demo();
             // AGENTDESK_DEMO_PAGE=tabs: tres conexiones (sin servidor) en pestañas.
+            // AGENTDESK_DEMO_PAGE=tabsdup: dos conexiones abiertas (ws de prueba en :9771) y a
+            // los 3 s se vuelve a pedir la primera: debe traer esa pestaña, no abrir otra.
+            if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "tabsdup") {
+                cx.defer_in(window, |this, _, cx| {
+                    for d in this.devices.iter().take(2).cloned().collect::<Vec<_>>() {
+                        let t = ReconnectTarget::Managed { device_id: d.id, label: d.hostname.clone(), allow_control: true };
+                        this.open_viewer_with_panel(Uuid::new_v4(), "ws://127.0.0.1:9771/demo".into(), true, d.hostname.clone(), Some(t), None, cx);
+                    }
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(3)).await;
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(d) = this.devices.first().cloned() {
+                                this.start_managed_session(d.id, None, true, d.hostname, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                });
+            }
             if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "tabs") {
                 cx.defer_in(window, |this, _, cx| {
                     for name in ["ADM2", "ISLA 1", "Milagros Oficina"] {
