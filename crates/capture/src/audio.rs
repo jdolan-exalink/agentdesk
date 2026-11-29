@@ -680,6 +680,283 @@ mod mac_audio {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_audio {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::sync::mpsc::Receiver;
+    use std::time::Duration;
+
+    const PA_STREAM_PLAYBACK: c_int = 1;
+    const PA_STREAM_RECORD: c_int = 2;
+    const PA_SAMPLE_S16LE: c_int = 3;
+
+    #[repr(C)]
+    struct PaSampleSpec {
+        format: c_int,
+        rate: u32,
+        channels: u8,
+    }
+
+    #[repr(C)]
+    struct PaBufferAttr {
+        maxlength: u32,
+        tlength: u32,
+        prebuf: u32,
+        minreq: u32,
+        fragsize: u32,
+    }
+
+    #[repr(C)]
+    struct PaSimple(c_void);
+
+    extern "C" {
+        fn pa_simple_new(
+            server: *const c_char,
+            name: *const c_char,
+            dir: c_int,
+            dev: *const c_char,
+            stream_name: *const c_char,
+            ss: *const PaSampleSpec,
+            map: *const c_void,
+            attr: *const PaBufferAttr,
+            error: *mut c_int,
+        ) -> *mut PaSimple;
+        fn pa_simple_free(s: *mut PaSimple);
+        fn pa_simple_read(
+            s: *mut PaSimple,
+            data: *mut c_void,
+            bytes: usize,
+            error: *mut c_int,
+        ) -> c_int;
+        fn pa_simple_write(
+            s: *mut PaSimple,
+            data: *const c_void,
+            bytes: usize,
+            error: *mut c_int,
+        ) -> c_int;
+        fn pa_simple_drain(s: *mut PaSimple, error: *mut c_int) -> c_int;
+    }
+
+    struct SimpleStream {
+        raw: *mut PaSimple,
+    }
+
+    impl SimpleStream {
+        fn open_record(dev: Option<&str>, rate: u32, stream_name: &str) -> Option<Self> {
+            let app = CString::new("AgentDesk").ok()?;
+            let sname = CString::new(stream_name).ok()?;
+            let cdev = dev.and_then(|d| CString::new(d).ok());
+            let dev_ptr = cdev.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null());
+            let ss = PaSampleSpec {
+                format: PA_SAMPLE_S16LE,
+                rate,
+                channels: 2,
+            };
+            let chunk_bytes = ((rate / 50).max(128) * 4) as u32;
+            let attr = PaBufferAttr {
+                maxlength: chunk_bytes * 4,
+                tlength: u32::MAX,
+                prebuf: u32::MAX,
+                minreq: u32::MAX,
+                fragsize: chunk_bytes,
+            };
+            let mut err: c_int = 0;
+            let raw = unsafe {
+                pa_simple_new(
+                    std::ptr::null(),
+                    app.as_ptr(),
+                    PA_STREAM_RECORD,
+                    dev_ptr,
+                    sname.as_ptr(),
+                    &ss,
+                    std::ptr::null(),
+                    &attr,
+                    &mut err,
+                )
+            };
+            if raw.is_null() {
+                None
+            } else {
+                Some(Self { raw })
+            }
+        }
+
+        fn open_playback(rate: u32) -> Option<Self> {
+            let app = CString::new("AgentDesk").ok()?;
+            let sname = CString::new("Remote Audio").ok()?;
+            let ss = PaSampleSpec {
+                format: PA_SAMPLE_S16LE,
+                rate,
+                channels: 2,
+            };
+            // ~60 ms de buffer objetivo para baja latencia sin cortes.
+            let target_bytes = ((rate * 60 / 1000).max(256) * 4) as u32;
+            let attr = PaBufferAttr {
+                maxlength: target_bytes * 3,
+                tlength: target_bytes,
+                prebuf: target_bytes / 2,
+                minreq: target_bytes / 4,
+                fragsize: u32::MAX,
+            };
+            let mut err: c_int = 0;
+            let raw = unsafe {
+                pa_simple_new(
+                    std::ptr::null(),
+                    app.as_ptr(),
+                    PA_STREAM_PLAYBACK,
+                    std::ptr::null(),
+                    sname.as_ptr(),
+                    &ss,
+                    std::ptr::null(),
+                    &attr,
+                    &mut err,
+                )
+            };
+            if raw.is_null() {
+                None
+            } else {
+                Some(Self { raw })
+            }
+        }
+
+        fn read_exact(&mut self, buf: &mut [i16]) -> bool {
+            let mut err: c_int = 0;
+            let bytes = std::mem::size_of_val(buf);
+            unsafe { pa_simple_read(self.raw, buf.as_mut_ptr() as *mut c_void, bytes, &mut err) >= 0 }
+        }
+
+        fn write_all(&mut self, buf: &[i16]) -> bool {
+            let mut err: c_int = 0;
+            let bytes = std::mem::size_of_val(buf);
+            unsafe { pa_simple_write(self.raw, buf.as_ptr() as *const c_void, bytes, &mut err) >= 0 }
+        }
+    }
+
+    impl Drop for SimpleStream {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                let mut err: c_int = 0;
+                unsafe {
+                    let _ = pa_simple_drain(self.raw, &mut err);
+                    pa_simple_free(self.raw);
+                }
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+
+    pub fn spawn_capture(
+        stop_rx: watch::Receiver<bool>,
+        enabled: Arc<AtomicBool>,
+        audio_tx: mpsc::Sender<DataPacket>,
+        is_voice: bool,
+    ) {
+        std::thread::spawn(move || {
+            let rate = if is_voice { VOICE_SAMPLE_RATE } else { TARGET_SAMPLE_RATE };
+            let frames_per_chunk = (rate / 50) as usize; // 20 ms
+            let mut pcm = vec![0i16; frames_per_chunk * 2];
+            let mut seq: u64 = 1;
+            let mut stream: Option<SimpleStream> = None;
+
+            while !*stop_rx.borrow() {
+                if !enabled.load(Ordering::Relaxed) {
+                    if stream.is_some() {
+                        stream = None;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+
+                if stream.is_none() {
+                    let dev = if is_voice {
+                        None
+                    } else {
+                        Some("@DEFAULT_MONITOR@")
+                    };
+                    let label = if is_voice { "AgentDesk Voice" } else { "AgentDesk System Audio" };
+                    stream = SimpleStream::open_record(dev, rate, label);
+                    if stream.is_none() {
+                        std::thread::sleep(Duration::from_millis(400));
+                        continue;
+                    }
+                }
+
+                if let Some(s) = stream.as_mut() {
+                    if !s.read_exact(&mut pcm) {
+                        stream = None;
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                    if !is_silence(&pcm) {
+                        let encoded = encode_ima_adpcm_stereo_i16(&pcm);
+                        if !encoded.is_empty() {
+                            let pkt_seq = if is_voice { seq | VOICE_SEQ_FLAG } else { seq };
+                            let _ = audio_tx.try_send(DataPacket::Audio(AudioPacket {
+                                seq: pkt_seq,
+                                codec: AudioCodec::ImaAdpcm,
+                                sample_rate: rate,
+                                channels: 2,
+                                payload: encoded,
+                            }));
+                        }
+                    }
+                    seq = seq.wrapping_add(1);
+                }
+            }
+        });
+    }
+
+    pub fn spawn_player_thread(
+        muted: Arc<AtomicBool>,
+        stopped: Arc<AtomicBool>,
+        rx: Receiver<AudioPacket>,
+    ) {
+        std::thread::spawn(move || {
+            let mut stream: Option<SimpleStream> = None;
+            let mut cur_rate = 0u32;
+
+            while !stopped.load(Ordering::Relaxed) {
+                match rx.recv_timeout(Duration::from_millis(100)) {
+                    Ok(pkt) => {
+                        if muted.load(Ordering::Relaxed) || pkt.sample_rate == 0 {
+                            continue;
+                        }
+                        if stream.is_none() || cur_rate != pkt.sample_rate {
+                            stream = SimpleStream::open_playback(pkt.sample_rate);
+                            cur_rate = pkt.sample_rate;
+                            if stream.is_none() {
+                                continue;
+                            }
+                        }
+                        let samples = decode_ima_adpcm_stereo_i16(&pkt.payload);
+                        if samples.is_empty() {
+                            continue;
+                        }
+                        let stereo: Vec<i16> = if pkt.channels == 1 {
+                            let mut out = Vec::with_capacity(samples.len() * 2);
+                            for s in samples {
+                                out.push(s);
+                                out.push(s);
+                            }
+                            out
+                        } else {
+                            samples
+                        };
+                        if let Some(s) = stream.as_mut() {
+                            if !s.write_all(&stereo) {
+                                stream = None;
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+    }
+}
+
 pub fn spawn_audio_capture_worker(
     stop_rx: watch::Receiver<bool>,
     enabled: Arc<AtomicBool>,
@@ -691,7 +968,10 @@ pub fn spawn_audio_capture_worker(
     #[cfg(target_os = "macos")]
     mac_audio::spawn_capture(stop_rx, enabled, audio_tx, false);
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    linux_audio::spawn_capture(stop_rx, enabled, audio_tx, false);
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (stop_rx, enabled, audio_tx);
     }
@@ -710,7 +990,10 @@ pub fn spawn_voice_capture_worker(
     #[cfg(target_os = "macos")]
     mac_audio::spawn_capture(stop_rx, enabled, audio_tx, true);
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    linux_audio::spawn_capture(stop_rx, enabled, audio_tx, true);
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (stop_rx, enabled, audio_tx);
     }
@@ -732,7 +1015,9 @@ impl AudioPlayer {
         win_audio::spawn_player_thread(muted.clone(), stopped.clone(), rx);
         #[cfg(target_os = "macos")]
         mac_audio::spawn_player_thread(muted.clone(), stopped.clone(), rx);
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(target_os = "linux")]
+        linux_audio::spawn_player_thread(muted.clone(), stopped.clone(), rx);
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let _ = rx;
 
         Self { tx, muted, stopped }

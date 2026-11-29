@@ -45,5 +45,10 @@ windows-service = "0.7"
 raw-window-handle = "0.6"
 tray-icon.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Bandeja StatusNotifierItem por D-Bus (sin GTK).
+ksni = { version = "0.3", features = ["blocking"] }
+libc = "0.2"
+
 [build-dependencies]
 embed-resource = "3"

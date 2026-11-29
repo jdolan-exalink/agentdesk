@@ -1105,9 +1105,9 @@ impl Client {
                             IconName::Power,
                             None,
                             if self.cfg.start_with_windows {
-                                "Inicia con Windows (activado)"
+                                "Inicia con el sistema (activado)"
                             } else {
-                                "Iniciar con Windows"
+                                "Iniciar con el sistema"
                             },
                             self.cfg.start_with_windows,
                             p,
@@ -1119,9 +1119,9 @@ impl Client {
                                     this.cfg.start_with_windows = next;
                                     let _ = this.cfg.save(&this.config_path);
                                     this.connect_status = if next {
-                                        "AgentDesk iniciará con Windows".into()
+                                        "AgentDesk iniciará con el sistema".into()
                                     } else {
-                                        "Inicio con Windows desactivado".into()
+                                        "Inicio automático desactivado".into()
                                     };
                                 }
                                 Err(e) => this.connect_status = format!("No se pudo cambiar el inicio: {e}"),
@@ -2643,29 +2643,45 @@ impl Client {
                 }
             }
             "terminal" => {
+                let target_linux = crate::is_linux_os(&d.os_name, &d.kind);
+                let active_shell = if target_linux {
+                    "bash"
+                } else if self.rmm_shell == "bash" {
+                    "powershell"
+                } else {
+                    self.rmm_shell.as_str()
+                };
                 body = body
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
+                            .child(if target_linux {
+                                seg(p).child(seg_btn(
+                                    "drawer-shell-bash",
+                                    IconName::SquareTerminal,
+                                    "Bash",
+                                    true,
+                                    p,
+                                ))
+                            } else {
                                 seg(p)
                                     .child(
-                                        seg_btn("drawer-shell-ps", IconName::SquareTerminal, "PowerShell", self.rmm_shell == "powershell", p)
+                                        seg_btn("drawer-shell-ps", IconName::SquareTerminal, "PowerShell", active_shell == "powershell", p)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.rmm_shell = "powershell".into();
                                                 cx.notify();
                                             })),
                                     )
                                     .child(
-                                        seg_btn("drawer-shell-cmd", IconName::Hash, "CMD", self.rmm_shell == "cmd", p)
+                                        seg_btn("drawer-shell-cmd", IconName::Hash, "CMD", active_shell == "cmd", p)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.rmm_shell = "cmd".into();
                                                 cx.notify();
                                             })),
-                                    ),
-                            )
+                                    )
+                            })
                             .child(div().flex_1().text_xs().text_color(rgb(p.muted)).child("Comandos auditados"))
                             .child(
                                 icon_btn_sm("drawer-term-pop", IconName::Maximize2, "Abrir terminal en ventana", false, p)

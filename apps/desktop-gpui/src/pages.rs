@@ -3433,6 +3433,18 @@ impl Client {
             return root;
         }
 
+        let target_linux = self
+            .devices
+            .iter()
+            .find(|d| d.id == did)
+            .is_some_and(|d| crate::is_linux_os(&d.os_name, &d.kind));
+        let shell_label = if target_linux {
+            "bash"
+        } else if self.rmm_shell == "bash" {
+            "powershell"
+        } else {
+            self.rmm_shell.as_str()
+        };
         // Terminal Remota
         root.child(
             workspace_panel("Terminal Remota Auditable", p)
@@ -3442,13 +3454,15 @@ impl Client {
                         .gap_2()
                         .child(
                             subtle_button(
-                                format!("Shell: {}", self.rmm_shell),
+                                format!("Shell: {shell_label}"),
                                 "toggle-rmm-shell",
                                 p,
                             )
                             .id("toggle-rmm-shell")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.rmm_shell = if this.rmm_shell == "powershell" {
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.rmm_shell = if target_linux {
+                                    "bash".into()
+                                } else if this.rmm_shell == "powershell" {
                                     "cmd".into()
                                 } else {
                                     "powershell".into()
@@ -3833,7 +3847,7 @@ impl Client {
                 ))
                 .child(row_item(
                     IconName::Power,
-                    "Iniciar con Windows",
+                    "Iniciar con el sistema",
                     "Arranca minimizado en la bandeja.",
                     {
                         let on = self.cfg.start_with_windows;
@@ -3865,11 +3879,11 @@ impl Client {
                     },
                 ))
                 .when(crate::winsvc::installer_enabled(), |d| {
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     {
                         d.child(self.render_unattended_install(p, cx))
                     }
-                    #[cfg(not(windows))]
+                    #[cfg(not(any(windows, target_os = "linux")))]
                     {
                         d
                     }

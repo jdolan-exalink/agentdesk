@@ -843,18 +843,55 @@ pub fn list_places() -> Vec<FsDrive> {
     if home.to_string_lossy().to_lowercase().contains("systemprofile") {
         return Vec::new();
     }
-    [("Escritorio", "Desktop"), ("Documentos", "Documents"), ("Descargas", "Downloads")]
-        .into_iter()
-        .map(|(label, dir)| (label, home.join(dir)))
-        .filter(|(_, p)| p.is_dir())
-        .map(|(label, p)| FsDrive {
-            path: p.to_string_lossy().into_owned(),
-            label: label.into(),
-            total_bytes: 0,
-            free_bytes: 0,
-            kind: "place".into(),
-        })
-        .collect()
+    let mut xdg_dirs: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
+    #[cfg(not(windows))]
+    {
+        let cfg_home = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        if let Ok(raw) = std::fs::read_to_string(cfg_home.join("user-dirs.dirs")) {
+            for line in raw.lines() {
+                let line = line.trim();
+                if line.starts_with('#') || line.is_empty() {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    let val = v.trim().trim_matches('"');
+                    let path = if let Some(rel) = val.strip_prefix("$HOME/") {
+                        home.join(rel)
+                    } else if val == "$HOME" {
+                        home.clone()
+                    } else {
+                        PathBuf::from(val)
+                    };
+                    xdg_dirs.insert(k.trim().to_string(), path);
+                }
+            }
+        }
+    }
+
+    let candidates = [
+        ("Escritorio", "XDG_DESKTOP_DIR", "Desktop"),
+        ("Documentos", "XDG_DOCUMENTS_DIR", "Documents"),
+        ("Descargas", "XDG_DOWNLOAD_DIR", "Downloads"),
+    ];
+    let mut out = Vec::new();
+    for (label, xdg_key, fallback) in candidates {
+        let p = xdg_dirs
+            .remove(xdg_key)
+            .unwrap_or_else(|| home.join(fallback));
+        if p.is_dir() {
+            out.push(FsDrive {
+                path: p.to_string_lossy().into_owned(),
+                label: label.into(),
+                total_bytes: 0,
+                free_bytes: 0,
+                kind: "place".into(),
+            });
+        }
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -926,7 +963,102 @@ fn statvfs_bytes(path: &str) -> (u64, u64) {
 
 #[cfg(not(windows))]
 pub fn list_drives() -> Vec<FsDrive> {
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+
+        let mut out = Vec::new();
+        let mut seen_paths = std::collections::HashSet::new();
+        let mut seen_btrfs_devs = std::collections::HashSet::new();
+        let allowed_fs = [
+            "ext4", "ext3", "ext2", "btrfs", "xfs", "f2fs", "zfs", "ntfs", "ntfs3", "fuseblk",
+            "vfat", "exfat", "nfs", "nfs4", "cifs", "smb3",
+        ];
+
+        if let Ok(mounts) = std::fs::read_to_string("/proc/mounts") {
+            for line in mounts.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() < 3 {
+                    continue;
+                }
+                let dev = parts[0];
+                let mount = parts[1].replace("\\040", " ");
+                let fstype = parts[2];
+
+                if !allowed_fs.contains(&fstype) {
+                    continue;
+                }
+                if mount.starts_with("/boot")
+                    || mount.starts_with("/var/")
+                    || mount.starts_with("/snap/")
+                    || mount == "/srv"
+                    || mount == "/root"
+                {
+                    continue;
+                }
+                if fstype == "btrfs" && !seen_btrfs_devs.insert(dev.to_string()) && mount != "/" {
+                    // Evitar duplicados de subvolúmenes Btrfs del mismo dispositivo físico.
+                    continue;
+                }
+                if !seen_paths.insert(mount.clone()) {
+                    continue;
+                }
+
+                let kind = if matches!(fstype, "nfs" | "nfs4" | "cifs" | "smb3") {
+                    "network"
+                } else if mount.starts_with("/run/media") || mount.starts_with("/media") || mount.starts_with("/mnt") {
+                    "removable"
+                } else {
+                    "fixed"
+                };
+
+                let (mut total_bytes, mut free_bytes) = (0u64, 0u64);
+                if kind != "network" {
+                    if let Ok(c_path) = CString::new(mount.as_str()) {
+                        unsafe {
+                            let mut st: libc::statvfs = std::mem::zeroed();
+                            if libc::statvfs(c_path.as_ptr(), &mut st) == 0 {
+                                let frsize = st.f_frsize as u64;
+                                total_bytes = (st.f_blocks as u64).saturating_mul(frsize);
+                                free_bytes = (st.f_bavail as u64).saturating_mul(frsize);
+                            }
+                        }
+                    }
+                }
+
+                let label = if mount == "/" {
+                    "Sistema (/)".into()
+                } else {
+                    std::path::Path::new(&mount)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&mount)
+                        .to_string()
+                };
+
+                out.push(FsDrive {
+                    path: mount,
+                    label,
+                    total_bytes,
+                    free_bytes,
+                    kind: kind.into(),
+                });
+            }
+        }
+
+        if out.is_empty() {
+            out.push(FsDrive {
+                path: "/".into(),
+                label: "/".into(),
+                total_bytes: 0,
+                free_bytes: 0,
+                kind: "fixed".into(),
+            });
+        }
+        out
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         let (total, free) = statvfs_bytes("/");
         let root_label = if cfg!(target_os = "macos") {

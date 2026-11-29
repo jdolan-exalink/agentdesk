@@ -16,7 +16,9 @@ pub use stream::{
 pub use whiteboard::WhiteboardOverlay;
 pub use remote_pointer::RemotePointer;
 
-use agentdesk_protocol::{CursorShape, FrameEncoding, InputEvent, MonitorInfo, MouseBtn};
+use agentdesk_protocol::FrameEncoding;
+#[allow(unused_imports)]
+use agentdesk_protocol::{CursorShape, InputEvent, MonitorInfo, MouseBtn};
 use jpeg_encoder::{ColorType as JpegColorType, Encoder as JpegEncoder, SamplingFactor};
 use thiserror::Error;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
@@ -38,6 +40,8 @@ pub enum CaptureBackend {
     Dxgi,
     Gdi,
     ScreenCaptureKit,
+    X11,
+    Wayland,
     Stub,
 }
 
@@ -47,6 +51,8 @@ impl CaptureBackend {
             CaptureBackend::Dxgi => "dxgi",
             CaptureBackend::Gdi => "gdi",
             CaptureBackend::ScreenCaptureKit => "screencapturekit",
+            CaptureBackend::X11 => "x11",
+            CaptureBackend::Wayland => "wayland",
             CaptureBackend::Stub => "stub",
         }
     }
@@ -1392,13 +1398,19 @@ pub mod win {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+#[cfg(target_os = "linux")]
+pub use linux as win;
+
 #[cfg(target_os = "macos")]
 pub mod macos;
 
 #[cfg(target_os = "macos")]
 pub use macos as win;
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub mod win {
     use super::*;
     pub struct WindowsCapturer;

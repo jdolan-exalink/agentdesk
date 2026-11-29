@@ -215,7 +215,50 @@ pub fn enumerate_local_mac_and_ips() -> (Vec<String>, Vec<String>) {
 
 #[cfg(not(any(windows, unix)))]
 pub fn enumerate_local_mac_and_ips() -> (Vec<String>, Vec<String>) {
-    (Vec::new(), Vec::new())
+    let mut macs = BTreeSet::new();
+    let mut ips = BTreeSet::new();
+
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            let iface = entry.file_name().to_string_lossy().into_owned();
+            if iface == "lo"
+                || iface.starts_with("veth")
+                || iface.starts_with("docker")
+                || iface.starts_with("br-")
+                || iface.starts_with("virbr")
+            {
+                continue;
+            }
+            let addr_path = entry.path().join("address");
+            if let Ok(raw) = std::fs::read_to_string(addr_path) {
+                if let Some(parsed) = parse_mac(raw.trim()) {
+                    macs.insert(format_mac(parsed));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                if !ifa.ifa_addr.is_null() && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
+                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                    let addr = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    if !addr.is_loopback() && !addr.is_link_local() && !addr.is_unspecified() {
+                        ips.insert(addr.to_string());
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifap);
+        }
+    }
+
+    (macs.into_iter().collect(), ips.into_iter().collect())
 }
 
 #[cfg(test)]

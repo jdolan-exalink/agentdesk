@@ -28,8 +28,10 @@ mod winsvc;
 mod tray_cleanup;
 #[cfg(unix)]
 mod unix_instance;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod install_ui;
+#[cfg(target_os = "linux")]
+mod linux_tray;
 
 use agentdesk_protocol::{
     AddressBookEntryDto, AiChatMessageDto, AiChatRequest, AiChatResponse,
@@ -73,6 +75,24 @@ use theme::{extract_resources, Palette, DARK, LIGHT};
 use tokio::sync::watch;
 use uuid::Uuid;
 use viewer::{ReconnectTarget, RemoteSession, ViewerEndedNotice, ViewerLaunch};
+
+/// El equipo destino es Linux (servidores del agente o un escritorio Linux): su terminal es bash.
+pub(crate) fn is_linux_os(os_name: &str, kind: &str) -> bool {
+    if kind.eq_ignore_ascii_case("server") {
+        return true;
+    }
+    let lo = os_name.to_ascii_lowercase();
+    if lo.contains("windows") || lo.contains("macos") || lo.contains("darwin") {
+        return false;
+    }
+    [
+        "linux", "ubuntu", "debian", "fedora", "cachyos", "arch", "omarchy", "mint", "pop",
+        "manjaro", "opensuse", "suse", "alpine", "rocky", "alma", "centos", "elementary",
+        "zorin", "endeavour", "garuda", "kali",
+    ]
+    .iter()
+    .any(|k| lo.contains(k))
+}
 
 fn startup_log(message: &str) {
     let log_dirs = [
@@ -3746,7 +3766,18 @@ impl Client {
         if cmd.is_empty() {
             return;
         }
-        let shell = self.rmm_shell.clone();
+        let target_linux = self
+            .devices
+            .iter()
+            .find(|d| d.id == did)
+            .is_some_and(|d| is_linux_os(&d.os_name, &d.kind));
+        let shell = if target_linux {
+            "bash".to_string()
+        } else if self.rmm_shell == "bash" {
+            "powershell".to_string()
+        } else {
+            self.rmm_shell.clone()
+        };
         let base = self.base_url(cx);
         let tok = auth.token.clone();
         self.rmm_cmd_output = format!("Ejecutando {cmd}…");
@@ -7223,6 +7254,15 @@ fn main() {
             winsvc::unix_ipc::run_service();
             return;
         }
+        #[cfg(target_os = "linux")]
+        {
+            if args.iter().any(|a| a == "--install") {
+                std::process::exit(winsvc::install::cli_install(&args));
+            }
+            if args.iter().any(|a| a == "--uninstall") {
+                std::process::exit(winsvc::install::cli_uninstall(&args));
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             if args.iter().any(|a| a == "--install-agent") {
@@ -7348,7 +7388,18 @@ fn main() {
                 KeyBinding::new("escape", shell::CloseOverlays, Some("AgentDeskClient")),
             ]);
             // Inicio con el sistema (`--minimized`): la ventana nace oculta y queda en la bandeja.
-            let start_hidden = cfg!(any(windows, target_os = "macos")) && std::env::args().any(|a| a == "--minimized");
+            let start_hidden = std::env::args().any(|a| a == "--minimized");
+
+            // Linux: bandeja StatusNotifierItem (ksni). Sin bandeja, cerrar la ventana sale.
+            #[cfg(target_os = "linux")]
+            let (linux_tray_rx, linux_tray_ready, linux_allow_quit) = {
+                use std::sync::{atomic::AtomicBool, Arc};
+                let (tx, rx) = std::sync::mpsc::channel::<linux_tray::TrayCommand>();
+                let ready = Arc::new(AtomicBool::new(false));
+                let allow_quit = Arc::new(AtomicBool::new(false));
+                linux_tray::spawn_linux_tray(build_client_tray_rgba(), tx, ready.clone(), allow_quit.clone());
+                (rx, ready, allow_quit)
+            };
 
             #[cfg(target_os = "macos")]
             let mac_tray_state = {
@@ -7474,7 +7525,27 @@ fn main() {
                             false
                         });
                     }
-                    #[cfg(not(any(windows, target_os = "macos")))]
+                    #[cfg(target_os = "linux")]
+                    {
+                        let allow_quit = linux_allow_quit.clone();
+                        let tray_ready = linux_tray_ready.clone();
+                        window.on_window_should_close(cx, move |window, cx| {
+                            if let Some(sb) = extract_saved_bounds(window) {
+                                let _ = weak_root.update(cx, |this, _| {
+                                    this.cfg.window_bounds = Some(sb);
+                                    let _ = this.cfg.save(&this.config_path);
+                                });
+                            }
+                            if allow_quit.load(std::sync::atomic::Ordering::Relaxed)
+                                || !tray_ready.load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                return true;
+                            }
+                            window.minimize_window();
+                            false
+                        });
+                    }
+                    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
                     window.on_window_should_close(cx, move |window, cx| {
                         if let Some(sb) = extract_saved_bounds(window) {
                             let _ = weak_root.update(cx, |this, _| {
@@ -7520,13 +7591,40 @@ fn main() {
                 .detach();
             }
 
-            #[cfg(all(unix, not(target_os = "macos")))]
+            #[cfg(target_os = "linux")]
             {
+                if start_hidden {
+                    // Si la bandeja no aparece, mostrar la ventana igual: nunca dejar el
+                    // cliente abierto e inaccesible.
+                    let ready = linux_tray_ready.clone();
+                    cx.spawn(async move |cx| {
+                        cx.background_executor().timer(Duration::from_secs(10)).await;
+                        if !ready.load(std::sync::atomic::Ordering::Relaxed) {
+                            let _ = cx.update(|cx| {
+                                let _ = main_handle.0.update(cx, |_, window, _| window.activate_window());
+                            });
+                        }
+                    })
+                    .detach();
+                }
+                let allow_quit = linux_allow_quit.clone();
                 cx.spawn(async move |cx| loop {
                     cx.background_executor().timer(Duration::from_millis(150)).await;
-                    if unix_instance::FOCUS_REQUESTED
-                        .swap(false, std::sync::atomic::Ordering::AcqRel)
-                    {
+                    let mut focus = unix_instance::FOCUS_REQUESTED
+                        .swap(false, std::sync::atomic::Ordering::AcqRel);
+                    let mut quit = false;
+                    while let Ok(cmd) = linux_tray_rx.try_recv() {
+                        match cmd {
+                            linux_tray::TrayCommand::Show => focus = true,
+                            linux_tray::TrayCommand::Quit => quit = true,
+                        }
+                    }
+                    if quit {
+                        allow_quit.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let _ = cx.update(|cx| cx.quit());
+                        break;
+                    }
+                    if focus {
                         let _ = cx.update(|cx| {
                             cx.activate(true);
                             let _ = main_handle.0.update(cx, |_, window, _| window.activate_window());

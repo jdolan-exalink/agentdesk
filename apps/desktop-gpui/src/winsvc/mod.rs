@@ -19,6 +19,9 @@ use uuid::Uuid;
 pub mod helper;
 #[cfg(windows)]
 pub mod install;
+#[cfg(target_os = "linux")]
+#[path = "linux_install.rs"]
+pub mod install;
 #[cfg(windows)]
 pub mod service;
 #[cfg(windows)]
@@ -61,7 +64,14 @@ pub fn install_dir() -> PathBuf {
 }
 
 pub fn installed_exe() -> PathBuf {
-    install_dir().join(INSTALLED_EXE_NAME)
+    #[cfg(target_os = "linux")]
+    {
+        install::installed_exe()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        install_dir().join(INSTALLED_EXE_NAME)
+    }
 }
 
 /// Carpeta de datos del servicio (identidad con ACL restringida).
@@ -295,5 +305,5 @@ pub fn service_installed_cached() -> bool {
 /// Instalar en este equipo (Ajustes y doble clic del setup). Se puede apagar con
 /// AGENTDESK_INSTALLER=0.
 pub fn installer_enabled() -> bool {
-    cfg!(windows) && !std::env::var("AGENTDESK_INSTALLER").is_ok_and(|v| v == "0")
+    cfg!(any(windows, target_os = "linux")) && !std::env::var("AGENTDESK_INSTALLER").is_ok_and(|v| v == "0")
 }

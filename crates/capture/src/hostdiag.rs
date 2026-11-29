@@ -11,6 +11,26 @@ pub fn log_dir_path() -> std::path::PathBuf {
 }
 
 fn log_path() -> std::path::PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::geteuid() } == 0 {
+            return std::path::PathBuf::from("/var/log/agentdesk/host-session.log");
+        }
+        if let Some(state_home) = std::env::var_os("XDG_STATE_HOME").filter(|s| !s.is_empty()) {
+            return std::path::PathBuf::from(state_home)
+                .join("agentdesk")
+                .join("logs")
+                .join("host-session.log");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return std::path::PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("agentdesk")
+                .join("logs")
+                .join("host-session.log");
+        }
+    }
     #[cfg(windows)]
     let base = std::env::var("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -186,7 +206,31 @@ pub fn host_environment() -> HostEnvironment {
 
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn host_environment() -> HostEnvironment {
-    HostEnvironment { thread_desktop: "Default".into(), input_desktop: Some("Default".into()), ..Default::default() }
+    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".into());
+    let pipewire = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|d| std::path::Path::new(&d).join("pipewire-0").exists())
+        .unwrap_or(false);
+    let uinput = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/uinput")
+        .is_ok();
+    let proto = match (wayland, x11) {
+        (true, _) => "Wayland",
+        (false, true) => "X11",
+        _ => "headless",
+    };
+    let desc = format!("{proto}/{desktop}/pw={pipewire}/uinput={uinput}");
+    let input = if wayland || x11 { Some(desc.clone()) } else { None };
+    HostEnvironment {
+        process_session: unsafe { libc::getuid() },
+        console_session: unsafe { libc::getuid() },
+        elevated: Some(unsafe { libc::geteuid() } == 0),
+        thread_desktop: desc,
+        input_desktop: input,
+        ..Default::default()
+    }
 }
 
 /// Seconds since the last keyboard or mouse input in this process's session.
@@ -217,6 +261,18 @@ pub fn user_idle_secs() -> Option<u64> {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::screensaver::ConnectionExt as _;
+        if let Ok((conn, screen_num)) = x11rb::rust_connection::RustConnection::connect(None) {
+            let root = conn.setup().roots[screen_num].root;
+            if let Some(reply) = conn
+                .screensaver_query_info(root)
+                .ok()
+                .and_then(|c| c.reply().ok())
+            {
+                return Some(u64::from(reply.ms_since_user_input / 1000));
+            }
+        }
         None
     }
 }

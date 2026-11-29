@@ -3467,4 +3467,8 @@ fn flash_window(window: &mut Window) {
 }
 
 #[cfg(not(windows))]
-fn flash_window(_window: &mut Window) {}
+fn flash_window(_window: &mut Window) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["AgentDesk", "Nuevo mensaje en la sesión remota"])
+        .spawn();
+}

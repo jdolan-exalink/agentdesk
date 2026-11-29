@@ -1096,7 +1096,195 @@ try {
             "windows_sessions": []
         })
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        use sysinfo::{Disks, System};
+        let mut sys = System::new_all();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        sys.refresh_cpu_all();
+        sys.refresh_memory();
+
+        let host = hostname::get()
+            .ok()
+            .and_then(|s| s.into_string().ok())
+            .unwrap_or_else(|| "linux".into());
+        let os_caption = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|raw| {
+                raw.lines()
+                    .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+                    .map(|v| v.trim().trim_matches('"').to_string())
+            })
+            .unwrap_or_else(|| "Linux".into());
+        let uptime_hours = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()))
+            .map(|sec| ((sec / 3600.0) * 10.0).round() / 10.0)
+            .unwrap_or(0.0);
+
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        let cpu_name = cpuinfo
+            .lines()
+            .find_map(|l| l.strip_prefix("model name"))
+            .and_then(|l| l.split_once(':'))
+            .map(|(_, v)| v.trim().to_string())
+            .unwrap_or_else(|| "CPU Linux".into());
+        let logical = sys.cpus().len();
+        let cores = sys.physical_core_count().unwrap_or(logical);
+        let cpu_pct = ((sys.global_cpu_usage() as f64) * 10.0).round() / 10.0;
+        let max_clock_mhz = sys.cpus().first().map(|c| c.frequency()).unwrap_or(0);
+
+        let total_gb = ((sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0)) * 100.0).round() / 100.0;
+        let used_gb = ((sys.used_memory() as f64 / (1024.0 * 1024.0 * 1024.0)) * 100.0).round() / 100.0;
+        let free_gb = (total_gb - used_gb).max(0.0);
+        let ram_pct = if total_gb > 0.0 {
+            ((used_gb / total_gb) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+
+        let disks_list = Disks::new_with_refreshed_list();
+        let mut seen_mounts = std::collections::HashSet::new();
+        let mut disks = Vec::new();
+        for d in disks_list.list() {
+            let mount = d.mount_point().to_string_lossy().into_owned();
+            if mount.starts_with("/boot") || mount.starts_with("/snap") || mount.starts_with("/var/") {
+                continue;
+            }
+            if !seen_mounts.insert(mount.clone()) {
+                continue;
+            }
+            let tot = ((d.total_space() as f64 / 1_000_000_000.0) * 10.0).round() / 10.0;
+            let free = ((d.available_space() as f64 / 1_000_000_000.0) * 10.0).round() / 10.0;
+            if tot <= 0.0 {
+                continue;
+            }
+            let used_pct = (((tot - free) / tot) * 1000.0).round() / 10.0;
+            let status = if used_pct >= 92.0 {
+                "critical"
+            } else if used_pct >= 80.0 {
+                "warn"
+            } else {
+                "healthy"
+            };
+            disks.push(json!({
+                "drive": mount,
+                "label": d.file_system().to_string_lossy(),
+                "total_gb": tot,
+                "free_gb": free,
+                "used_pct": used_pct,
+                "status": status,
+            }));
+        }
+
+        let gpu_load: Option<f64> = Command::new("nvidia-smi")
+            .args(["--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .next()
+                    .and_then(|l| l.trim().parse::<f64>().ok())
+            })
+            .or_else(|| {
+                (0..4).find_map(|i| {
+                    std::fs::read_to_string(format!("/sys/class/drm/card{i}/device/gpu_busy_percent"))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<f64>().ok())
+                })
+            });
+
+        let mut gpus = Vec::new();
+        if let Ok(out) = Command::new("lspci").output() {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if line.contains("VGA compatible controller")
+                        || line.contains("3D controller")
+                        || line.contains("Display controller")
+                    {
+                        let name = line
+                            .split_once(':')
+                            .and_then(|(_, r)| r.split_once(':'))
+                            .map(|(_, n)| n.trim().to_string())
+                            .unwrap_or_else(|| line.trim().to_string());
+                        gpus.push(json!({
+                            "name": name,
+                            "vram_gb": serde_json::Value::Null,
+                            "driver": "",
+                            "status": "OK",
+                            "load_pct": gpu_load,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let mut users = Vec::new();
+        if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+            for line in passwd.lines() {
+                let cols: Vec<&str> = line.split(':').collect();
+                if cols.len() >= 7 {
+                    if let Ok(uid) = cols[2].parse::<u32>() {
+                        let shell = cols[6];
+                        if uid >= 1000
+                            && uid < 65534
+                            && !shell.ends_with("nologin")
+                            && !shell.ends_with("false")
+                        {
+                            users.push(json!({
+                                "name": cols[0],
+                                "full_name": cols[4].split(',').next().unwrap_or(""),
+                                "enabled": true,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut sessions = Vec::new();
+        if let Ok(out) = Command::new("loginctl").args(["list-sessions", "--no-legend"]).output() {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let cols: Vec<&str> = line.split_whitespace().collect();
+                    if cols.len() >= 3 {
+                        sessions.push(json!({
+                            "id": cols[0],
+                            "username": cols[2],
+                            "session_name": cols.get(3).copied().unwrap_or(""),
+                            "state": "Active",
+                        }));
+                    }
+                }
+            }
+        }
+
+        json!({
+            "hostname": host,
+            "os_caption": os_caption,
+            "uptime_hours": uptime_hours,
+            "cpu": {
+                "name": cpu_name,
+                "cores": cores,
+                "logical_processors": logical,
+                "load_pct": cpu_pct,
+                "max_clock_mhz": max_clock_mhz,
+            },
+            "ram": {
+                "total_gb": total_gb,
+                "used_gb": used_gb,
+                "free_gb": free_gb,
+                "load_pct": ram_pct,
+            },
+            "disks": disks,
+            "gpus": gpus,
+            "windows_users": users,
+            "windows_sessions": sessions,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         json!({
             "hostname": "unknown",
@@ -1129,14 +1317,21 @@ pub fn trigger_reboot(delay_secs: u64) -> CommandExecResult {
         );
         execute_shell_command("sh", &script, 10)
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        let script = format!(
+            "nohup sh -c 'sleep {delay} && (systemctl reboot || reboot)' >/dev/null 2>&1 &"
+        );
+        execute_shell_command("bash", &script, 5)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = delay;
         CommandExecResult {
             ok: false,
             exit_code: -1,
             stdout: String::new(),
-            stderr: "reboot solo soportado en Windows y macOS".into(),
+            stderr: "reboot solo soportado en Windows, macOS y Linux".into(),
             duration_ms: 0,
         }
     }
@@ -1151,13 +1346,21 @@ pub fn lock_workstation() -> CommandExecResult {
     {
         execute_shell_command("sh", "pmset displaysleepnow", 10)
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        execute_shell_command(
+            "bash",
+            "loginctl lock-sessions || xdg-screensaver lock",
+            10,
+        )
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         CommandExecResult {
             ok: false,
             exit_code: -1,
             stdout: String::new(),
-            stderr: "lock solo soportado en Windows y macOS".into(),
+            stderr: "lock solo soportado en Windows, macOS y Linux".into(),
             duration_ms: 0,
         }
     }
@@ -1181,14 +1384,25 @@ pub fn sign_out_windows_user(session_id: Option<&str>) -> CommandExecResult {
             10,
         )
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        let cmd = match session_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        {
+            Some(id) => format!("loginctl terminate-session {id}"),
+            None => "loginctl terminate-user \"$USER\"".to_string(),
+        };
+        execute_shell_command("bash", &cmd, 10)
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = session_id;
         CommandExecResult {
             ok: false,
             exit_code: -1,
             stdout: String::new(),
-            stderr: "signout solo soportado en Windows y macOS".into(),
+            stderr: "signout solo soportado en Windows, macOS y Linux".into(),
             duration_ms: 0,
         }
     }
