@@ -1672,8 +1672,9 @@ pub struct AssistantPlan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AssistantRequest {
     pub message: String,
+    /// Turnos anteriores: (lo que pidió, lo que respondió el asistente).
     #[serde(default)]
-    pub history: Vec<AiChatMessageDto>,
+    pub history: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

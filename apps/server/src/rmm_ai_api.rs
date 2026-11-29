@@ -810,7 +810,7 @@ pub async fn list_device_alerts(
     let rows = sqlx::query(
         "SELECT a.id, a.fingerprint, a.severity, a.status, a.summary, a.current_value,
                 a.threshold, a.unit, a.occurrence_count, a.first_seen_at, a.last_seen_at,
-                a.acknowledged_at, a.resolved_at, u.display_name AS acknowledged_by
+                a.acknowledged_at, a.resolved_at, u.display_name AS acknowledged_by, a.remediation_script_id
          FROM device_alerts a
          LEFT JOIN users u ON u.id = a.acknowledged_by
          WHERE a.organization_id = $1 AND a.device_id = $2
@@ -841,6 +841,7 @@ pub async fn list_device_alerts(
                     "acknowledged_at": row.get::<Option<DateTime<Utc>>, _>("acknowledged_at"),
                     "resolved_at": row.get::<Option<DateTime<Utc>>, _>("resolved_at"),
                     "acknowledged_by": row.get::<Option<String>, _>("acknowledged_by"),
+                    "remediation_script_id": row.get::<Option<Uuid>, _>("remediation_script_id"),
                 })
             })
             .collect(),

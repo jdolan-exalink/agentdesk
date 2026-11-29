@@ -1,6 +1,7 @@
 pub mod agent_dist;
 pub mod api;
 pub mod auth;
+pub mod automation_ai;
 pub mod config;
 pub mod dist;
 pub mod insights;
@@ -129,6 +130,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/script-runs/{id}/cancel", post(scripts::cancel_run))
         .route("/api/v1/script-runs/{id}/retry", post(scripts::retry_run))
         .route("/api/v1/alerts/{id}/remediate", post(scripts::remediate_alert))
+        .route("/api/v1/automation/assistant", post(automation_ai::assistant))
+        .route("/api/v1/automation/brief", get(automation_ai::brief))
+        .route("/api/v1/automation/brief/summary", post(automation_ai::brief_summary))
         .route("/api/v1/ai/oauth/start", get(rmm_ai_api::ai_oauth_start))
         .route("/api/v1/ai/oauth/device/start", post(rmm_ai_api::ai_oauth_device_start))
         .route("/api/v1/ai/oauth/callback", get(rmm_ai_api::ai_oauth_callback))
