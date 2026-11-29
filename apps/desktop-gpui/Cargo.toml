@@ -37,7 +37,9 @@ alacritty_terminal = "0.26"
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 tray-icon.workspace = true
-windows.workspace = true
+# Instalador, servicio y ayudante de sesión (src/winsvc).
+windows = { workspace = true, features = ["Win32_System_Pipes", "Win32_System_Environment", "Win32_Security_Authorization"] }
+windows-service = "0.7"
 
 [build-dependencies]
 embed-resource = "3"

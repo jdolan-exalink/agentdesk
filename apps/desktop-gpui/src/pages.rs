@@ -1,5 +1,5 @@
 use crate::config::{
-    detect_lan_ip, fmt_elapsed, install_host_service_elevated, now_unix, set_windows_autostart,
+    detect_lan_ip, fmt_elapsed, now_unix, set_windows_autostart,
 };
 use crate::theme::{render_hardware_resources, Palette};
 use crate::{action_button, page_heading, subtle_button, workspace_panel, Client};
@@ -3802,34 +3802,7 @@ impl Client {
                             })))
                     },
                 ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .pt_2()
-                        .child(div().text_xs().font_semibold().child("Servicio Pre-Login (Session 0 — acceso con bloqueo/UAC)"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Input::new(&self.service_enroll_token_in).flex_1())
-                                .child(
-                                    action_button("Instalar AgentDeskHost", "inst-host-svc", p)
-                                        .id("inst-host-svc")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let tok = this.service_enroll_token_in.read(cx).value().to_string();
-                                            let srv = this.base_url(cx);
-                                            match install_host_service_elevated(&srv, &tok) {
-                                                Ok(m) => this.server_status = m,
-                                                Err(e) => this.server_status = format!("Error servicio: {e}"),
-                                            }
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                ),
+                .child(self.render_unattended_install(p, cx)),
             "network" => workspace_panel("Red y Servidor AgentDesk", p)
                 .child(div().text_xs().text_color(rgb(p.muted)).child("Dirección URL del servidor central (LAN, WAN o Localhost)."))
                 .child(Input::new(&self.server_url).w(px(460.)))

@@ -1527,7 +1527,7 @@ impl RemoteInputInjector {
             }
             return Some(format!(
                 "\u{26A0} Windows está bloqueando el mouse y el teclado remotos ({extra}). \
-                 Cerrala desde el equipo o ejecutá AgentDesk como administrador allí."
+                 Cerrala desde el equipo, o pedile al usuario que toque «Instalar en este equipo»                  (Ajustes de AgentDesk, pide permiso de administrador una vez): instalado,                  AgentDesk ve y acepta el UAC y las ventanas de administrador."
             ));
         }
         None

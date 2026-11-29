@@ -20,6 +20,9 @@ mod rmm_views;
 mod ui;
 mod updater;
 mod viewer;
+mod winsvc;
+#[cfg(windows)]
+mod install_ui;
 
 use agentdesk_protocol::{
     AddressBookEntryDto, AiChatMessageDto, AiChatRequest, AiChatResponse,
@@ -1112,6 +1115,10 @@ impl Client {
         if let Some(prev) = self.host_stop.take() {
             let _ = prev.send(true);
         }
+        if winsvc::ui_should_use_service() {
+            self.host_stop = Some(winsvc::start_service_poller(self.host_tx.clone()));
+            return;
+        }
         let srv = self.base_url(cx);
         let owner = {
             let t = self.cfg.owner_email.trim().to_string();
@@ -1473,6 +1480,21 @@ impl Client {
     }
 
     pub fn rotate_local_password(&mut self, cx: &mut Context<Self>) {
+        if winsvc::ui_should_use_service() {
+            let tx = self.host_tx.clone();
+            std::thread::spawn(move || match winsvc::pipe_call(&winsvc::PipeRequest::Rotate) {
+                Ok(st) if st.error.is_none() => {
+                    let _ = tx.send(HostEvent::PasswordRotated(st.password));
+                }
+                Ok(st) => {
+                    let _ = tx.send(HostEvent::Status(st.error.unwrap_or_default()));
+                }
+                Err(e) => {
+                    let _ = tx.send(HostEvent::Status(format!("El servicio no responde: {e}")));
+                }
+            });
+            return;
+        }
         let (Some(did), Some(tok)) = (self.local_device_id, self.local_device_token.clone()) else {
             self.local_access_status = "Esperando registro del equipo…".into();
             cx.notify();
@@ -1488,6 +1510,7 @@ impl Client {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        let via_service = winsvc::ui_should_use_service();
         let (Some(did), Some(tok)) = (self.local_device_id, self.local_device_token.clone()) else {
             self.connect_status = "El equipo todavía no está registrado".into();
             cx.notify();
@@ -1511,6 +1534,15 @@ impl Client {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    if via_service {
+                        let st = winsvc::pipe_call(&winsvc::PipeRequest::PersonalPassword {
+                            password: if set { Some(pw) } else { None },
+                        })?;
+                        return match st.error {
+                            Some(e) => Err(e),
+                            None => Ok(()),
+                        };
+                    }
                     reqwest::blocking::Client::new()
                         .post(format!("{base}/api/v1/clients/personal-password"))
                         .header("x-device-token", tok)
@@ -1521,6 +1553,7 @@ impl Client {
                         .send()
                         .map_err(|e| e.to_string())?
                         .error_for_status()
+                        .map(|_| ())
                         .map_err(|e| e.to_string())
                 })
                 .await;
@@ -6912,6 +6945,25 @@ fn restore_window_bounds(
 }
 
 fn main() {
+    // Instalador / servicio / ayudante de sesión: antes de todo lo demás (sin ventana ni mutex).
+    #[cfg(windows)]
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--service") {
+            winsvc::service::dispatch();
+            return;
+        }
+        if args.iter().any(|a| a == "--session-helper") {
+            winsvc::session_ui::run();
+            return;
+        }
+        if args.iter().any(|a| a == "--install") {
+            std::process::exit(winsvc::install::cli_install(&args));
+        }
+        if args.iter().any(|a| a == "--uninstall") {
+            std::process::exit(winsvc::install::cli_uninstall(&args));
+        }
+    }
     startup_log("process started");
     updater::after_update_startup();
     let previous_panic_hook = std::panic::take_hook();

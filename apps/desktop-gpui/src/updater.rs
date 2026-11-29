@@ -141,7 +141,7 @@ pub fn download_verified(base: &str, info: &UpdateInfo, progress: &AtomicU64) ->
     download_verified_to(&dir, base, info, progress)
 }
 
-fn download_verified_to(dir: &Path, base: &str, info: &UpdateInfo, progress: &AtomicU64) -> Result<PathBuf, String> {
+pub(crate) fn download_verified_to(dir: &Path, base: &str, info: &UpdateInfo, progress: &AtomicU64) -> Result<PathBuf, String> {
     let part = dir.join(format!("{}.download", info.filename));
     let done = dir.join(format!("agentdesk-desktop-v{}.new.exe", info.version));
 
@@ -221,7 +221,7 @@ pub fn install_and_relaunch(new_exe: &Path) -> Result<(), InstallError> {
 }
 
 /// Aparta `exe` como `exe.old` y pone `new_exe` en su lugar (o deshace).
-fn swap_in(exe: &Path, new_exe: &Path) -> Result<(), InstallError> {
+pub(crate) fn swap_in(exe: &Path, new_exe: &Path) -> Result<(), InstallError> {
     let old = old_exe_path(exe);
     let _ = std::fs::remove_file(&old);
     if let Err(e) = std::fs::rename(&exe, &old) {
@@ -395,6 +395,33 @@ impl Client {
     /// Solo se llama desde el botón "Actualizar y reiniciar" (consentimiento).
     pub fn start_update(&mut self, cx: &mut Context<Self>) {
         let Some(info) = self.updater.available().cloned() else { return };
+        // Instalado en Program Files: la UI no puede escribir ahí; lo actualiza el servicio
+        // (que verifica la firma y el SHA-256 por su cuenta) y después se reabre esta UI.
+        #[cfg(windows)]
+        if crate::winsvc::running_installed() && crate::winsvc::service_installed() {
+            self.updater.state = UpdateState::Installing(info.clone());
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { crate::winsvc::pipe_call(&crate::winsvc::PipeRequest::Update) })
+                    .await;
+                this.update(cx, |this, cx| {
+                    match res {
+                        Ok(st) if st.error.is_none() => {
+                            let _ = this.cfg.save(&this.config_path);
+                            crate::winsvc::install::launch_installed_and_exit();
+                        }
+                        Ok(st) => this.updater.state = UpdateState::Failed(st.error.unwrap_or_default()),
+                        Err(e) => this.updater.state = UpdateState::Failed(format!("el servicio no responde: {e}")),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
         let base = self.base_url(cx);
         let progress = self.updater.progress.clone();
         progress.store(0, Ordering::Relaxed);

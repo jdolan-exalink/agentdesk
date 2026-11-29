@@ -44,6 +44,10 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn desktop_identity_path() -> PathBuf {
+    // El servicio usa la identidad de la máquina (ProgramData): un solo ID por equipo.
+    if crate::winsvc::in_service() {
+        return crate::winsvc::service_identity_path();
+    }
     let base = std::env::var("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
@@ -321,8 +325,10 @@ pub fn start_embedded_host(
                                 let local_label = host_name.clone();
                                 let (rot_http, rot_server, rot_id, rot_tok) =
                                     (http.clone(), server.clone(), reg.device_id, reg.device_token.clone());
+                                let caller = technician_name.clone();
                                 tokio::spawn(async move {
-                                    let _ = run_incoming_host_session(
+                                    let _ = crate::winsvc::run_session(
+                                        caller,
                                         relay_url,
                                         allow_control,
                                         local_label,
@@ -550,7 +556,7 @@ struct PendingHostUpload {
     data: Vec<u8>,
 }
 
-async fn run_incoming_host_session(
+pub(crate) async fn run_incoming_host_session(
     relay_url: String,
     allow_control: bool,
     local_label: String,
