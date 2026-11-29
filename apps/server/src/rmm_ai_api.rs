@@ -271,7 +271,7 @@ pub async fn mfa_verify(
 // RMM Diagnostics & Remote Shell Terminal (RMM-01..03)
 // ---------------------------------------------------------------------------
 
-async fn load_rmm_alert_thresholds(
+pub(crate) async fn load_rmm_alert_thresholds(
     state: &AppState,
     organization_id: Uuid,
 ) -> Result<RmmAlertThresholds, ApiError> {
@@ -376,187 +376,15 @@ pub async fn update_rmm_alert_settings(
     Ok(Json(settings))
 }
 
-async fn sync_metric_alert(
-    state: &AppState,
-    organization_id: Uuid,
-    device_id: Uuid,
-    actor_id: Option<Uuid>,
-    fingerprint: &str,
-    label: &str,
-    current_value: f64,
-    warning_threshold: f64,
-    critical_threshold: f64,
-    high_is_bad: bool,
-) -> Result<(), ApiError> {
-    let breached = if high_is_bad {
-        current_value >= warning_threshold
-    } else {
-        current_value <= warning_threshold
-    };
-
-    if !breached {
-        let resolved = sqlx::query(
-            "UPDATE device_alerts SET status = 'resolved', resolved_at = now(), updated_at = now()
-             WHERE organization_id = $1 AND device_id = $2 AND fingerprint = $3
-               AND status IN ('open', 'acknowledged')
-             RETURNING id",
-        )
-        .bind(organization_id)
-        .bind(device_id)
-        .bind(fingerprint)
-        .fetch_optional(&state.pool)
-        .await?;
-        if let Some(row) = resolved {
-            let alert_id: Uuid = row.get("id");
-            record_audit(
-                &state.pool,
-                Some(organization_id),
-                actor_id,
-                if actor_id.is_some() { "user" } else { "system" },
-                "rmm.alert_resolved",
-                "device_alert",
-                &alert_id.to_string(),
-                "success",
-                json!({ "device_id": device_id, "fingerprint": fingerprint }),
-            )
-            .await;
-            state.emit_event(
-                "device.alert_resolved",
-                organization_id,
-                alert_id.to_string(),
-                format!("Alerta de {label} resuelta en el equipo {device_id}"),
-            );
-        }
-        return Ok(());
-    }
-
-    let critical = if high_is_bad {
-        current_value >= critical_threshold
-    } else {
-        current_value <= critical_threshold
-    };
-    let severity = if critical { "critical" } else { "warning" };
-    let threshold = if critical {
-        critical_threshold
-    } else {
-        warning_threshold
-    };
-    let comparison = if high_is_bad {
-        "supera"
-    } else {
-        "está por debajo de"
-    };
-    let summary =
-        format!("{label} {comparison} el umbral: {current_value:.1}% (umbral {threshold:.0}%)");
-    let row = sqlx::query(
-        "INSERT INTO device_alerts (
-             id, organization_id, device_id, fingerprint, severity, status, summary,
-             current_value, threshold, unit
-         ) VALUES ($1, $2, $3, $4, $5, 'open', $6, $7, $8, '%')
-         ON CONFLICT (device_id, fingerprint) WHERE status IN ('open', 'acknowledged')
-         DO UPDATE SET severity = EXCLUDED.severity, summary = EXCLUDED.summary,
-             current_value = EXCLUDED.current_value, threshold = EXCLUDED.threshold,
-             last_seen_at = now(), occurrence_count = device_alerts.occurrence_count + 1,
-             updated_at = now()
-         RETURNING id, (xmax = 0) AS inserted",
-    )
-    .bind(Uuid::new_v4())
-    .bind(organization_id)
-    .bind(device_id)
-    .bind(fingerprint)
-    .bind(severity)
-    .bind(&summary)
-    .bind(current_value)
-    .bind(threshold)
-    .fetch_one(&state.pool)
-    .await?;
-    let alert_id: Uuid = row.get("id");
-    let inserted: bool = row.get("inserted");
-    if inserted {
-        record_audit(
-            &state.pool,
-            Some(organization_id),
-            actor_id,
-            if actor_id.is_some() { "user" } else { "system" },
-            "rmm.alert_opened",
-            "device_alert",
-            &alert_id.to_string(),
-            "success",
-            json!({ "device_id": device_id, "fingerprint": fingerprint, "severity": severity }),
-        )
-        .await;
-        state.emit_event(
-            "device.alert_opened",
-            organization_id,
-            alert_id.to_string(),
-            format!("Alerta {severity}: {summary}"),
-        );
-    }
-    Ok(())
-}
-
 async fn evaluate_metric_alerts(
     state: &AppState,
     organization_id: Uuid,
     device_id: Uuid,
-    actor_id: Option<Uuid>,
+    _actor_id: Option<Uuid>,
     metrics: &serde_json::Value,
 ) -> Result<(), ApiError> {
-    let thresholds = load_rmm_alert_thresholds(state, organization_id).await?;
-    if let Some(cpu) = metrics.get("cpu_load_pct").and_then(|value| value.as_f64()) {
-        sync_metric_alert(
-            state,
-            organization_id,
-            device_id,
-            actor_id,
-            "cpu_high",
-            "Uso de CPU",
-            cpu.clamp(0.0, 100.0),
-            thresholds.cpu_warning_pct,
-            thresholds.cpu_critical_pct,
-            true,
-        )
-        .await?;
-    }
-    if let (Some(used), Some(total)) = (
-        metrics.get("ram_used_mb").and_then(|value| value.as_f64()),
-        metrics.get("ram_total_mb").and_then(|value| value.as_f64()),
-    ) {
-        if total > 0.0 {
-            sync_metric_alert(
-                state,
-                organization_id,
-                device_id,
-                actor_id,
-                "ram_high",
-                "Uso de RAM",
-                (used * 100.0 / total).clamp(0.0, 100.0),
-                thresholds.ram_warning_pct,
-                thresholds.ram_critical_pct,
-                true,
-            )
-            .await?;
-        }
-    }
-    if let Some(free) = metrics
-        .get("c_drive_free_pct")
-        .and_then(|value| value.as_f64())
-    {
-        sync_metric_alert(
-            state,
-            organization_id,
-            device_id,
-            actor_id,
-            "disk_c_low",
-            "Espacio libre en disco C",
-            free.clamp(0.0, 100.0),
-            thresholds.disk_free_warning_pct,
-            thresholds.disk_free_critical_pct,
-            false,
-        )
-        .await?;
-    }
-    Ok(())
+    crate::preventive::record_sample(state, organization_id, device_id, metrics).await?;
+    crate::preventive::evaluate_sample_rules(state, organization_id, device_id).await
 }
 
 /// Poll metrics from connected agents on a bounded schedule so trend history and
@@ -564,9 +392,18 @@ async fn evaluate_metric_alerts(
 pub fn spawn_metrics_collector(state: AppState, interval: Duration) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-        let concurrency = Arc::new(tokio::sync::Semaphore::new(8));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let concurrency = Arc::new(tokio::sync::Semaphore::new(16));
+        let ticks_per_15m = (900 / interval.as_secs().max(1)).max(1);
+        let ticks_per_5m = (300 / interval.as_secs().max(1)).max(1);
+        let ticks_per_hour = (3600 / interval.as_secs().max(1)).max(1);
+        let mut tick: u64 = 0;
         loop {
             ticker.tick().await;
+            tick += 1;
+            if tick % ticks_per_hour == 0 {
+                crate::preventive::prune_samples(&state).await;
+            }
             let device_ids: Vec<Uuid> = state.active_agents.read().await.keys().copied().collect();
             if device_ids.is_empty() {
                 continue;
@@ -583,17 +420,20 @@ pub fn spawn_metrics_collector(state: AppState, interval: Duration) {
                     let Ok(_permit) = concurrency.acquire_owned().await else {
                         return;
                     };
-                    let organization_id: Option<Uuid> = sqlx::query_scalar(
-                        "SELECT organization_id FROM devices WHERE id = $1 AND status = 'online'",
+                    let row: Option<(Uuid, String)> = sqlx::query_as(
+                        "SELECT organization_id, agent_version FROM devices WHERE id = $1 AND status = 'online'",
                     )
                     .bind(device_id)
                     .fetch_optional(&state.pool)
                     .await
                     .ok()
                     .flatten();
-                    let Some(organization_id) = organization_id else {
+                    let Some((organization_id, agent_version)) = row else {
                         return;
                     };
+                    // Agentes 0.2.6+: muestra nativa barata cada minuto; los viejos, "metrics" (PowerShell).
+                    let modern = crate::preventive::agent_supports_preventive(&agent_version);
+                    let kind = if modern { "live" } else { "metrics" };
                     let result = dispatch_agent_rpc(
                         &state,
                         organization_id,
@@ -601,7 +441,7 @@ pub fn spawn_metrics_collector(state: AppState, interval: Duration) {
                         20,
                         |request_id| ServerToAgentMessage::RunDiagnostic {
                             request_id,
-                            kind: "metrics".to_string(),
+                            kind: kind.to_string(),
                         },
                     )
                     .await;
@@ -614,17 +454,19 @@ pub fn spawn_metrics_collector(state: AppState, interval: Duration) {
                         return;
                     }
                     let payload = value.get("data").cloned().unwrap_or_else(|| value.clone());
-                    if let Err(error) = sqlx::query(
-                        "INSERT INTO device_telemetry (organization_id, device_id, kind, payload) VALUES ($1, $2, 'metrics', $3)",
-                    )
-                    .bind(organization_id)
-                    .bind(device_id)
-                    .bind(&payload)
-                    .execute(&state.pool)
-                    .await
-                    {
-                        tracing::warn!(%error, %device_id, "failed to persist scheduled metrics sample");
-                        return;
+                    // El historial de diagnósticos guarda una muestra cada 5 minutos.
+                    if tick % ticks_per_5m == 0 {
+                        if let Err(error) = sqlx::query(
+                            "INSERT INTO device_telemetry (organization_id, device_id, kind, payload) VALUES ($1, $2, 'metrics', $3)",
+                        )
+                        .bind(organization_id)
+                        .bind(device_id)
+                        .bind(&payload)
+                        .execute(&state.pool)
+                        .await
+                        {
+                            tracing::warn!(%error, %device_id, "failed to persist scheduled metrics sample");
+                        }
                     }
                     if let Err(error) = evaluate_metric_alerts(
                         &state,
@@ -636,6 +478,15 @@ pub fn spawn_metrics_collector(state: AppState, interval: Duration) {
                     .await
                     {
                         tracing::warn!(error = %error.message, %device_id, "failed to evaluate scheduled metric alerts");
+                    }
+                    // Señales preventivas cada 15 minutos, repartidas entre los equipos.
+                    let slot = (device_id.as_u128() % ticks_per_15m as u128) as u64;
+                    if modern && (tick % ticks_per_15m == slot || tick == 1) {
+                        // Aparte: el PowerShell tarda y no debe frenar el muestreo del minuto.
+                        let state = state.clone();
+                        tokio::spawn(async move {
+                            crate::preventive::collect_preventive(&state, organization_id, device_id).await;
+                        });
                     }
                 });
             }
@@ -738,7 +589,12 @@ pub async fn run_device_diagnostic(
     {
         tracing::warn!(%error, %device_id, "failed to persist device telemetry sample");
     }
-    if kind.eq_ignore_ascii_case("metrics") {
+    if kind == "preventive" {
+        if let Err(error) = crate::preventive::apply_preventive_report(&state, auth.user.organization_id, device_id, &payload).await {
+            tracing::warn!(error = %error.message, %device_id, "failed to apply preventive report");
+        }
+    }
+    if kind.eq_ignore_ascii_case("metrics") || kind == "live" {
         if let Err(error) = evaluate_metric_alerts(
             &state,
             auth.user.organization_id,

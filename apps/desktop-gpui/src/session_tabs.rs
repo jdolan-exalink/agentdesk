@@ -108,7 +108,8 @@ impl SessionTabs {
         self.tabs.iter().position(|t| match t {
             Tab::Remote(r) => {
                 let s = r.read(cx);
-                s.is_active() && pred(s)
+                // Una pestaña congelada no cuenta: la reemplaza la conexión nueva.
+                s.is_active() && !s.is_stale() && pred(s)
             }
             _ => false,
         })
@@ -130,9 +131,33 @@ impl SessionTabs {
             if let Tab::Remote(r) = t {
                 let dead = {
                     let s = r.read(cx);
-                    !s.is_active() && !s.is_closed() && pred(s)
+                    !s.is_closed() && (!s.is_active() || s.is_stale()) && pred(s)
                 };
                 if dead {
+                    r.update(cx, |s, _| s.finish_session(false));
+                }
+            }
+        }
+    }
+
+    /// Cierra las demás pestañas remotas del mismo equipo que `keep` (una sola por equipo:
+    /// si dos conexiones se cruzaron, gana la más nueva).
+    pub fn drop_other_remote(
+        &mut self,
+        keep: EntityId,
+        cx: &mut Context<Self>,
+        pred: &dyn Fn(&RemoteSession) -> bool,
+    ) {
+        for t in &self.tabs {
+            if let Tab::Remote(r) = t {
+                if r.entity_id() == keep {
+                    continue;
+                }
+                let dup = {
+                    let s = r.read(cx);
+                    !s.is_closed() && pred(s)
+                };
+                if dup {
                     r.update(cx, |s, _| s.finish_session(false));
                 }
             }

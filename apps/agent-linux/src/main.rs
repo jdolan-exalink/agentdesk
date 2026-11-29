@@ -276,6 +276,8 @@ fn run_diagnostic(kind: &str) -> serde_json::Value {
         "services" => agentdesk_rmm::collect_services(),
         "events" | "logs" => agentdesk_rmm::collect_logs(),
         "health" => agentdesk_rmm::collect_health(),
+        "live" => agentdesk_rmm::collect_live(),
+        "preventive" => agentdesk_rmm::collect_preventive(),
         "resources" => agentdesk_rmm::collect_hardware_resources(),
         _ => serde_json::json!({
             "inventory": agentdesk_rmm::collect_inventory(),

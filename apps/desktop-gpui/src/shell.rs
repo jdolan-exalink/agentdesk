@@ -139,7 +139,13 @@ impl Client {
                 self.load_calendar_docs(cx);
                 self.load_scripts(cx);
             }
-            Page::Reports if self.auth.is_some() => self.load_audit(cx),
+            Page::Reports if self.auth.is_some() => {
+                self.load_audit(cx);
+                self.load_alert_feed(cx);
+                if self.report_device.is_some() {
+                    self.load_device_report(cx);
+                }
+            }
             Page::UsersMfa if self.auth.is_some() => self.load_users(cx),
             Page::Agenda if self.auth.is_some() => self.load_agenda_groups(cx),
             _ => {}
@@ -333,7 +339,7 @@ impl Client {
     pub fn render_topbar(&mut self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
         let show_notif = self.show_notifications;
-        let has_unread = !self.device_alerts.is_empty()
+        let has_unread = self.has_active_alerts()
             || self.tickets.iter().any(|t| t.status != "resolved" && t.status != "closed");
         let tabs = self.render_page_tabs(cx);
         let update_badge = self.render_update_badge(cx);
@@ -431,6 +437,7 @@ impl Client {
                         this.show_notifications = !this.show_notifications;
                         if this.show_notifications {
                             this.show_ai = false;
+                            this.load_alert_feed(cx);
                         }
                         cx.notify();
                     })),

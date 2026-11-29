@@ -522,6 +522,8 @@ fn run_local_diagnostic(
         "events" => (true, agentdesk_rmm::collect_recent_events(), None, None),
         "logs" => (true, agentdesk_rmm::collect_logs(), None, None),
         "health" => (true, agentdesk_rmm::collect_health(), None, None),
+        "live" => (true, agentdesk_rmm::collect_live(), None, None),
+        "preventive" => (true, agentdesk_rmm::collect_preventive(), None, None),
         "screenshot" => {
             let mut cap = WindowsCapturer::new();
             match cap

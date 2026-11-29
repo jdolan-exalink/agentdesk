@@ -3447,44 +3447,6 @@ impl Client {
         root.child(cal_panel).child(doc_panel)
     }
 
-    pub fn render_reports(&mut self, cx: &mut Context<Self>) -> Div {
-        let p = self.palette();
-        let root = div().flex().flex_col().gap_4().child(page_heading(
-            "Informes y Auditoría",
-            "Exportación CSV de sesiones y registro append-only.",
-            p,
-        ));
-        if self.auth.is_none() {
-            return root.child(self.auth_required_panel("Informes", p, cx));
-        }
-        let exp = workspace_panel("Exportar reportes", p)
-            .child(
-                action_button("Descargar sesiones.csv", "export-csv", p)
-                    .id("export-csv")
-                    .on_click(cx.listener(|this, _, _, cx| this.export_sessions_csv(cx))),
-            )
-            .when(!self.report_status.is_empty(), |this| {
-                this.child(div().text_xs().text_color(rgb(p.accent)).child(self.report_status.clone()))
-            });
-
-        let mut aud = workspace_panel("Eventos de auditoría recientes", p);
-        for e in self.audit.iter().take(40) {
-            aud = aud.child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(p.muted))
-                    .child(format!(
-                        "{} · {} · {} ({})",
-                        e.occurred_at.format("%Y-%m-%d %H:%M:%S"),
-                        e.action,
-                        e.resource_type,
-                        e.outcome
-                    )),
-            );
-        }
-        root.child(exp).child(aud)
-    }
-
     pub fn render_users_mfa(&mut self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
         let mut root = div().flex().flex_col().gap_4().child(page_heading(
