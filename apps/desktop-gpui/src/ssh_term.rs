@@ -980,7 +980,12 @@ impl Render for SshTerm {
             .id("ssh-term")
             .track_focus(&self.focus)
             .key_context("SshTerminal")
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                // Solo cuando el foco está en la terminal (no en el copiloto u otro campo).
+                if this.focus.is_focused(window) {
+                    this.on_key(ev, cx);
+                }
+            }))
             .relative()
             .size_full()
             .flex()
