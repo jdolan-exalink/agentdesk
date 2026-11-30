@@ -766,6 +766,7 @@ pub struct Client {
 impl Client {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (cfg, config_path) = DesktopConfig::load();
+        crate::updater::set_want_beta(cfg.beta_updates);
         let dark = cfg.is_dark();
         apply_theme(cx, if dark { ThemeMode::Dark } else { ThemeMode::Light });
 
@@ -6637,6 +6638,21 @@ impl Client {
                                         this.open_edit_group_modal(gid, window, cx);
                                     }),
                                 ))
+                        })
+                        .when(self.is_admin(), |this| {
+                            let beta = self.group_in_beta(gid);
+                            this.child(
+                                item(
+                                    "gctx-beta",
+                                    IconName::FlaskConical,
+                                    if beta { "Volver al canal estable" } else { "Recibir versiones beta" },
+                                    false,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.grp_ctx_menu = None;
+                                    this.set_update_channel("groups", gid, !beta, cx);
+                                })),
+                            )
                         })
                         .when(!can_write, |this| {
                             this.child(item("gctx-inspect", IconName::Eye, "Ver detalles", false).on_click(

@@ -90,6 +90,9 @@ pub struct DesktopConfig {
     /// Conexiones SSH directas (sin agente: este equipo se conecta a host:puerto).
     #[serde(default)]
     pub direct_ssh: Vec<DirectSsh>,
+    /// Tilde «Recibir versiones beta»: este equipo baja las betas además de las estables.
+    #[serde(default)]
+    pub beta_updates: bool,
 }
 
 /// Cómo se abre la terminal SSH de un servidor (se elige en Propiedades).
@@ -148,6 +151,7 @@ impl Default for DesktopConfig {
             last_local_device_id: None,
             ssh_open_mode: Default::default(),
             direct_ssh: Vec::new(),
+            beta_updates: false,
         }
     }
 }

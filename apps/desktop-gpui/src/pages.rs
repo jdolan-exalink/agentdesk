@@ -3726,7 +3726,8 @@ impl Client {
                     "Identificador para recibir soporte.",
                     div().child(div().text_sm().font_semibold().child(self.local_connection_id.clone())),
                 )))
-                .child(self.render_update_panel(cx)),
+                .child(self.render_update_panel(cx))
+                .children(self.render_releases_panel(cx)),
             "auth" => {
                 let mut mfa_panel = workspace_panel("Autenticación y MFA TOTP", p)
                     .child(
@@ -3831,6 +3832,29 @@ impl Client {
                                 }
                                 cx.notify();
                             })))
+                    },
+                ))
+                .child(row_item(
+                    IconName::FlaskConical,
+                    "Recibir versiones beta",
+                    "Para probar antes que el resto. Destildado: solo versiones estables.",
+                    {
+                        let on = self.cfg.beta_updates;
+                        div().child(div()
+                            .id("toggle-beta-updates")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(30.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(rgb(if on { p.accent } else { p.line2 }))
+                            .bg(rgb(if on { p.accent } else { p.raised }))
+                            .text_color(rgb(0xFFFFFF))
+                            .when(on, |d| d.child(Icon::new(IconName::Check).size(px(18.))))
+                            .tooltip(crate::ui::tip(if on { "Canal beta" } else { "Canal estable" }))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_beta_updates(cx))))
                     },
                 ))
                 .when(crate::winsvc::installer_enabled(), |d| {
