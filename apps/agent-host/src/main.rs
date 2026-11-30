@@ -454,6 +454,8 @@ async fn run_agent(
             (srv, DeviceIdentity::generate(), None)
         }
     };
+    // SEC-01: cada túnel E2EE firma su clave Noise con la identidad registrada.
+    agentdesk_transport::set_local_identity(identity.clone());
 
     let effective_fps = cli
         .fps

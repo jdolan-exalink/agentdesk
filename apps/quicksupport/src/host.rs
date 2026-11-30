@@ -174,6 +174,8 @@ pub fn start_embedded_host(
                 return;
             }
         };
+        // SEC-01: cada túnel E2EE firma su clave Noise con esta identidad.
+        agentdesk_transport::set_local_identity(identity.clone());
 
         let host_name = hostname::get()
             .ok()

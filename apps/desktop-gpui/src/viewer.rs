@@ -376,6 +376,12 @@ impl RemoteSession {
             }
         });
 
+        let peer_check = (
+            launch.session_id,
+            launch.server_url.clone(),
+            launch.target.clone(),
+            launch.label.clone(),
+        );
         let connect_started = Instant::now();
         runtime().spawn(async move {
             let stage = |txt: &str| {
@@ -401,6 +407,27 @@ impl RemoteSession {
                     return;
                 }
             };
+            // SEC-01: el host tiene que probar la identidad que el servidor y esta PC conocen.
+            {
+                let (sid, server_url, target, label) = &peer_check;
+                match crate::peer_trust::verify(*sid, server_url, target.as_ref(), label, tunnel.peer_identity()) {
+                    Ok(agentdesk_transport::trust::PeerCheck::Verified { fingerprint, newly_pinned }) => {
+                        agentdesk_protocol::telemetry::tlog(
+                            "viewer",
+                            format!("peer identity verified ({fingerprint}){}", if newly_pinned { ", pinned" } else { "" }),
+                        );
+                    }
+                    Ok(agentdesk_transport::trust::PeerCheck::Unverified) => {
+                        agentdesk_protocol::telemetry::tlog("viewer", "peer identity NOT verified (old host version)");
+                    }
+                    Err(msg) => {
+                        agentdesk_protocol::telemetry::tlog("viewer", format!("peer identity REJECTED: {msg}"));
+                        let _ = tunnel.close().await;
+                        let _ = ev_tx.send(TunnelEvent::Ended(msg));
+                        return;
+                    }
+                }
+            }
             stage("túnel cifrado listo, esperando la primera imagen");
             let audio_player = AudioPlayer::new();
             // Voz: la del usuario remoto suena aparte del audio del equipo; el micrófono propio

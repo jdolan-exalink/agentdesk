@@ -30,6 +30,59 @@ pub enum IdentityError {
     Json(#[from] serde_json::Error),
     #[error("invalid framing")]
     InvalidFrame,
+    #[error("peer identity: {0}")]
+    PeerIdentity(String),
+}
+
+/// Prefijo de la prueba de identidad que viaja dentro del handshake Noise.
+const PEER_PROOF_MAGIC: &[u8; 4] = b"ADI1";
+/// Contexto firmado junto con la clave estática Noise (separa este uso de la clave Ed25519
+/// de cualquier otra firma que haga el equipo: registro, tareas, releases).
+const PEER_PROOF_CONTEXT: &[u8] = b"agentdesk-noise-static-key:v1:";
+const PEER_PROOF_LEN: usize = 4 + 32 + 64;
+
+fn peer_proof_message(noise_static_pub: &[u8]) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(PEER_PROOF_CONTEXT.len() + noise_static_pub.len());
+    msg.extend_from_slice(PEER_PROOF_CONTEXT);
+    msg.extend_from_slice(noise_static_pub);
+    msg
+}
+
+/// Verifica la prueba de identidad que mandó el otro extremo en el handshake.
+///
+/// - Payload vacío: el otro extremo es una versión vieja que no manda identidad → `Ok(None)`.
+/// - Payload con prueba válida → `Ok(Some(clave pública Ed25519 en hex))`.
+/// - Cualquier otra cosa (firma mala, formato raro) → error: nunca se acepta en silencio.
+pub fn verify_noise_peer_proof(
+    payload: &[u8],
+    remote_noise_static: &[u8],
+) -> Result<Option<String>, IdentityError> {
+    if payload.is_empty() {
+        return Ok(None);
+    }
+    if payload.len() != PEER_PROOF_LEN || &payload[..4] != PEER_PROOF_MAGIC {
+        return Err(IdentityError::PeerIdentity("prueba de identidad con formato inválido".into()));
+    }
+    if remote_noise_static.len() != 32 {
+        return Err(IdentityError::PeerIdentity("el otro extremo no presentó clave estática".into()));
+    }
+    let pk_hex = hex::encode(&payload[4..36]);
+    let ok = DeviceIdentity::verify_hex(&pk_hex, &peer_proof_message(remote_noise_static), &payload[36..])?;
+    if !ok {
+        return Err(IdentityError::PeerIdentity("la firma de identidad del otro extremo no es válida".into()));
+    }
+    Ok(Some(pk_hex))
+}
+
+/// Huella corta y legible de una clave pública Ed25519 (hex): `AB12 CD34 EF56 7890`.
+pub fn identity_fingerprint(pubkey_hex: &str) -> String {
+    let digest = Sha256::digest(pubkey_hex.trim().to_ascii_lowercase().as_bytes());
+    let hex = hex::encode(&digest[..8]).to_uppercase();
+    hex.as_bytes()
+        .chunks(4)
+        .map(|c| std::str::from_utf8(c).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn generate_high_entropy_token() -> String {
@@ -96,6 +149,16 @@ impl DeviceIdentity {
 
     pub fn sign(&self, message: &[u8]) -> Vec<u8> {
         self.signing_key.sign(message).to_bytes().to_vec()
+    }
+
+    /// Prueba de identidad para el handshake Noise: firma la clave estática Noise de esta
+    /// sesión con la identidad Ed25519 del equipo (la misma que conoce el servidor).
+    pub fn noise_peer_proof(&self, noise_static_pub: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(PEER_PROOF_LEN);
+        out.extend_from_slice(PEER_PROOF_MAGIC);
+        out.extend_from_slice(&self.signing_key.verifying_key().to_bytes());
+        out.extend_from_slice(&self.sign(&peer_proof_message(noise_static_pub)));
+        out
     }
 
     pub fn verify_hex(
@@ -387,6 +450,7 @@ fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, IdentityError> {
 
 pub struct NoiseHandshake {
     state: snow::HandshakeState,
+    local_static_pub: Vec<u8>,
 }
 
 impl NoiseHandshake {
@@ -394,14 +458,24 @@ impl NoiseHandshake {
         let builder = snow::Builder::new(NOISE_PATTERN.parse()?);
         let kp = builder.generate_keypair()?;
         let state = builder.local_private_key(&kp.private).build_initiator()?;
-        Ok(Self { state })
+        Ok(Self { state, local_static_pub: kp.public })
     }
 
     pub fn new_responder() -> Result<Self, IdentityError> {
         let builder = snow::Builder::new(NOISE_PATTERN.parse()?);
         let kp = builder.generate_keypair()?;
         let state = builder.local_private_key(&kp.private).build_responder()?;
-        Ok(Self { state })
+        Ok(Self { state, local_static_pub: kp.public })
+    }
+
+    /// Clave estática Noise (X25519) de este extremo para esta sesión.
+    pub fn local_static_public(&self) -> &[u8] {
+        &self.local_static_pub
+    }
+
+    /// Clave estática Noise del otro extremo (disponible después de leer su `s`).
+    pub fn remote_static(&self) -> Option<Vec<u8>> {
+        self.state.get_remote_static().map(|k| k.to_vec())
     }
 
     pub fn write_message(&mut self, payload: &[u8]) -> Result<Vec<u8>, IdentityError> {
@@ -543,6 +617,62 @@ mod tests {
         let last = cipher.len() - 1;
         cipher[last] ^= 0xFF;
         assert!(rx.decrypt(&cipher).is_err());
+    }
+
+    fn run_handshake(
+        init_id: Option<&DeviceIdentity>,
+        resp_id: Option<&DeviceIdentity>,
+    ) -> (Result<Option<String>, IdentityError>, Result<Option<String>, IdentityError>) {
+        let mut init = NoiseHandshake::new_initiator().unwrap();
+        let mut resp = NoiseHandshake::new_responder().unwrap();
+        let m1 = init.write_message(&[]).unwrap();
+        resp.read_message(&m1).unwrap();
+        let p2 = resp_id.map(|i| i.noise_peer_proof(resp.local_static_public())).unwrap_or_default();
+        let m2 = resp.write_message(&p2).unwrap();
+        let got2 = init.read_message(&m2).unwrap();
+        let seen_by_init = verify_noise_peer_proof(&got2, &init.remote_static().unwrap());
+        let p3 = init_id.map(|i| i.noise_peer_proof(init.local_static_public())).unwrap_or_default();
+        let m3 = init.write_message(&p3).unwrap();
+        let got3 = resp.read_message(&m3).unwrap();
+        let seen_by_resp = verify_noise_peer_proof(&got3, &resp.remote_static().unwrap());
+        (seen_by_init, seen_by_resp)
+    }
+
+    #[test]
+    fn noise_peer_identity_is_proven_both_ways() {
+        let host = DeviceIdentity::generate();
+        let viewer = DeviceIdentity::generate();
+        let (a, b) = run_handshake(Some(&viewer), Some(&host));
+        assert_eq!(a.unwrap(), Some(host.public_key_hex()));
+        assert_eq!(b.unwrap(), Some(viewer.public_key_hex()));
+    }
+
+    #[test]
+    fn noise_peer_without_identity_is_reported_as_none() {
+        let (a, b) = run_handshake(None, None);
+        assert_eq!(a.unwrap(), None);
+        assert_eq!(b.unwrap(), None);
+    }
+
+    #[test]
+    fn noise_proof_for_another_static_key_is_rejected() {
+        // Un intermediario que reenvía la prueba de otra sesión (firmada sobre otra clave
+        // estática Noise) no puede hacerse pasar por el equipo.
+        let host = DeviceIdentity::generate();
+        let other = NoiseHandshake::new_responder().unwrap();
+        let stolen = host.noise_peer_proof(other.local_static_public());
+        let mine = NoiseHandshake::new_responder().unwrap();
+        assert!(verify_noise_peer_proof(&stolen, mine.local_static_public()).is_err());
+        assert!(verify_noise_peer_proof(&stolen, other.local_static_public()).is_ok());
+        // Basura en el payload tampoco pasa.
+        assert!(verify_noise_peer_proof(b"hola", mine.local_static_public()).is_err());
+    }
+
+    #[test]
+    fn fingerprint_is_short_and_stable() {
+        let fp = identity_fingerprint("AB".repeat(32).as_str());
+        assert_eq!(fp, identity_fingerprint(&"ab".repeat(32)));
+        assert_eq!(fp.len(), 19);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 pub mod fs;
 pub mod p2p;
+pub mod trust;
 pub mod wol;
 
 pub use p2p::{
@@ -11,7 +12,9 @@ pub use wol::{
     send_wol_magic_packets,
 };
 
-use agentdesk_identity::{IdentityError, NoiseChannel, NoiseHandshake};
+use agentdesk_identity::{
+    verify_noise_peer_proof, DeviceIdentity, IdentityError, NoiseChannel, NoiseHandshake,
+};
 use agentdesk_protocol::{ControlMessage, DataPacket, FileDropTarget, ProtocolError};
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
@@ -23,6 +26,25 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async_with_config, MaybeTlsStream, WebSocketStream};
 
 static TLS_PROVIDER_ONCE: Once = Once::new();
+
+static LOCAL_IDENTITY: std::sync::RwLock<Option<DeviceIdentity>> = std::sync::RwLock::new(None);
+
+/// Identidad Ed25519 de este equipo (la registrada en el servidor). Cada túnel E2EE la usa
+/// para firmar su clave Noise, así el otro extremo puede comprobar con quién habla.
+/// Llamarla una vez, apenas se carga la identidad.
+pub fn set_local_identity(identity: DeviceIdentity) {
+    if let Ok(mut g) = LOCAL_IDENTITY.write() {
+        *g = Some(identity);
+    }
+}
+
+fn local_peer_proof(noise_static_pub: &[u8]) -> Vec<u8> {
+    LOCAL_IDENTITY
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|id| id.noise_peer_proof(noise_static_pub)))
+        .unwrap_or_default()
+}
 
 /// Ensures a process-wide rustls CryptoProvider (`ring`) is installed before
 /// `tokio-tungstenite` attempts any `wss://` handshake.
@@ -59,6 +81,7 @@ pub enum TransportError {
 pub struct RelayTunnel<S> {
     ws: WebSocketStream<S>,
     noise: NoiseChannel,
+    peer_identity: Option<String>,
 }
 
 impl RelayTunnel<MaybeTlsStream<tokio::net::TcpStream>> {
@@ -76,31 +99,46 @@ where
         mut ws: WebSocketStream<S>,
         is_initiator: bool,
     ) -> Result<Self, TransportError> {
-        let noise = if is_initiator {
+        // Noise XX: el responder (host) manda su prueba de identidad en el mensaje 2 y el
+        // initiator (visor) en el 3; las dos viajan cifradas. Versiones viejas mandan payload
+        // vacío y lo ignoran si lo reciben, así que el cambio es compatible en ambos sentidos.
+        let (noise, peer_identity) = if is_initiator {
             let mut hs = NoiseHandshake::new_initiator()?;
             let m1 = hs.write_message(&[])?;
             ws.send(Message::Binary(m1.into())).await?;
 
             let m2 = recv_ws_binary(&mut ws).await?;
-            hs.read_message(&m2)?;
+            let p2 = hs.read_message(&m2)?;
+            let remote = hs.remote_static().unwrap_or_default();
+            let peer = verify_noise_peer_proof(&p2, &remote)?;
 
-            let m3 = hs.write_message(&[])?;
+            let proof = local_peer_proof(hs.local_static_public());
+            let m3 = hs.write_message(&proof)?;
             ws.send(Message::Binary(m3.into())).await?;
-            hs.into_transport()?
+            (hs.into_transport()?, peer)
         } else {
             let mut hs = NoiseHandshake::new_responder()?;
             let m1 = recv_ws_binary(&mut ws).await?;
             hs.read_message(&m1)?;
 
-            let m2 = hs.write_message(&[])?;
+            let proof = local_peer_proof(hs.local_static_public());
+            let m2 = hs.write_message(&proof)?;
             ws.send(Message::Binary(m2.into())).await?;
 
             let m3 = recv_ws_binary(&mut ws).await?;
-            hs.read_message(&m3)?;
-            hs.into_transport()?
+            let p3 = hs.read_message(&m3)?;
+            let remote = hs.remote_static().unwrap_or_default();
+            let peer = verify_noise_peer_proof(&p3, &remote)?;
+            (hs.into_transport()?, peer)
         };
 
-        Ok(Self { ws, noise })
+        Ok(Self { ws, noise, peer_identity })
+    }
+
+    /// Clave pública Ed25519 (hex) que el otro extremo probó tener en el handshake, o `None`
+    /// si es una versión que todavía no manda identidad.
+    pub fn peer_identity(&self) -> Option<&str> {
+        self.peer_identity.as_deref()
     }
 
     pub async fn send_packet(&mut self, pkt: &DataPacket) -> Result<(), TransportError> {

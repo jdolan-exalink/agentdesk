@@ -21,6 +21,8 @@ mod ssh;
 mod ssh_term;
 mod theme;
 mod os_icons;
+mod owner_claim;
+mod peer_trust;
 mod quick_menu;
 mod reports_ui;
 mod rmm_views;
@@ -1349,6 +1351,15 @@ impl Client {
                     self.local_device_token = Some(device_token);
                     self.local_password = password;
                     self.local_access_status = format!("En línea (ID: {connection_id})");
+                    if let Some(auth) = &self.auth {
+                        owner_claim::maybe_claim(
+                            self.base_url(cx),
+                            auth.token.clone(),
+                            &auth.user.email,
+                            &self.cfg.owner_email,
+                            &connection_id,
+                        );
+                    }
                 }
                 HostEvent::PasswordRotated(pw) => {
                     self.local_password = pw;
@@ -2166,6 +2177,7 @@ impl Client {
                             "{ws_base}{}?role=viewer&token={}",
                             dr.relay_ws_path, dr.viewer_relay_token
                         );
+                        peer_trust::expect(dr.session_id, &dr.device_pubkey);
                         this.open_viewer(
                             dr.session_id,
                             ws_url,
@@ -2376,6 +2388,7 @@ impl Client {
                             "{ws_base}{}?role=viewer&token={}",
                             sr.relay_ws_path, sr.viewer_relay_token
                         );
+                        peer_trust::expect(sr.session.id, &sr.device_pubkey);
                         this.open_viewer_with_panel(
                             sr.session.id,
                             ws_url,
@@ -2673,7 +2686,13 @@ impl Client {
                         .send()
                         .map_err(|e| e.to_string())?;
                     if r.status().is_success() {
-                        r.json::<AuthResponse>().map_err(|e| e.to_string())
+                        // 0.3.0: la organización puede exigir MFA; sin él, la sesión solo
+                        // sirve para configurarlo.
+                        let v = r.json::<serde_json::Value>().map_err(|e| e.to_string())?;
+                        let enroll = v.get("mfa_enrollment_required").and_then(|b| b.as_bool()).unwrap_or(false);
+                        serde_json::from_value::<AuthResponse>(v)
+                            .map(|a| (a, enroll))
+                            .map_err(|e| e.to_string())
                     } else {
                         let body = r.text().unwrap_or_default();
                         let msg = serde_json::from_str::<serde_json::Value>(&body)
@@ -2686,7 +2705,7 @@ impl Client {
                 .await;
             this.update(cx, |this, cx| {
                 match res {
-                    Ok(auth) => {
+                    Ok((auth, mfa_enroll)) => {
                         this.cfg.last_email = auth.user.email.clone();
                         this.cfg
                             .set_saved_auth(auth.token.clone(), this.base_url(cx));
@@ -2697,7 +2716,13 @@ impl Client {
                         this.login_error.clear();
                         this.mfa_required = false;
                         this.account_menu_open = false;
-                        this.refresh_all(cx);
+                        if mfa_enroll {
+                            this.page = Page::UsersMfa;
+                            this.server_status =
+                                "Tu organización exige MFA: generá el secreto TOTP y activalo para seguir.".into();
+                        } else {
+                            this.refresh_all(cx);
+                        }
                     }
                     Err(e) if e == "mfa_code_required" => {
                         this.mfa_required = true;
@@ -4436,6 +4461,10 @@ impl Client {
                 } else {
                     "Código MFA inválido".into()
                 };
+                if ok {
+                    // Si la sesión estaba esperando el MFA, recién ahora carga todo.
+                    this.refresh_all(cx);
+                }
                 cx.notify();
             })
             .ok();
