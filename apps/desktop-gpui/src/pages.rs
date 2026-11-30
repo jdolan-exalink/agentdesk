@@ -3476,47 +3476,19 @@ impl Client {
             return root.child(self.auth_required_panel("Calendario", p, cx));
         }
         let root = root.child(self.render_scripts_section(cx));
-        let mut cal_panel = workspace_panel("Calendario de mantenimientos", p)
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(Input::new(&self.cal_title_in).flex_1())
-                    .child(Input::new(&self.cal_client_in).flex_1())
-                    .child(
-                        action_button("+ Programar (+2h)", "cal-create", p)
-                            .id("cal-create")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.create_calendar_event(window, cx);
-                            })),
-                    ),
-            );
-        for ev in self.calendar.clone() {
-            let eid = ev.id;
-            cal_panel = cal_panel.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(rgb(p.border))
-                    .text_xs()
-                    .child(format!(
-                        "{} — {} ({})",
-                        ev.title,
-                        ev.client_name,
-                        ev.starts_at.format("%Y-%m-%d %H:%M")
-                    ))
-                    .child(
-                        subtle_button("Eliminar", format!("cal-del-{eid}"), p)
-                            .id(SharedString::from(format!("cal-del-{eid}")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.delete_calendar_event(eid, cx);
-                            })),
-                    ),
-            );
-        }
+        let cal_panel = workspace_panel("Calendario de técnicos", p).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().text_xs().text_color(rgb(p.muted)).child(
+                    "Citas, turnos y mantenimientos por técnico, con avisos y sincronización con Google, Microsoft 365 o CalDAV.",
+                ))
+                .child(
+                    crate::ui::primary_btn("auto-open-cal", Some(IconName::CalendarDays), "Abrir calendario", p)
+                        .on_click(cx.listener(|this, _, _, cx| this.go(crate::Page::Calendar, cx))),
+                ),
+        );
         let mut doc_panel = workspace_panel("Documentación técnica", p);
         for d in &self.docs {
             doc_panel = doc_panel.child(
