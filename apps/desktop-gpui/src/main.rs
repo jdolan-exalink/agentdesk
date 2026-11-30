@@ -2685,7 +2685,13 @@ impl Client {
                         .send()
                         .map_err(|e| e.to_string())?;
                     if r.status().is_success() {
-                        r.json::<AuthResponse>().map_err(|e| e.to_string())
+                        // 0.3.0: la organización puede exigir MFA; sin él, la sesión solo
+                        // sirve para configurarlo.
+                        let v = r.json::<serde_json::Value>().map_err(|e| e.to_string())?;
+                        let enroll = v.get("mfa_enrollment_required").and_then(|b| b.as_bool()).unwrap_or(false);
+                        serde_json::from_value::<AuthResponse>(v)
+                            .map(|a| (a, enroll))
+                            .map_err(|e| e.to_string())
                     } else {
                         let body = r.text().unwrap_or_default();
                         let msg = serde_json::from_str::<serde_json::Value>(&body)
@@ -2698,7 +2704,7 @@ impl Client {
                 .await;
             this.update(cx, |this, cx| {
                 match res {
-                    Ok(auth) => {
+                    Ok((auth, mfa_enroll)) => {
                         this.cfg.last_email = auth.user.email.clone();
                         this.cfg
                             .set_saved_auth(auth.token.clone(), this.base_url(cx));
@@ -2709,7 +2715,13 @@ impl Client {
                         this.login_error.clear();
                         this.mfa_required = false;
                         this.account_menu_open = false;
-                        this.refresh_all(cx);
+                        if mfa_enroll {
+                            this.page = Page::UsersMfa;
+                            this.server_status =
+                                "Tu organización exige MFA: generá el secreto TOTP y activalo para seguir.".into();
+                        } else {
+                            this.refresh_all(cx);
+                        }
                     }
                     Err(e) if e == "mfa_code_required" => {
                         this.mfa_required = true;
@@ -4448,6 +4460,10 @@ impl Client {
                 } else {
                     "Código MFA inválido".into()
                 };
+                if ok {
+                    // Si la sesión estaba esperando el MFA, recién ahora carga todo.
+                    this.refresh_all(cx);
+                }
                 cx.notify();
             })
             .ok();
