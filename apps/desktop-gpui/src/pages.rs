@@ -3842,6 +3842,29 @@ impl Client {
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_beta_updates(cx))))
                     },
                 ))
+                .child(row_item(
+                    IconName::ArrowDownToLine,
+                    "Instalar actualizaciones automáticamente",
+                    "Se instalan solas cuando no hay ninguna sesión abierta en este equipo. Destildado: avisa y esperás el clic.",
+                    {
+                        let on = self.cfg.auto_install_updates;
+                        div().child(div()
+                            .id("toggle-auto-install-updates")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(30.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(rgb(if on { p.accent } else { p.line2 }))
+                            .bg(rgb(if on { p.accent } else { p.raised }))
+                            .text_color(rgb(0xFFFFFF))
+                            .when(on, |d| d.child(Icon::new(IconName::Check).size(px(18.))))
+                            .tooltip(crate::ui::tip(if on { "Se instalan solas" } else { "Con un clic" }))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_install_updates(cx))))
+                    },
+                ))
                 .when(crate::winsvc::installer_enabled(), |d| {
                     #[cfg(any(windows, target_os = "linux"))]
                     {

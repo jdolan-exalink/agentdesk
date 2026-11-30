@@ -91,6 +91,9 @@ pub struct Updater {
     pub releases: Option<serde_json::Value>,
     pub releases_loading: bool,
     pub releases_msg: String,
+    /// Versión que ya se intentó instalar sola en esta ejecución. Si ese intento falló, no se
+    /// reintenta solo cada minuto: queda el aviso para hacerlo a mano.
+    pub auto_attempted: Option<String>,
 }
 
 impl Default for Updater {
@@ -105,6 +108,7 @@ impl Default for Updater {
             releases: None,
             releases_loading: false,
             releases_msg: String::new(),
+            auto_attempted: None,
         }
     }
 }
@@ -116,6 +120,23 @@ impl Updater {
             _ => None,
         }
     }
+}
+
+/// ¿Se instala sola la versión `candidate`? Solo con el tilde «Instalar actualizaciones
+/// automáticamente», sin sesiones abiertas en este equipo (alguien lo controla, o hay
+/// pestañas de escritorio remoto o SSH abiertas), si no es la versión que ya volvió atrás
+/// sola (`skipped`) y si no se intentó ya en esta ejecución.
+pub fn should_auto_install(
+    enabled: bool,
+    sessions_open: usize,
+    candidate: &str,
+    skipped: Option<&str>,
+    already_attempted: Option<&str>,
+) -> bool {
+    enabled
+        && sessions_open == 0
+        && skipped != Some(candidate)
+        && already_attempted != Some(candidate)
 }
 
 // ---------------------------------------------------------------------------
@@ -848,6 +869,7 @@ impl Client {
                     },
                     Err(e) => UpdateState::Failed(e),
                 };
+                this.maybe_auto_install(cx);
                 cx.notify();
             })
             .ok();
@@ -1158,6 +1180,52 @@ impl Client {
             .ok();
         })
         .detach();
+    }
+
+    /// Sesiones abiertas en este equipo: alguien lo está controlando, o hay pestañas de
+    /// escritorio remoto o SSH abiertas, o la terminal de un servidor.
+    fn open_session_count(&self) -> usize {
+        usize::from(self.incoming_control.is_some())
+            + crate::session_restore::open_tab_count()
+            + usize::from(self.term_open)
+    }
+
+    /// Después de cada consulta: si hay una versión instalable y está el tilde «Instalar
+    /// actualizaciones automáticamente», la instala sola (lo mismo que el botón) cuando no hay
+    /// sesiones abiertas. Si las hay, el aviso queda y se vuelve a probar en la próxima
+    /// consulta (cada minuto).
+    fn maybe_auto_install(&mut self, cx: &mut Context<Self>) {
+        let Some(version) = self.updater.available().map(|i| i.version.clone()) else { return };
+        // «Más tarde» en el aviso: tampoco se instala sola hasta el próximo inicio.
+        if self.updater.dismissed {
+            return;
+        }
+        let busy = self.open_session_count();
+        if !should_auto_install(
+            self.cfg.auto_install_updates,
+            busy,
+            &version,
+            skipped_version().as_deref(),
+            self.updater.auto_attempted.as_deref(),
+        ) {
+            return;
+        }
+        agentdesk_protocol::telemetry::tlog(
+            "updater",
+            format!("instalación automática: {CURRENT_VERSION} → {version} (sin sesiones abiertas)"),
+        );
+        self.updater.auto_attempted = Some(version);
+        self.start_update(cx);
+    }
+
+    /// Tilde «Instalar actualizaciones automáticamente» de Configuración.
+    pub fn toggle_auto_install_updates(&mut self, cx: &mut Context<Self>) {
+        self.cfg.auto_install_updates = !self.cfg.auto_install_updates;
+        let _ = self.cfg.save(&self.config_path);
+        if self.cfg.auto_install_updates {
+            self.maybe_auto_install(cx);
+        }
+        cx.notify();
     }
 
     /// Tilde «Recibir versiones beta» de Configuración. Se guarda en este equipo (la app pide
@@ -1630,6 +1698,41 @@ mod tests {
     use super::*;
     use agentdesk_identity::{sha256_hex, DeviceIdentity};
     use std::net::TcpListener;
+
+    #[::core::prelude::v1::test]
+    fn auto_install_only_when_enabled_and_idle() {
+        // Tilde activado, sin sesiones: se instala.
+        assert!(should_auto_install(true, 0, "0.3.2", None, None));
+        // Tilde desactivado: nunca sola.
+        assert!(!should_auto_install(false, 0, "0.3.2", None, None));
+        // Con sesiones abiertas (entrante, pestañas, terminal): espera.
+        assert!(!should_auto_install(true, 1, "0.3.2", None, None));
+        assert!(!should_auto_install(true, 3, "0.3.2", None, None));
+        assert!(!should_auto_install(false, 2, "0.3.2", None, None));
+        // La versión que ya volvió atrás sola no se reinstala.
+        assert!(!should_auto_install(true, 0, "0.3.2", Some("0.3.2"), None));
+        // Otra versión que la que volvió atrás sí.
+        assert!(should_auto_install(true, 0, "0.3.3", Some("0.3.2"), None));
+        // Ya se intentó en esta ejecución (falló): no se reintenta cada minuto.
+        assert!(!should_auto_install(true, 0, "0.3.2", None, Some("0.3.2")));
+        // Salió otra versión después del intento fallido: se prueba esa.
+        assert!(should_auto_install(true, 0, "0.3.3", None, Some("0.3.2")));
+        // Betas: misma regla.
+        assert!(should_auto_install(true, 0, "0.3.2-beta.1", None, None));
+        assert!(!should_auto_install(true, 1, "0.3.2-beta.1", None, None));
+    }
+
+    #[::core::prelude::v1::test]
+    fn auto_install_setting_defaults_on() {
+        assert!(crate::config::DesktopConfig::default().auto_install_updates);
+        // Configuraciones guardadas antes de este tilde: quedan activadas.
+        let old = serde_json::to_string(&crate::config::DesktopConfig::default())
+            .unwrap()
+            .replace(",\"auto_install_updates\":true", "");
+        assert!(!old.contains("auto_install_updates"));
+        let cfg: crate::config::DesktopConfig = serde_json::from_str(&old).unwrap();
+        assert!(cfg.auto_install_updates);
+    }
 
     #[::core::prelude::v1::test]
     fn manifest_url_asks_for_beta_only_when_ticked() {
