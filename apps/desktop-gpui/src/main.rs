@@ -766,6 +766,7 @@ pub struct Client {
 impl Client {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (cfg, config_path) = DesktopConfig::load();
+        crate::updater::set_want_beta(cfg.beta_updates);
         let dark = cfg.is_dark();
         apply_theme(cx, if dark { ThemeMode::Dark } else { ThemeMode::Light });
 

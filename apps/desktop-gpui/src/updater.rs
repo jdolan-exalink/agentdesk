@@ -164,10 +164,29 @@ pub fn fetch_update(base: &str) -> Result<Option<UpdateInfo>, String> {
     Ok(info.filter(|i| skipped_version().as_deref() != Some(i.version.as_str())))
 }
 
+/// Tilde «Recibir versiones beta» de Configuración (preferencia de este equipo).
+static WANT_BETA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_want_beta(on: bool) {
+    WANT_BETA.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn manifest_url(base: &str) -> String {
-    match device_id() {
-        Some(d) => format!("{base}/api/v1/updates/{PRODUCT}?device={d}"),
-        None => format!("{base}/api/v1/updates/{PRODUCT}"),
+    manifest_url_for(base, device_id(), WANT_BETA.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn manifest_url_for(base: &str, device: Option<uuid::Uuid>, beta: bool) -> String {
+    let mut q = Vec::new();
+    if let Some(d) = device {
+        q.push(format!("device={d}"));
+    }
+    if beta {
+        q.push("channel=beta".to_string());
+    }
+    if q.is_empty() {
+        format!("{base}/api/v1/updates/{PRODUCT}")
+    } else {
+        format!("{base}/api/v1/updates/{PRODUCT}?{}", q.join("&"))
     }
 }
 
@@ -1011,6 +1030,23 @@ impl Client {
         .detach();
     }
 
+    /// Tilde «Recibir versiones beta» de Configuración. Se guarda en este equipo (la app pide
+    /// `?channel=beta`) y, si hay sesión, también se marca el equipo en el servidor para que
+    /// el servicio de fondo baje las mismas versiones. Destildarlo no vuelve atrás la versión
+    /// instalada: la próxima estable más nueva la reemplaza.
+    pub fn toggle_beta_updates(&mut self, cx: &mut Context<Self>) {
+        let next = !self.cfg.beta_updates;
+        self.cfg.beta_updates = next;
+        let _ = self.cfg.save(&self.config_path);
+        set_want_beta(next);
+        let me = self.cfg.last_local_device_id.or_else(device_id);
+        match (me, self.auth_token()) {
+            (Some(id), Some(_)) => self.set_update_channel("devices", id, next, cx),
+            _ => self.check_updates(true, cx),
+        }
+        cx.notify();
+    }
+
     /// Promover la beta a estable o retirarla (administrador de la instancia).
     fn release_action(&mut self, promote: bool, cx: &mut Context<Self>) {
         let Some(tok) = self.auth_token() else { return };
@@ -1426,6 +1462,15 @@ mod tests {
     use super::*;
     use agentdesk_identity::{sha256_hex, DeviceIdentity};
     use std::net::TcpListener;
+
+    #[::core::prelude::v1::test]
+    fn manifest_url_asks_for_beta_only_when_ticked() {
+        let d = uuid::Uuid::nil();
+        assert!(!manifest_url_for("https://x", Some(d), false).contains("channel"));
+        assert!(manifest_url_for("https://x", Some(d), true).ends_with(&format!("?device={d}&channel=beta")));
+        assert!(manifest_url_for("https://x", None, true).ends_with("?channel=beta"));
+        assert!(!manifest_url_for("https://x", None, false).contains('?'));
+    }
 
     /// Servidor HTTP mínimo: responde `routes` y cierra.
     fn serve(routes: Vec<(String, Vec<u8>)>) -> String {
