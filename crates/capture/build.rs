@@ -2,6 +2,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/macos_bridge.m");
     println!("cargo:rerun-if-changed=src/macos_vt.m");
     println!("cargo:rerun-if-changed=src/macos_audio.m");
+    println!("cargo:rerun-if-changed=src/macos_overlay.m");
     println!("cargo:rerun-if-changed=c/h264_ffmpeg.c");
     println!("cargo:rerun-if-changed=c/pipewire_capture.c");
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
@@ -47,6 +48,7 @@ fn build_macos() {
         .file("src/macos_bridge.m")
         .file("src/macos_vt.m")
         .file("src/macos_audio.m")
+        .file("src/macos_overlay.m")
         .flag("-fobjc-arc")
         .flag("-ObjC")
         .flag("-Wno-deprecated-declarations")
@@ -64,6 +66,7 @@ fn build_macos() {
         "AppKit",
         "Foundation",
         "IOSurface",
+        "QuartzCore",
     ] {
         println!("cargo:rustc-link-lib=framework={fw}");
     }

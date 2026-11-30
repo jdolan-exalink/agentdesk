@@ -1,5 +1,130 @@
 use agentdesk_protocol::WhiteboardStroke;
 
+pub(crate) fn blend_pixel(buf: &mut [u8], w: i32, h: i32, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
+    if x < 0 || y < 0 || x >= w || y >= h || a == 0 {
+        return;
+    }
+    let idx = ((y * w + x) * 4) as usize;
+    let af = a as u32;
+    let inv = 255 - af;
+    // Premultiplied BGRA for AC_SRC_ALPHA
+    let pb = ((b as u32 * af) / 255).min(255);
+    let pg = ((g as u32 * af) / 255).min(255);
+    let pr = ((r as u32 * af) / 255).min(255);
+
+    buf[idx] = (pb + (buf[idx] as u32 * inv) / 255).min(255) as u8;
+    buf[idx + 1] = (pg + (buf[idx + 1] as u32 * inv) / 255).min(255) as u8;
+    buf[idx + 2] = (pr + (buf[idx + 2] as u32 * inv) / 255).min(255) as u8;
+    buf[idx + 3] = (af + (buf[idx + 3] as u32 * inv) / 255).min(255) as u8;
+}
+
+pub(crate) fn draw_disc(buf: &mut [u8], w: i32, h: i32, cx: f32, cy: f32, rad: f32, rgba: u32) {
+    let r = ((rgba >> 24) & 0xFF) as u8;
+    let g = ((rgba >> 16) & 0xFF) as u8;
+    let b = ((rgba >> 8) & 0xFF) as u8;
+    let a = (rgba & 0xFF) as u8;
+    let r_ceil = rad.ceil() as i32;
+    let x0 = (cx.floor() as i32 - r_ceil).max(0);
+    let x1 = (cx.ceil() as i32 + r_ceil).min(w - 1);
+    let y0 = (cy.floor() as i32 - r_ceil).max(0);
+    let y1 = (cy.ceil() as i32 + r_ceil).min(h - 1);
+    let r2 = rad * rad;
+    for py in y0..=y1 {
+        let dy = py as f32 - cy;
+        for px in x0..=x1 {
+            let dx = px as f32 - cx;
+            if dx * dx + dy * dy <= r2 {
+                blend_pixel(buf, w, h, px, py, r, g, b, a);
+            }
+        }
+    }
+}
+
+pub(crate) fn draw_segment(
+    buf: &mut [u8],
+    w: i32,
+    h: i32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    thickness: f32,
+    rgba: u32,
+) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let dist = (dx * dx + dy * dy).sqrt();
+    let rad = (thickness * 0.5).max(1.0);
+    let steps = (dist / (rad * 0.45).max(1.0)).ceil().max(1.0) as i32;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        draw_disc(buf, w, h, x0 + dx * t, y0 + dy * t, rad, rgba);
+    }
+}
+
+/// Dibuja los trazos (coordenadas normalizadas) sobre un BGRA premultiplicado `vw`×`vh`.
+pub(crate) fn paint_strokes<'a>(
+    slice: &mut [u8],
+    vw: i32,
+    vh: i32,
+    strokes: impl Iterator<Item = &'a WhiteboardStroke>,
+) {
+    use agentdesk_protocol::WhiteboardTool;
+    for stroke in strokes {
+        let col = match stroke.tool {
+            WhiteboardTool::Highlighter => (stroke.color_rgba & 0xFFFF_FF00) | 0x6E,
+            _ => stroke.color_rgba,
+        };
+        let thick = match stroke.tool {
+            WhiteboardTool::Highlighter => (stroke.thickness * 2.8).max(12.0),
+            _ => stroke.thickness.max(2.5),
+        };
+        match stroke.tool {
+            WhiteboardTool::Pen | WhiteboardTool::Highlighter => {
+                if stroke.points.len() == 1 {
+                    let (nx, ny) = stroke.points[0];
+                    draw_disc(slice, vw, vh, nx * vw as f32, ny * vh as f32, thick * 0.5, col);
+                } else {
+                    for pair in stroke.points.windows(2) {
+                        let (x0, y0) = (pair[0].0 * vw as f32, pair[0].1 * vh as f32);
+                        let (x1, y1) = (pair[1].0 * vw as f32, pair[1].1 * vh as f32);
+                        draw_segment(slice, vw, vh, x0, y0, x1, y1, thick, col);
+                    }
+                }
+            }
+            WhiteboardTool::Arrow => {
+                if let (Some(a), Some(b)) = (stroke.points.first(), stroke.points.last()) {
+                    let (x0, y0) = (a.0 * vw as f32, a.1 * vh as f32);
+                    let (x1, y1) = (b.0 * vw as f32, b.1 * vh as f32);
+                    draw_segment(slice, vw, vh, x0, y0, x1, y1, thick, col);
+                    let angle = (y1 - y0).atan2(x1 - x0);
+                    let head_len = (thick * 4.5).max(18.0);
+                    let spread = 0.52f32;
+                    for sgn in [-1.0f32, 1.0f32] {
+                        let ha = angle + std::f32::consts::PI - sgn * spread;
+                        let hx = x1 + ha.cos() * head_len;
+                        let hy = y1 + ha.sin() * head_len;
+                        draw_segment(slice, vw, vh, x1, y1, hx, hy, thick, col);
+                    }
+                }
+            }
+            WhiteboardTool::Rect => {
+                if let (Some(a), Some(b)) = (stroke.points.first(), stroke.points.last()) {
+                    let x0 = a.0.min(b.0) * vw as f32;
+                    let y0 = a.1.min(b.1) * vh as f32;
+                    let x1 = a.0.max(b.0) * vw as f32;
+                    let y1 = a.1.max(b.1) * vh as f32;
+                    draw_segment(slice, vw, vh, x0, y0, x1, y0, thick, col);
+                    draw_segment(slice, vw, vh, x1, y0, x1, y1, thick, col);
+                    draw_segment(slice, vw, vh, x1, y1, x0, y1, thick, col);
+                    draw_segment(slice, vw, vh, x0, y1, x0, y0, thick, col);
+                }
+            }
+        }
+        }
+}
+
+
 #[cfg(windows)]
 mod win_wb {
     use super::*;
@@ -159,68 +284,6 @@ mod win_wb {
         }
     }
 
-    fn blend_pixel(buf: &mut [u8], w: i32, h: i32, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
-        if x < 0 || y < 0 || x >= w || y >= h || a == 0 {
-            return;
-        }
-        let idx = ((y * w + x) * 4) as usize;
-        let af = a as u32;
-        let inv = 255 - af;
-        // Premultiplied BGRA for AC_SRC_ALPHA
-        let pb = ((b as u32 * af) / 255).min(255);
-        let pg = ((g as u32 * af) / 255).min(255);
-        let pr = ((r as u32 * af) / 255).min(255);
-
-        buf[idx] = (pb + (buf[idx] as u32 * inv) / 255).min(255) as u8;
-        buf[idx + 1] = (pg + (buf[idx + 1] as u32 * inv) / 255).min(255) as u8;
-        buf[idx + 2] = (pr + (buf[idx + 2] as u32 * inv) / 255).min(255) as u8;
-        buf[idx + 3] = (af + (buf[idx + 3] as u32 * inv) / 255).min(255) as u8;
-    }
-
-    fn draw_disc(buf: &mut [u8], w: i32, h: i32, cx: f32, cy: f32, rad: f32, rgba: u32) {
-        let r = ((rgba >> 24) & 0xFF) as u8;
-        let g = ((rgba >> 16) & 0xFF) as u8;
-        let b = ((rgba >> 8) & 0xFF) as u8;
-        let a = (rgba & 0xFF) as u8;
-        let r_ceil = rad.ceil() as i32;
-        let x0 = (cx.floor() as i32 - r_ceil).max(0);
-        let x1 = (cx.ceil() as i32 + r_ceil).min(w - 1);
-        let y0 = (cy.floor() as i32 - r_ceil).max(0);
-        let y1 = (cy.ceil() as i32 + r_ceil).min(h - 1);
-        let r2 = rad * rad;
-        for py in y0..=y1 {
-            let dy = py as f32 - cy;
-            for px in x0..=x1 {
-                let dx = px as f32 - cx;
-                if dx * dx + dy * dy <= r2 {
-                    blend_pixel(buf, w, h, px, py, r, g, b, a);
-                }
-            }
-        }
-    }
-
-    fn draw_segment(
-        buf: &mut [u8],
-        w: i32,
-        h: i32,
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        thickness: f32,
-        rgba: u32,
-    ) {
-        let dx = x1 - x0;
-        let dy = y1 - y0;
-        let dist = (dx * dx + dy * dy).sqrt();
-        let rad = (thickness * 0.5).max(1.0);
-        let steps = (dist / (rad * 0.45).max(1.0)).ceil().max(1.0) as i32;
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            draw_disc(buf, w, h, x0 + dx * t, y0 + dy * t, rad, rgba);
-        }
-    }
-
     fn render_overlay(hwnd: HWND, st: &DrawState) {
         let (vx, vy, vw, vh) = st.bounds;
         if vw <= 0 || vh <= 0 {
@@ -284,58 +347,7 @@ mod win_wb {
                 slice.fill(0);
             }
 
-            for stroke in st.strokes.iter().chain(st.live.iter()) {
-                let col = match stroke.tool {
-                    WhiteboardTool::Highlighter => (stroke.color_rgba & 0xFFFF_FF00) | 0x6E,
-                    _ => stroke.color_rgba,
-                };
-                let thick = match stroke.tool {
-                    WhiteboardTool::Highlighter => (stroke.thickness * 2.8).max(12.0),
-                    _ => stroke.thickness.max(2.5),
-                };
-                match stroke.tool {
-                    WhiteboardTool::Pen | WhiteboardTool::Highlighter => {
-                        if stroke.points.len() == 1 {
-                            let (nx, ny) = stroke.points[0];
-                            draw_disc(slice, vw, vh, nx * vw as f32, ny * vh as f32, thick * 0.5, col);
-                        } else {
-                            for pair in stroke.points.windows(2) {
-                                let (x0, y0) = (pair[0].0 * vw as f32, pair[0].1 * vh as f32);
-                                let (x1, y1) = (pair[1].0 * vw as f32, pair[1].1 * vh as f32);
-                                draw_segment(slice, vw, vh, x0, y0, x1, y1, thick, col);
-                            }
-                        }
-                    }
-                    WhiteboardTool::Arrow => {
-                        if let (Some(a), Some(b)) = (stroke.points.first(), stroke.points.last()) {
-                            let (x0, y0) = (a.0 * vw as f32, a.1 * vh as f32);
-                            let (x1, y1) = (b.0 * vw as f32, b.1 * vh as f32);
-                            draw_segment(slice, vw, vh, x0, y0, x1, y1, thick, col);
-                            let angle = (y1 - y0).atan2(x1 - x0);
-                            let head_len = (thick * 4.5).max(18.0);
-                            let spread = 0.52f32;
-                            for sgn in [-1.0f32, 1.0f32] {
-                                let ha = angle + std::f32::consts::PI - sgn * spread;
-                                let hx = x1 + ha.cos() * head_len;
-                                let hy = y1 + ha.sin() * head_len;
-                                draw_segment(slice, vw, vh, x1, y1, hx, hy, thick, col);
-                            }
-                        }
-                    }
-                    WhiteboardTool::Rect => {
-                        if let (Some(a), Some(b)) = (stroke.points.first(), stroke.points.last()) {
-                            let x0 = a.0.min(b.0) * vw as f32;
-                            let y0 = a.1.min(b.1) * vh as f32;
-                            let x1 = a.0.max(b.0) * vw as f32;
-                            let y1 = a.1.max(b.1) * vh as f32;
-                            draw_segment(slice, vw, vh, x0, y0, x1, y0, thick, col);
-                            draw_segment(slice, vw, vh, x1, y0, x1, y1, thick, col);
-                            draw_segment(slice, vw, vh, x1, y1, x0, y1, thick, col);
-                            draw_segment(slice, vw, vh, x0, y1, x0, y0, thick, col);
-                        }
-                    }
-                }
-            }
+            paint_strokes(slice, vw, vh, st.strokes.iter().chain(st.live.iter()));
 
             let dst_pt = POINT { x: vx, y: vy };
             let src_pt = POINT { x: 0, y: 0 };
@@ -590,9 +602,256 @@ mod win_wb {
     }
 }
 
+/// macOS y Linux (X11): misma pizarra que en Windows sobre una capa transparente
+/// (`overlay::Surface`). Antes acá no había nada y la pizarra no se veía en el equipo.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod unix_wb {
+    use super::*;
+    use crate::overlay::{OverlayMouse, Surface};
+    use agentdesk_protocol::WhiteboardTool;
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    /// Color del trazo local (naranja) para distinguirlo del técnico.
+    const LOCAL_COLOR: u32 = 0xF97316FF;
+
+    enum WbCmd {
+        AddStroke(WhiteboardStroke),
+        Undo,
+        Clear,
+        SetVisible(bool),
+        SetMonitor(usize),
+        SetLocalDraw(bool),
+    }
+
+    pub struct Overlay {
+        tx: Option<mpsc::Sender<WbCmd>>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    fn monitor_rect(index: usize) -> (i32, i32, i32, i32) {
+        crate::win::monitor_desktop_rect(index)
+            .or_else(|| crate::win::monitor_desktop_rect(0))
+            .unwrap_or((0, 0, 1280, 720))
+    }
+
+    fn local_stroke(points: Vec<(f32, f32)>) -> WhiteboardStroke {
+        WhiteboardStroke { id: 0, tool: WhiteboardTool::Pen, color_rgba: LOCAL_COLOR, thickness: 4.0, points }
+    }
+
+    struct State {
+        strokes: Vec<WhiteboardStroke>,
+        visible: bool,
+        local_draw: bool,
+        bounds: (i32, i32, i32, i32),
+        live: Vec<(f32, f32)>,
+        surface: Option<Surface>,
+        /// No hay servidor de ventanas donde dibujar (Wayland sin X): no reintentar en bucle.
+        unavailable: bool,
+        buf: Vec<u8>,
+    }
+
+    impl State {
+        fn apply(&mut self, cmd: WbCmd) {
+            match cmd {
+                WbCmd::AddStroke(s) => self.strokes.push(s),
+                WbCmd::Undo => {
+                    self.strokes.pop();
+                }
+                WbCmd::Clear => self.strokes.clear(),
+                WbCmd::SetVisible(v) => self.visible = v,
+                WbCmd::SetMonitor(idx) => {
+                    self.bounds = monitor_rect(idx);
+                    if let Some(s) = self.surface.as_mut() {
+                        let (x, y, w, h) = self.bounds;
+                        s.set_frame(x, y, w, h);
+                    }
+                }
+                WbCmd::SetLocalDraw(on) => {
+                    self.local_draw = on;
+                    self.live.clear();
+                    if let Some(s) = self.surface.as_mut() {
+                        s.set_draw_mode(on);
+                    }
+                }
+            }
+        }
+
+        fn surface(&mut self) -> Option<&mut Surface> {
+            if self.surface.is_none() && !self.unavailable {
+                match Surface::new() {
+                    Some(mut s) => {
+                        let (x, y, w, h) = self.bounds;
+                        s.set_frame(x, y, w, h);
+                        s.set_draw_mode(self.local_draw);
+                        self.surface = Some(s);
+                    }
+                    None => {
+                        self.unavailable = true;
+                        crate::hostdiag::log("whiteboard: no overlay surface (no X server / window server)");
+                    }
+                }
+            }
+            self.surface.as_mut()
+        }
+
+        fn render(&mut self) {
+            let (_, _, vw, vh) = self.bounds;
+            if vw <= 0 || vh <= 0 {
+                return;
+            }
+            if !self.visible && !self.local_draw && self.strokes.is_empty() {
+                if let Some(s) = self.surface.as_mut() {
+                    s.hide();
+                }
+                return;
+            }
+            let len = (vw * vh * 4) as usize;
+            let mut buf = std::mem::take(&mut self.buf);
+            buf.resize(len, 0);
+            if self.local_draw {
+                // Alfa 1 en todo el monitor: casi invisible, pero la capa recibe el mouse
+                // (macOS deja pasar los clics por los píxeles totalmente transparentes).
+                for px4 in buf.chunks_exact_mut(4) {
+                    px4[0] = 0;
+                    px4[1] = 0;
+                    px4[2] = 0;
+                    px4[3] = 1;
+                }
+            } else {
+                buf.fill(0);
+            }
+            let live = (!self.live.is_empty()).then(|| local_stroke(self.live.clone()));
+            paint_strokes(&mut buf, vw, vh, self.strokes.iter().chain(live.iter()));
+            if let Some(s) = self.surface() {
+                s.present(&buf, vw, vh);
+            }
+            self.buf = buf;
+        }
+
+        /// Mouse del usuario del equipo en modo dibujo. Devuelve si hay que redibujar.
+        fn pump_mouse(&mut self) -> bool {
+            if !self.local_draw {
+                return false;
+            }
+            let Some(s) = self.surface.as_mut() else { return false };
+            let mut dirty = false;
+            for ev in s.take_mouse() {
+                dirty = true;
+                match ev {
+                    OverlayMouse::Down(x, y) => self.live = vec![(x, y)],
+                    OverlayMouse::Drag(x, y) => {
+                        if self.live.last().is_none_or(|l| (l.0 - x).abs() + (l.1 - y).abs() > 0.0008) {
+                            self.live.push((x, y));
+                        }
+                    }
+                    OverlayMouse::Up(x, y) => {
+                        let mut pts = std::mem::take(&mut self.live);
+                        pts.push((x, y));
+                        self.strokes.push(local_stroke(pts));
+                    }
+                    OverlayMouse::Right => {
+                        self.local_draw = false;
+                        self.live.clear();
+                        if let Some(s) = self.surface.as_mut() {
+                            s.set_draw_mode(false);
+                        }
+                    }
+                }
+            }
+            dirty
+        }
+    }
+
+    impl Overlay {
+        pub fn new() -> Self {
+            let (tx, rx) = mpsc::channel::<WbCmd>();
+            let thread = std::thread::Builder::new()
+                .name("agentdesk-whiteboard".into())
+                .spawn(move || {
+                    let mut st = State {
+                        strokes: Vec::new(),
+                        visible: false,
+                        local_draw: false,
+                        bounds: monitor_rect(0),
+                        live: Vec::new(),
+                        surface: None,
+                        unavailable: false,
+                        buf: Vec::new(),
+                    };
+                    let mut last_render = Instant::now();
+                    let mut pending = false;
+                    loop {
+                        let wait = if st.local_draw { 16 } else { 250 };
+                        match rx.recv_timeout(Duration::from_millis(wait)) {
+                            Ok(cmd) => {
+                                st.apply(cmd);
+                                while let Ok(c) = rx.try_recv() {
+                                    st.apply(c);
+                                }
+                                pending = true;
+                            }
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                        pending |= st.pump_mouse();
+                        // ~30 fps como máximo mientras se dibuja.
+                        if pending && last_render.elapsed() >= Duration::from_millis(30) {
+                            st.render();
+                            pending = false;
+                            last_render = Instant::now();
+                        }
+                    }
+                    if let Some(mut s) = st.surface.take() {
+                        s.hide();
+                    }
+                })
+                .ok();
+            Self { tx: Some(tx), thread }
+        }
+
+        fn send(&self, cmd: WbCmd) {
+            if let Some(tx) = &self.tx {
+                let _ = tx.send(cmd);
+            }
+        }
+
+        pub fn add_stroke(&self, stroke: WhiteboardStroke) {
+            self.send(WbCmd::AddStroke(stroke));
+        }
+        pub fn undo(&self) {
+            self.send(WbCmd::Undo);
+        }
+        pub fn clear(&self) {
+            self.send(WbCmd::Clear);
+        }
+        pub fn set_visible(&self, visible: bool) {
+            self.send(WbCmd::SetVisible(visible));
+        }
+        pub fn set_monitor(&self, idx: usize) {
+            self.send(WbCmd::SetMonitor(idx));
+        }
+        pub fn set_local_draw(&self, on: bool) {
+            self.send(WbCmd::SetLocalDraw(on));
+        }
+    }
+
+    impl Drop for Overlay {
+        fn drop(&mut self) {
+            self.tx.take();
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
 pub struct WhiteboardOverlay {
     #[cfg(windows)]
     inner: win_wb::Overlay,
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    inner: unix_wb::Overlay,
 }
 
 impl Default for WhiteboardOverlay {
@@ -606,46 +865,48 @@ impl WhiteboardOverlay {
         Self {
             #[cfg(windows)]
             inner: win_wb::Overlay::new(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            inner: unix_wb::Overlay::new(),
         }
     }
 
     pub fn add_stroke(&self, stroke: WhiteboardStroke) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         self.inner.add_stroke(stroke);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let _ = stroke;
     }
 
     pub fn undo(&self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         self.inner.undo();
     }
 
     pub fn clear(&self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         self.inner.clear();
     }
 
     pub fn set_visible(&self, visible: bool) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         self.inner.set_visible(visible);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let _ = visible;
     }
 
     pub fn set_monitor(&self, idx: usize) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         self.inner.set_monitor(idx);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let _ = idx;
     }
 
     /// Modo "dibujar en mi pantalla" del usuario del equipo: la capa recibe el mouse y los
     /// trazos quedan en naranja (el técnico los ve en el video).
     pub fn set_local_draw(&self, on: bool) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         self.inner.set_local_draw(on);
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let _ = on;
     }
 }
