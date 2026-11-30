@@ -82,6 +82,47 @@ pub struct DesktopConfig {
     /// fue borrado (a mano o por 3 meses sin conexión) y se registró de nuevo.
     #[serde(default)]
     pub last_local_device_id: Option<uuid::Uuid>,
+    /// Cómo se abre la terminal de cada servidor Linux (id → modo). Sin entrada: el diálogo
+    /// de siempre. «direct»: entra con el usuario y la contraseña guardados. «login»: la
+    /// terminal pide usuario y contraseña (estilo `login:`).
+    #[serde(default)]
+    pub ssh_open_mode: std::collections::HashMap<String, SshOpenMode>,
+    /// Conexiones SSH directas (sin agente: este equipo se conecta a host:puerto).
+    #[serde(default)]
+    pub direct_ssh: Vec<DirectSsh>,
+}
+
+/// Cómo se abre la terminal SSH de un servidor (se elige en Propiedades).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SshOpenMode {
+    /// Entra directo con el usuario y la contraseña guardados.
+    Direct,
+    /// La terminal pide usuario y contraseña.
+    Login,
+}
+
+/// Conexión SSH directa guardada. La contraseña va aparte, cifrada (`device_passwords`
+/// con la clave `ssh:<id>`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DirectSsh {
+    pub id: uuid::Uuid,
+    pub name: String,
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub user: String,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+impl DirectSsh {
+    pub fn secret_key(&self) -> String {
+        format!("ssh:{}", self.id)
+    }
 }
 
 impl Default for DesktopConfig {
@@ -105,6 +146,8 @@ impl Default for DesktopConfig {
             tree_collapsed: Vec::new(),
             ssh_users: Default::default(),
             last_local_device_id: None,
+            ssh_open_mode: Default::default(),
+            direct_ssh: Vec::new(),
         }
     }
 }
@@ -543,17 +586,42 @@ mod tests {
 impl DesktopConfig {
     /// Contraseña guardada para un equipo (descifrada), si hay.
     pub fn device_password(&self, device_id: uuid::Uuid) -> Option<String> {
+        self.secret(&device_id.to_string())
+    }
+
+    /// Guarda (cifrada) o borra (`None`/vacía) la contraseña de un equipo.
+    pub fn set_device_password(&mut self, device_id: uuid::Uuid, pw: Option<&str>) {
+        self.set_secret(&device_id.to_string(), pw)
+    }
+
+    pub fn ssh_mode(&self, device_id: uuid::Uuid) -> Option<SshOpenMode> {
+        self.ssh_open_mode.get(&device_id.to_string()).copied()
+    }
+
+    pub fn set_ssh_mode(&mut self, device_id: uuid::Uuid, mode: Option<SshOpenMode>) {
+        match mode {
+            Some(m) => {
+                self.ssh_open_mode.insert(device_id.to_string(), m);
+            }
+            None => {
+                self.ssh_open_mode.remove(&device_id.to_string());
+            }
+        }
+    }
+
+    /// Secreto guardado (descifrado) por clave.
+    pub fn secret(&self, key: &str) -> Option<String> {
         use base64::Engine as _;
-        let b = self.device_passwords.get(&device_id.to_string())?;
+        let b = self.device_passwords.get(key)?;
         let raw = base64::engine::general_purpose::STANDARD.decode(b).ok()?;
         let plain = agentdesk_identity::unprotect_local_secret(&raw)?;
         String::from_utf8(plain).ok().filter(|s| !s.is_empty())
     }
 
-    /// Guarda (cifrada) o borra (`None`/vacía) la contraseña de un equipo.
-    pub fn set_device_password(&mut self, device_id: uuid::Uuid, pw: Option<&str>) {
+    /// Guarda (cifrado) o borra (`None`/vacío) un secreto.
+    pub fn set_secret(&mut self, key: &str, pw: Option<&str>) {
         use base64::Engine as _;
-        let key = device_id.to_string();
+        let key = key.to_string();
         match pw.map(str::trim).filter(|s| !s.is_empty()) {
             Some(pw) => {
                 if let Some(enc) = agentdesk_identity::protect_local_secret(pw.as_bytes()) {

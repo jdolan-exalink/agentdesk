@@ -525,6 +525,12 @@ impl Client {
                                 }
                             },
                         )))
+                        .child(item("plus-dssh", IconName::SquareTerminal, "Conexión SSH directa").on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.plus_menu_open = false;
+                                this.open_direct_ssh_dialog(None, window, cx);
+                            },
+                        )))
                         .child(item("plus-contact", IconName::UserPlus, "Agregar contacto").on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.plus_menu_open = false;
@@ -1857,6 +1863,23 @@ impl Client {
             col = col.child(r);
         }
 
+        // Conexiones SSH directas (sin agente), con su + para agregar otra.
+        col = col.child(sec(
+            "SSH directo",
+            Some(
+                icon_btn_sm("grp-dssh-add", IconName::Plus, "Nueva conexión SSH directa", false, p)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_direct_ssh_dialog(None, window, cx))),
+            ),
+        ));
+        if self.cfg.direct_ssh.is_empty() {
+            col = col.child(
+                div().px(px(10.)).py_1().text_xs().text_color(rgb(p.faint)).child("Servidores sin agente: host, usuario y listo."),
+            );
+        }
+        for r in self.direct_ssh_rows(0., p, cx) {
+            col = col.child(r);
+        }
+
         col = col
             .child(sec("Contactos", None))
             .child(
@@ -1942,6 +1965,7 @@ impl Client {
             .flex()
             .size_full()
             .min_h_0()
+            .relative()
             .children(groups_col)
             .child(content)
             .when_some(drawer, |d, dr| d.child(dr))
@@ -1951,7 +1975,8 @@ impl Client {
         let p = self.palette();
         let now = now_unix();
         let filter = self.devices_filter;
-        let compact = self.selected_device_id.is_some_and(|sid| self.devices.iter().any(|d| d.id == sid));
+        // El detalle del equipo flota encima: la tabla conserva todas sus columnas.
+        let compact = false;
 
         let mut list = div().flex().flex_col().flex_1().min_w_0().h_full();
 
@@ -2813,16 +2838,10 @@ impl Client {
         }
 
         let (l1, l2, l3, l4, l5) = (label.clone(), label.clone(), label.clone(), label.clone(), label.clone());
+        // Flota sobre la lista (no la achica ni corta los nombres).
         Some(
-            div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .w(px(320.))
-                .h_full()
-                .border_l_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.canvas))
+            side_float(p)
+                .w(px(350.))
                 .child(
                     div()
                         .flex()
@@ -2857,7 +2876,11 @@ impl Client {
                         .when(d.kind == "server", |row| {
                             row.child(
                                 icon_btn_sm("drawer-ssh", IconName::SquareTerminal, "Abrir SSH", false, p).on_click(
-                                    cx.listener(move |this, _, window, cx| this.open_ssh_prompt(did, window, cx)),
+                                    cx.listener(move |this, _, window, cx| {
+                                        if !this.try_quick_ssh(did, cx) {
+                                            this.open_ssh_prompt(did, window, cx);
+                                        }
+                                    }),
                                 ),
                             )
                         })
@@ -3359,51 +3382,39 @@ impl Client {
     pub fn render_add_hub(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         let group = self.add_hub?;
         let gname = group.and_then(|g| self.groups.iter().find(|x| x.id == g)).map(|g| g.name.clone());
-        let tile = |id: &'static str, icon: IconName, color: u32, title: &'static str, hint: &'static str| {
+        // Filas compactas, como el menú «+»: icono chico en un cuadradito de color.
+        let item = |id: &'static str, icon: IconName, color: u32, title: &'static str, hint: &'static str| {
             div()
                 .id(id)
-                .flex_1()
                 .flex()
-                .flex_col()
                 .items_center()
-                .gap(px(8.))
-                .px(px(10.))
-                .py(px(18.))
-                .rounded(px(12.))
-                .border_1()
-                .border_color(rgb(p.border))
-                .bg(rgb(p.canvas))
+                .gap(px(11.))
+                .px(px(8.))
+                .py(px(7.))
+                .rounded(px(9.))
                 .cursor_pointer()
-                .hover(|s| s.border_color(rgb(color)).bg(rgb(p.raised)))
+                .hover(|s| s.bg(rgb(p.raised)))
                 .child(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .justify_center()
-                        .size(px(48.))
-                        .rounded_full()
-                        .bg(rgba((color << 8) | 0x26))
+                        .size(px(30.))
+                        .rounded(px(8.))
+                        .bg(rgba((color << 8) | 0x24))
                         .text_color(rgb(color))
-                        .child(Icon::new(icon).size(px(24.))),
+                        .child(Icon::new(icon).size(px(16.))),
                 )
-                .child(div().text_sm().font_semibold().child(title))
-                .child(div().text_xs().text_align(TextAlign::Center).text_color(rgb(p.muted)).child(hint))
-        };
-        let extra = |id: &'static str, icon: IconName, text: &'static str| {
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .h(px(28.))
-                .px(px(10.))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .text_xs()
-                .text_color(rgb(p.muted))
-                .hover(|s| s.bg(rgb(p.raised)).text_color(rgb(p.text)))
-                .child(Icon::new(icon).size(px(14.)))
-                .child(text)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_sm().font_medium().line_height(px(18.)).child(title))
+                        .child(div().text_xs().text_color(rgb(p.muted)).truncate().child(hint)),
+                )
         };
         Some(
             div()
@@ -3413,7 +3424,7 @@ impl Client {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgba(0x00000088))
+                .bg(rgba(0x00000066))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
@@ -3422,35 +3433,33 @@ impl Client {
                     }),
                 )
                 .child(
-                    div()
+                    floating(p)
+                        .id("add-hub")
                         .flex()
                         .flex_col()
-                        .gap(px(14.))
-                        .w(px(500.))
-                        .p(px(20.))
-                        .rounded(px(14.))
-                        .border_1()
-                        .border_color(rgb(p.border))
-                        .bg(rgb(p.panel))
-                        .shadow_lg()
+                        .w(px(340.))
+                        .p(px(6.))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(10.))
-                                .child(Icon::new(IconName::Plus).size(px(18.)).text_color(rgb(p.accent)))
-                                .child(div().text_base().font_semibold().child("Agregar"))
+                                .gap(px(8.))
+                                .px(px(10.))
+                                .pt(px(6.))
+                                .pb(px(4.))
+                                .child(div().text_xs().text_color(rgb(p.faint)).child("AGREGAR"))
                                 .when_some(gname.clone(), |d, g| {
                                     d.child(
                                         div()
                                             .flex()
                                             .items_center()
-                                            .gap(px(5.))
+                                            .gap(px(4.))
+                                            .min_w_0()
                                             .text_xs()
                                             .text_color(rgb(p.muted))
-                                            .child(Icon::new(IconName::Folder).size(px(13.)))
-                                            .child(g),
+                                            .child(Icon::new(IconName::Folder).size(px(12.)))
+                                            .child(div().truncate().child(g)),
                                     )
                                 })
                                 .child(div().flex_1())
@@ -3462,52 +3471,48 @@ impl Client {
                                 ))),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .gap(px(10.))
-                                .child(
-                                    tile("add-hub-group", IconName::FolderPlus, 0xF5A524, "Grupo", "Carpeta para ordenar equipos")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.add_hub = None;
-                                            this.open_create_group_modal(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    tile("add-hub-device", IconName::Monitor, p.accent, "Dispositivo", "Registrar un equipo por ID o email")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.add_hub = None;
-                                            this.open_add_computer_modal(group, window, cx);
-                                        })),
-                                )
-                                .child(
-                                    tile("add-hub-user", IconName::UserPlus, 0x2BC46A, "Usuario", "Contacto en la libreta")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.add_hub = None;
-                                            this.open_add_contact_modal(group, window, cx);
-                                        })),
-                                ),
+                            item("add-hub-device", IconName::Monitor, p.accent, "Dispositivo", "Registrar un equipo por ID o email")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.add_hub = None;
+                                    this.open_add_computer_modal(group, window, cx);
+                                })),
                         )
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .pt(px(10.))
-                                .border_t_1()
-                                .border_color(rgb(p.border))
-                                .child(extra("add-hub-linux", IconName::SquareTerminal, "Servidor Linux").on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.add_hub = None;
-                                        this.open_agent_install(group, cx);
-                                    },
-                                )))
-                                .child(extra("add-hub-token", IconName::KeyRound, "Token de enrolamiento").on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.add_hub = None;
-                                        this.create_enrollment(cx);
-                                        this.go(Page::Devices, cx);
-                                    },
-                                ))),
+                            item("add-hub-linux", IconName::Server, 0x14B8A6, "Servidor Linux", "Instalar el agente con un comando")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.add_hub = None;
+                                    this.open_agent_install(group, cx);
+                                })),
+                        )
+                        .child(
+                            item("add-hub-ssh", IconName::SquareTerminal, 0xA855F7, "SSH directo", "Host, usuario y contraseña, sin agente")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_hub = None;
+                                    this.open_direct_ssh_dialog(None, window, cx);
+                                })),
+                        )
+                        .child(
+                            item("add-hub-group", IconName::FolderPlus, 0xF5A524, "Grupo", "Carpeta para ordenar equipos")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_hub = None;
+                                    this.open_create_group_modal(window, cx);
+                                })),
+                        )
+                        .child(
+                            item("add-hub-user", IconName::UserPlus, 0x2BC46A, "Usuario", "Contacto en la libreta")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.add_hub = None;
+                                    this.open_add_contact_modal(group, window, cx);
+                                })),
+                        )
+                        .child(div().h(px(1.)).mx(px(8.)).my(px(4.)).bg(rgb(p.border)))
+                        .child(
+                            item("add-hub-token", IconName::KeyRound, p.muted, "Token de enrolamiento", "Para instalar varios equipos a la vez")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.add_hub = None;
+                                    this.create_enrollment(cx);
+                                    this.go(Page::Devices, cx);
+                                })),
                         ),
                 ),
         )
@@ -3993,6 +3998,61 @@ impl Client {
                             }),
                         ),
                 );
+            }
+        }
+
+        // Carpeta «SSH directo»: servidores sin agente (host:puerto).
+        {
+            let collapsed = self.cfg.tree_collapsed.iter().any(|k| k == "dssh");
+            tree = tree.child(
+                div()
+                    .id("tree-g-dssh")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(36.))
+                    .px(px(8.))
+                    .ml(px(18.))
+                    .mt(px(2.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(p.raised)))
+                    .child(
+                        Icon::new(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
+                            .size(px(14.))
+                            .text_color(rgb(p.faint)),
+                    )
+                    .child(Icon::new(IconName::SquareTerminal).size(px(18.)).text_color(rgb(p.accent)))
+                    .child(div().text_sm().font_semibold().child("SSH directo"))
+                    .child(div().flex_1())
+                    .child(
+                        icon_btn_sm("tree-dssh-add", IconName::Plus, "Nueva conexión SSH directa", false, p).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_direct_ssh_dialog(None, window, cx);
+                            },
+                        )),
+                    )
+                    .child(div().text_xs().text_color(rgb(p.faint)).child(self.cfg.direct_ssh.len().to_string()))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(i) = this.cfg.tree_collapsed.iter().position(|k| k == "dssh") {
+                            this.cfg.tree_collapsed.remove(i);
+                        } else {
+                            this.cfg.tree_collapsed.push("dssh".into());
+                        }
+                        let _ = this.cfg.save(&this.config_path);
+                        cx.notify();
+                    })),
+            );
+            if !collapsed {
+                if self.cfg.direct_ssh.is_empty() {
+                    tree = tree.child(
+                        div().pl(px(70.)).py(px(6.)).text_xs().text_color(rgb(p.faint)).child("Servidores sin agente: + para agregar host y usuario"),
+                    );
+                }
+                for r in self.direct_ssh_rows(52., p, cx) {
+                    tree = tree.child(r);
+                }
             }
         }
 

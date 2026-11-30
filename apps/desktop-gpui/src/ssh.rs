@@ -327,6 +327,7 @@ impl Client {
             password: None,
             remember,
             on_password_ok: Some(on_ok),
+            direct_addr: None,
         };
         // El diálogo se cierra ya y la contraseña de la cuenta no queda en memoria del formulario.
         self.ssh_prompt = None;
@@ -380,6 +381,171 @@ impl Client {
         }
         cx.notify();
     }
+}
+
+impl Client {
+    /// Abre la terminal de un servidor según cómo se configuró en Propiedades: directo con el
+    /// usuario y la contraseña guardados, o con el login de la terminal. `false` si no tiene
+    /// nada configurado (y entonces va el diálogo de siempre).
+    pub fn try_quick_ssh(&mut self, device_id: Uuid, cx: &mut Context<Self>) -> bool {
+        use crate::config::SshOpenMode;
+        let Some(mode) = self.cfg.ssh_mode(device_id) else { return false };
+        let Some(d) = self.devices.iter().find(|d| d.id == device_id).cloned() else { return false };
+        let Some(token) = self.auth.as_ref().map(|a| a.token.clone()) else { return false };
+        let user = match mode {
+            SshOpenMode::Login => String::new(),
+            SshOpenMode::Direct => match self.cfg.ssh_users.get(&device_id.to_string()) {
+                Some(u) if valid_ssh_user(u) => u.clone(),
+                _ => return false,
+            },
+        };
+        let base = self.base_url(cx);
+        let (b2, t2) = (base.clone(), token.clone());
+        let on_ok: std::sync::Arc<dyn Fn(String, String) + Send + Sync> = std::sync::Arc::new(move |u: String, pw: String| {
+            let (b, t) = (b2.clone(), t2.clone());
+            std::thread::spawn(move || save_ssh_cred(&b, &t, device_id, &u, Some(&pw)));
+        });
+        let mut launch = crate::ssh_term::SshLaunch {
+            device_id,
+            hostname: d.hostname.clone(),
+            public_code: d.public_code.clone(),
+            user: user.clone(),
+            device_password: self.cfg.device_password(device_id),
+            server_url: base.clone(),
+            auth_token: token.clone(),
+            dark: self.dark,
+            known_fingerprint: known_fingerprint(&d.public_code),
+            on_fingerprint: std::sync::Arc::new(|code: String, fp: String| remember_fingerprint(&code, &fp)),
+            password: None,
+            remember: false,
+            on_password_ok: Some(on_ok),
+            direct_addr: None,
+        };
+        if user.is_empty() {
+            self.open_ssh_tab(launch, cx);
+            return true;
+        }
+        self.connect_status = format!("Abriendo SSH como {user}…");
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let pw = cx
+                .background_executor()
+                .spawn(async move { reveal_ssh_password(&base, &token, device_id, &user) })
+                .await;
+            this.update(cx, |this, cx| {
+                // Sin contraseña guardada, la pestaña la pide (y ofrece recordarla).
+                launch.remember = pw.is_none();
+                launch.password = pw;
+                this.connect_status.clear();
+                this.open_ssh_tab(launch, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
+    /// Clic en un servidor Linux: terminal directa si está configurada, si no el diálogo.
+    pub fn ssh_connect(&mut self, device_id: Uuid, cx: &mut Context<Self>) {
+        if self.try_quick_ssh(device_id, cx) {
+            return;
+        }
+        let Some(d) = self.devices.iter().find(|d| d.id == device_id) else { return };
+        self.ssh_status.clear();
+        self.ssh_prompt = Some((device_id, d.hostname.clone()));
+        self.load_ssh_creds(device_id, cx);
+        cx.notify();
+    }
+
+    /// Abre una conexión SSH directa guardada (host:puerto, sin agente).
+    pub fn open_direct_ssh(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(e) = self.cfg.direct_ssh.iter().find(|e| e.id == id).cloned() else { return };
+        let addr = if e.host.contains(':') && !e.host.starts_with('[') {
+            format!("[{}]:{}", e.host, e.port)
+        } else {
+            format!("{}:{}", e.host, e.port)
+        };
+        let label = format!("{}:{}", e.host, e.port);
+        let tx = self.direct_ssh_save_tx.clone();
+        let key = e.secret_key();
+        let on_ok: std::sync::Arc<dyn Fn(String, String) + Send + Sync> = std::sync::Arc::new(move |u: String, pw: String| {
+            let _ = tx.send((key.clone(), u, pw));
+        });
+        let password = if e.user.is_empty() { None } else { self.cfg.secret(&e.secret_key()) };
+        let launch = crate::ssh_term::SshLaunch {
+            device_id: e.id,
+            hostname: if e.name.trim().is_empty() { e.host.clone() } else { e.name.clone() },
+            public_code: label.clone(),
+            user: e.user.clone(),
+            device_password: None,
+            server_url: self.base_url(cx),
+            auth_token: String::new(),
+            dark: self.dark,
+            known_fingerprint: known_fingerprint(&label),
+            on_fingerprint: std::sync::Arc::new(|code: String, fp: String| remember_fingerprint(&code, &fp)),
+            remember: password.is_none(),
+            password,
+            on_password_ok: Some(on_ok),
+            direct_addr: Some(addr),
+        };
+        self.open_ssh_tab(launch, cx);
+    }
+
+    /// Contraseñas de SSH directo que entraron bien con «Recordar»: se guardan cifradas acá.
+    pub fn drain_direct_ssh_saves(&mut self, mut rx: tokio::sync::mpsc::UnboundedReceiver<(String, String, String)>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Some((key, user, pw)) = rx.recv().await {
+                let ok = this
+                    .update(cx, |this, _| {
+                        if let Some(e) = this.cfg.direct_ssh.iter_mut().find(|e| e.secret_key() == key) {
+                            if e.user.is_empty() {
+                                e.user = user;
+                            }
+                        }
+                        this.cfg.set_secret(&key, Some(&pw));
+                        let _ = this.cfg.save(&this.config_path);
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+}
+
+/// Contraseña SSH guardada en el servidor para ese usuario (si hay).
+pub fn reveal_ssh_password(base: &str, tok: &str, device_id: Uuid, user: &str) -> Option<String> {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .ok()?
+        .post(format!("{base}/api/v1/devices/{device_id}/ssh-credentials/reveal"))
+        .bearer_auth(tok)
+        .json(&serde_json::json!({ "username": user }))
+        .send()
+        .ok()
+        .filter(|r| r.status().is_success())?
+        .json::<serde_json::Value>()
+        .ok()?
+        .get("password")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Guarda o borra (`forget`) la contraseña SSH de un usuario (Propiedades del servidor).
+pub fn store_ssh_password(base: &str, tok: &str, device_id: Uuid, user: &str, password: Option<&str>, forget: bool) {
+    let _ = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .and_then(|c| {
+            c.put(format!("{base}/api/v1/devices/{device_id}/ssh-credentials"))
+                .bearer_auth(tok)
+                .json(&serde_json::json!({ "username": user, "password": password, "forget_password": forget }))
+                .send()
+        });
 }
 
 impl Client {

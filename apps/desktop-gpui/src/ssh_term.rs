@@ -18,7 +18,6 @@ use alacritty_terminal::Term;
 use futures_util::{SinkExt, StreamExt};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt;
-use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -55,6 +54,8 @@ pub struct SshLaunch {
     pub remember: bool,
     /// Se llama con (usuario, contraseña) cuando una contraseña para recordar entra bien.
     pub on_password_ok: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
+    /// Conexión SSH directa a `host:puerto` (sin agente ni relay de AgentDesk).
+    pub direct_addr: Option<String>,
 }
 
 enum Cmd {
@@ -99,6 +100,12 @@ impl Dimensions for Size {
     }
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum LoginStep {
+    User,
+    Password,
+}
+
 #[derive(PartialEq)]
 enum Phase {
     Login,
@@ -111,7 +118,6 @@ pub struct SshTerm {
     launch: SshLaunch,
     phase: Phase,
     status: String,
-    pw_in: Entity<InputState>,
     term: Term<Listener>,
     parser: Processor,
     cmd_tx: mpsc::UnboundedSender<Cmd>,
@@ -134,18 +140,15 @@ pub struct SshTerm {
     /// Contraseña para guardar cuando la sesión entre.
     pending_save: Option<String>,
     copilot: Option<Entity<crate::ai_copilot::Copilot>>,
+    /// Login estilo terminal (`login as:` / `password:`) cuando falta usuario o contraseña.
+    login_step: LoginStep,
+    login_buf: String,
+    /// El usuario se escribió en la terminal (Esc vuelve a pedirlo).
+    user_editable: bool,
 }
 
 impl SshTerm {
-    pub fn new(launch: SshLaunch, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let pw_in = cx.new(|cx| InputState::new(window, cx).placeholder("Contraseña SSH de la cuenta").masked(true));
-        cx.subscribe_in(&pw_in, window, |this, _, ev: &gpui_kit::component::input::InputEvent, window, cx| {
-            if matches!(ev, gpui_kit::component::input::InputEvent::PressEnter { .. }) {
-                this.connect(window, cx);
-            }
-        })
-        .detach();
-        pw_in.update(cx, |st, cx| st.focus(window, cx));
+    pub fn new(launch: SshLaunch, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let term = Term::new(TermConfig::default(), &Size { cols: 100, rows: 30 }, Listener(cmd_tx.clone()));
         let focus = cx.focus_handle();
@@ -153,7 +156,6 @@ impl SshTerm {
             launch,
             phase: Phase::Login,
             status: String::new(),
-            pw_in,
             term,
             parser: Processor::new(),
             cmd_tx,
@@ -172,7 +174,18 @@ impl SshTerm {
             remember: false,
             pending_save: None,
             copilot: None,
+            login_step: LoginStep::Password,
+            login_buf: String::new(),
+            user_editable: false,
         };
+        s.want_focus = true;
+        if s.launch.user.trim().is_empty() {
+            // Sin usuario: la terminal lo pide como un `login:` (y después la contraseña).
+            s.launch.user.clear();
+            s.user_editable = true;
+            s.login_step = LoginStep::User;
+            s.launch.password = None;
+        }
         s.remember = s.launch.remember;
         if let Some(pw) = s.launch.password.take() {
             // Contraseña guardada o escrita en el diálogo: conectar directo.
@@ -180,7 +193,7 @@ impl SshTerm {
                 s.pending_save = Some(pw.clone());
             }
             s.start(Some(pw), cx);
-        } else if default_key_path().is_some() {
+        } else if !s.user_editable && default_key_path().is_some() {
             // Si hay una llave SSH en el equipo, probar directo sin pedir contraseña.
             s.start(None, cx);
         }
@@ -204,19 +217,6 @@ impl SshTerm {
             let _ = tx.send(Cmd::Close);
         }
         self.closed = true;
-    }
-
-    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pw = self.pw_in.read(cx).value().to_string();
-        if pw.is_empty() {
-            self.status = "Escribí la contraseña SSH de la cuenta.".into();
-            cx.notify();
-            return;
-        }
-        self.pw_in.update(cx, |st, cx| st.set_value("", window, cx));
-        self.pending_save = if self.remember { Some(pw.clone()) } else { None };
-        self.start(Some(pw), cx);
-        window.focus(&self.focus, cx);
     }
 
     fn start(&mut self, password: Option<String>, cx: &mut Context<Self>) {
@@ -269,6 +269,9 @@ impl SshTerm {
                             }
                             Ev::AuthFailed(e) => {
                                 this.pending_save = None;
+                                this.login_step = LoginStep::Password;
+                                this.login_buf.clear();
+                                this.want_focus = true;
                                 this.phase = Phase::Login;
                                 this.live_tx = None;
                                 this.status = e;
@@ -348,7 +351,74 @@ impl SshTerm {
         (TPoint::new(Line(row as i32 - off), Column(col)), side)
     }
 
+    /// Teclas del login estilo terminal.
+    fn on_login_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        let m = &k.modifiers;
+        match k.key.as_str() {
+            "enter" => {
+                let buf = std::mem::take(&mut self.login_buf);
+                match self.login_step {
+                    LoginStep::User => {
+                        let u = buf.trim().to_string();
+                        if u.is_empty() {
+                            return;
+                        }
+                        if !crate::ssh::valid_ssh_user(&u) {
+                            self.status = "Usuario inválido (solo letras, números, punto, guion y guion bajo).".into();
+                        } else {
+                            self.launch.user = u;
+                            self.status.clear();
+                            self.login_step = LoginStep::Password;
+                        }
+                    }
+                    LoginStep::Password => {
+                        if buf.is_empty() {
+                            self.login_buf = buf;
+                            return;
+                        }
+                        self.pending_save = if self.remember { Some(buf.clone()) } else { None };
+                        self.status.clear();
+                        self.start(Some(buf), cx);
+                    }
+                }
+            }
+            "backspace" => {
+                self.login_buf.pop();
+            }
+            "escape" => {
+                self.login_buf.clear();
+                if self.user_editable && self.login_step == LoginStep::Password {
+                    self.login_step = LoginStep::User;
+                    self.launch.user.clear();
+                }
+            }
+            _ if (m.control && k.key == "v") || (m.shift && k.key == "insert") => {
+                if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    self.login_buf.push_str(t.lines().next().unwrap_or(""));
+                }
+            }
+            _ if m.control && k.key == "c" => self.login_buf.clear(),
+            _ if m.control || m.platform => return,
+            _ => {
+                if let Some(ch) = k.key_char.as_ref().filter(|s| !s.is_empty()) {
+                    self.login_buf.push_str(ch);
+                } else if k.key == "space" {
+                    self.login_buf.push(' ');
+                } else {
+                    return;
+                }
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        if self.phase == Phase::Login {
+            self.on_login_key(ev, cx);
+            return;
+        }
         if self.phase != Phase::Live {
             return;
         }
@@ -535,10 +605,14 @@ async fn run_ssh(
 ) -> Result<(), SshErr> {
     // 1) Transporte: túnel por el relay de AgentDesk (o TCP directo en la demo).
     type Io = Box<dyn ReadWrite>;
-    let (ours, session_id, pump): (Io, Option<Uuid>, Option<tokio::task::JoinHandle<()>>) = if let Some(addr) =
-        l.server_url.strip_prefix("tcp://")
-    {
-        let tcp = tokio::net::TcpStream::connect(addr).await?;
+    let direct = l.direct_addr.clone().or_else(|| l.server_url.strip_prefix("tcp://").map(str::to_string));
+    let (ours, session_id, pump): (Io, Option<Uuid>, Option<tokio::task::JoinHandle<()>>) = if let Some(addr) = direct {
+        let _ = ev.send(Ev::Status(format!("Conectando a {addr}…")));
+        let tcp = tokio::time::timeout(Duration::from_secs(15), tokio::net::TcpStream::connect(addr.as_str()))
+            .await
+            .map_err(|_| SshErr::Other(format!("{addr} no responde (¿host y puerto correctos?)")))?
+            .map_err(|e| SshErr::Other(format!("No se pudo conectar a {addr}: {e}")))?;
+        let _ = tcp.set_nodelay(true);
         (Box::new(tcp), None, None)
     } else {
         let r = reqwest::Client::new()
@@ -772,7 +846,11 @@ impl Render for SshTerm {
             .border_color(rgb(0x1E2430))
             .text_color(rgb(0xE9ECF2))
             .child(Icon::new(IconName::SquareTerminal).size(px(16.)).text_color(rgb(p.accent)))
-            .child(div().text_sm().font_semibold().child(format!("{}@{}", self.launch.user, self.launch.hostname)))
+            .child(div().text_sm().font_semibold().child(if self.launch.user.is_empty() {
+                self.launch.hostname.clone()
+            } else {
+                format!("{}@{}", self.launch.user, self.launch.hostname)
+            }))
             .child(div().text_xs().text_color(rgb(0x8C95A8)).font_family(MONO).child(self.launch.public_code.clone()))
             .child(div().flex_1())
             .child(div().text_xs().text_color(rgb(0x8C95A8)).child("Seleccionar copia · clic derecho pega · Ctrl+Shift+C/V"))
@@ -783,7 +861,7 @@ impl Render for SshTerm {
                 this.paste(cx);
                 window.focus(&this.focus, cx);
             })))
-            .child(
+            .when(self.launch.direct_addr.is_none(), |d| d.child(
                 icon_btn_sm(
                     "ssh-ai",
                     IconName::Bot,
@@ -792,74 +870,119 @@ impl Render for SshTerm {
                     p,
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_copilot(window, cx))),
-            );
+            ));
 
         let body: AnyElement = match &self.phase {
             Phase::Login | Phase::Connecting => {
+                // Login estilo terminal: `login as:` y `usuario@host's password:`.
                 let connecting = self.phase == Phase::Connecting;
+                let fg = 0xDCDFE4;
+                let dim = 0x8C95A8;
+                let cursor = || div().w(px(self.cell_w)).h(px(LINE_H - 3.)).bg(rgb(fg));
+                let line = || div().flex().items_center().h(px(LINE_H)).whitespace_nowrap();
+                let host = if self.launch.direct_addr.is_some() || self.launch.server_url.starts_with("tcp://") {
+                    // «host:puerto» → «host», como lo muestra ssh.
+                    let c = self.launch.public_code.clone();
+                    c.rsplit_once(':').map(|(h, _)| h.to_string()).unwrap_or(c)
+                } else {
+                    self.launch.hostname.clone()
+                };
+                let mut scr = div()
+                    .id("ssh-login")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .pt(px(6.))
+                    .pl(px(8.))
+                    .bg(rgb(BG))
+                    .font_family(MONO)
+                    .text_size(px(FONT_SIZE))
+                    .line_height(px(LINE_H))
+                    .text_color(rgb(fg))
+                    .cursor(CursorStyle::IBeam)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            window.focus(&this.focus, cx);
+                        }),
+                    )
+                    .child(line().text_color(rgb(dim)).child(if self.launch.direct_addr.is_some() || self.launch.server_url.starts_with("tcp://") {
+                        format!("AgentDesk · SSH directo a {} ({})", self.launch.hostname, self.launch.public_code)
+                    } else {
+                        format!("AgentDesk · SSH a {} ({}) por el relay", self.launch.hostname, self.launch.public_code)
+                    }))
+                    .child(line());
+                let typing_user = !connecting && self.login_step == LoginStep::User;
+                if self.user_editable || !self.launch.user.is_empty() {
+                    scr = scr.child(
+                        line()
+                            .child("login as: ")
+                            .child(if typing_user { self.login_buf.clone() } else { self.launch.user.clone() })
+                            .when(typing_user, |d| d.child(cursor())),
+                    );
+                }
+                if !typing_user {
+                    scr = scr.child(
+                        line()
+                            .child(format!("{}@{}'s password: ", self.launch.user, host))
+                            .when(!connecting, |d| d.child(cursor())),
+                    );
+                }
+                if connecting {
+                    scr = scr.child(line().text_color(rgb(dim)).child(if self.status.is_empty() {
+                        "Conectando…".to_string()
+                    } else {
+                        self.status.clone()
+                    }));
+                } else if !self.status.is_empty() {
+                    scr = scr.child(line()).child(line().text_color(rgb(p.warning)).child(self.status.clone()));
+                }
+                let hint = if typing_user {
+                    "Escribí el usuario y Enter"
+                } else if self.user_editable {
+                    "La contraseña no se muestra al escribir · Enter conecta · Esc cambia el usuario"
+                } else {
+                    "La contraseña no se muestra al escribir · Enter conecta"
+                };
                 div()
                     .flex_1()
+                    .min_h_0()
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgb(BG))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .w(px(380.))
-                            .p(px(20.))
-                            .rounded(px(14.))
-                            .border_1()
-                            .border_color(rgb(p.border))
-                            .bg(rgb(p.panel))
-                            .text_color(rgb(p.text))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(Icon::new(IconName::SquareTerminal).size(px(18.)).text_color(rgb(p.accent)))
-                                    .child(div().text_base().font_semibold().child(format!("{}@{}", self.launch.user, self.launch.hostname))),
-                            )
-                            .when(!connecting, |d| {
-                                d.child(Input::new(&self.pw_in).w_full().mask_toggle())
-                                    .when(self.launch.on_password_ok.is_some(), |d| {
-                                        d.child(
-                                            crate::ui::check_row(
-                                                "ssh-remember",
-                                                "Recordar la contraseña (se guarda cifrada en el servidor, solo para vos)",
-                                                self.remember,
-                                                p,
-                                            )
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.remember = !this.remember;
-                                                cx.notify();
-                                            })),
+                    .flex_col()
+                    .child(scr)
+                    .when(!connecting, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_3()
+                                .h(px(34.))
+                                .px(px(12.))
+                                .bg(rgb(0x0B0E14))
+                                .border_t_1()
+                                .border_color(rgb(0x1E2430))
+                                .text_xs()
+                                .text_color(rgb(dim))
+                                .child(div().flex_1().truncate().child(hint))
+                                .when(self.launch.on_password_ok.is_some(), |d| {
+                                    d.child(
+                                        crate::ui::check_row(
+                                            "ssh-remember",
+                                            "Recordar la contraseña (cifrada)",
+                                            self.remember,
+                                            p,
                                         )
-                                    })
-                                    .child(
-                                        primary_btn("ssh-login", Some(IconName::LogIn), "Conectar", p)
-                                            .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.remember = !this.remember;
+                                            window.focus(&this.focus, cx);
+                                            cx.notify();
+                                        })),
                                     )
-                            })
-                            .when(connecting, |d| {
-                                d.child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .text_sm()
-                                        .text_color(rgb(p.muted))
-                                        .child(Icon::new(IconName::LoaderCircle).size(px(15.)))
-                                        .child(if self.status.is_empty() { "Conectando…".to_string() } else { self.status.clone() }),
-                                )
-                            })
-                            .when(!connecting && !self.status.is_empty(), |d| {
-                                d.child(div().text_xs().text_color(rgb(p.warning)).child(self.status.clone()))
-                            }),
-                    )
+                                }),
+                        )
+                    })
                     .into_any_element()
             }
             Phase::Ended(msg) => div()
@@ -1062,6 +1185,7 @@ mod tests {
                 password: None,
                 remember: false,
                 on_password_ok: None,
+                direct_addr: None,
             };
             let (tx, rx) = mpsc::unbounded_channel();
             let (etx, mut erx) = mpsc::unbounded_channel();

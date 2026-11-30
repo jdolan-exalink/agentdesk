@@ -5,6 +5,7 @@ mod ai_context_ui;
 mod ai_copilot;
 mod config;
 mod consent_ui;
+mod direct_ssh;
 mod term_auth;
 mod file_browser;
 mod host;
@@ -671,6 +672,22 @@ pub struct Client {
     pub auto: crate::scripts_ui::AutoState,
     /// SSH a servidores Linux: equipo elegido (id, nombre) y usuario.
     pub ssh_prompt: Option<(Uuid, String)>,
+    /// Contraseñas de SSH directo para guardar (clave, usuario, contraseña).
+    pub direct_ssh_save_tx: tokio::sync::mpsc::UnboundedSender<(String, String, String)>,
+    /// Diálogo de conexión SSH directa: `Some(None)` nueva, `Some(Some(id))` editar.
+    pub direct_ssh_edit: Option<Option<Uuid>>,
+    pub dssh_name_in: Entity<InputState>,
+    pub dssh_host_in: Entity<InputState>,
+    pub dssh_port_in: Entity<InputState>,
+    pub dssh_user_in: Entity<InputState>,
+    pub dssh_pw_in: Entity<InputState>,
+    pub dssh_status: String,
+    /// Propiedades de un servidor Linux: usuario/contraseña SSH y cómo abrir la terminal.
+    pub edit_ssh_user_in: Entity<InputState>,
+    pub edit_ssh_pw_in: Entity<InputState>,
+    pub edit_ssh_mode: Option<crate::config::SshOpenMode>,
+    pub edit_ssh_has_pw: bool,
+    pub edit_ssh_pw_clear: bool,
     pub ssh_user_in: Entity<InputState>,
     pub ssh_pw_in: Entity<InputState>,
     /// Contraseña de la cuenta Linux (opcional) y si se recuerda.
@@ -775,6 +792,7 @@ impl Client {
         let (host_tx, host_rx) = mpsc::channel();
         let (viewer_end_tx, viewer_end_rx) = mpsc::channel();
 
+        let (dssh_tx, dssh_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut client = Self {
             cfg,
             config_path,
@@ -977,6 +995,19 @@ impl Client {
             script_time_in: script_inputs.3,
             auto: auto_state,
             ssh_prompt: None,
+            direct_ssh_save_tx: dssh_tx,
+            direct_ssh_edit: None,
+            dssh_name_in: mk(window, cx, "Nombre (ej. VPS producción)", "", false),
+            dssh_host_in: mk(window, cx, "Host o IP (ej. 203.0.113.10)", "", false),
+            dssh_port_in: mk(window, cx, "22", "22", false),
+            dssh_user_in: mk(window, cx, "Usuario (vacío: lo pide la terminal)", "", false),
+            dssh_pw_in: mk(window, cx, "Contraseña (opcional, se guarda cifrada)", "", true),
+            dssh_status: String::new(),
+            edit_ssh_user_in: mk(window, cx, "Usuario SSH (ej. root)", "", false),
+            edit_ssh_pw_in: mk(window, cx, "Contraseña SSH (opcional)", "", true),
+            edit_ssh_mode: None,
+            edit_ssh_has_pw: false,
+            edit_ssh_pw_clear: false,
             ssh_user_in: mk(window, cx, "usuario (ej. root)", "root", false),
             ssh_pw_in: mk(window, cx, "contraseña del servidor en AgentDesk", "", true),
             ssh_linux_pw_in: mk(window, cx, "contraseña de la cuenta (opcional)", "", true),
@@ -1168,6 +1199,7 @@ impl Client {
                 }
             })
             .detach();
+        client.drain_direct_ssh_saves(dssh_rx, cx);
 
         client
     }
@@ -1843,9 +1875,7 @@ impl Client {
             .find(|d| d.kind == "server" && normalize_conn_code(&d.public_code) == norm)
             .cloned()
         {
-            self.ssh_status.clear();
-            self.ssh_prompt = Some((d.id, d.hostname));
-            cx.notify();
+            self.ssh_connect(d.id, cx);
             return;
         }
 
@@ -2066,9 +2096,7 @@ impl Client {
             .find(|d| d.kind == "server" && normalize_conn_code(&d.public_code) == norm)
             .cloned()
         {
-            self.ssh_status.clear();
-            self.ssh_prompt = Some((d.id, d.hostname));
-            cx.notify();
+            self.ssh_connect(d.id, cx);
             return;
         }
         let base = self.base_url(cx);
@@ -2209,9 +2237,8 @@ impl Client {
     ) {
         // Los servidores Linux no tienen pantalla: "conectar" abre SSH.
         if self.devices.iter().any(|d| d.id == device_id && d.kind == "server") {
-            self.ssh_status.clear();
-            self.ssh_prompt = Some((device_id, label));
-            cx.notify();
+            let _ = label;
+            self.ssh_connect(device_id, cx);
             return;
         }
         if self.auth.is_none() {
@@ -3267,6 +3294,47 @@ impl Client {
         let ph = if has_pw { "Guardada · escribí otra para cambiarla" } else { "Contraseña fija del equipo (opcional)" };
         self.edit_password_in = cx.new(|cx| InputState::new(window, cx).placeholder(ph).masked(true));
         self.edit_pw_clear = false;
+        // Servidor Linux: usuario/contraseña SSH y cómo se abre la terminal.
+        let ssh_user = device_id.and_then(|did| self.cfg.ssh_users.get(&did.to_string()).cloned()).unwrap_or_default();
+        self.edit_ssh_user_in = cx.new(|cx| InputState::new(window, cx).placeholder("Usuario SSH (ej. root)").default_value(ssh_user.clone()));
+        self.edit_ssh_pw_in = cx.new(|cx| InputState::new(window, cx).placeholder("Contraseña SSH (opcional)").masked(true));
+        self.edit_ssh_mode = device_id.and_then(|did| self.cfg.ssh_mode(did));
+        self.edit_ssh_has_pw = false;
+        self.edit_ssh_pw_clear = false;
+        if let (Some(did), Some(tok), true) = (
+            device_id,
+            self.auth.as_ref().map(|a| a.token.clone()),
+            dev_ref.is_some_and(|d| d.kind == "server") && !ssh_user.is_empty(),
+        ) {
+            let base = self.base_url(cx);
+            cx.spawn(async move |this, cx| {
+                let list = cx
+                    .background_executor()
+                    .spawn(async move {
+                        reqwest::blocking::Client::builder()
+                            .timeout(Duration::from_secs(10))
+                            .build()
+                            .ok()?
+                            .get(format!("{base}/api/v1/devices/{did}/ssh-credentials"))
+                            .bearer_auth(tok)
+                            .send()
+                            .ok()
+                            .filter(|r| r.status().is_success())?
+                            .json::<Vec<crate::ssh::SshCred>>()
+                            .ok()
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    if this.editing_device.as_ref().is_some_and(|(d, _, _)| *d == Some(did)) {
+                        this.edit_ssh_has_pw =
+                            list.unwrap_or_default().iter().any(|c| c.username == ssh_user && c.has_password);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
         self.editing_device = Some((device_id, existing.map(|a| a.id).or(agenda_id), label));
         cx.notify();
     }
@@ -3385,8 +3453,38 @@ impl Client {
         .detach();
     }
 
+    /// Propiedades de un servidor Linux: usuario y contraseña SSH (la contraseña, cifrada en
+    /// el servidor) y cómo se abre la terminal.
+    fn save_ssh_profile(&mut self, did: Uuid, cx: &mut Context<Self>) {
+        use crate::config::SshOpenMode;
+        let user = self.edit_ssh_user_in.read(cx).value().trim().to_string();
+        let pw = self.edit_ssh_pw_in.read(cx).value().to_string();
+        let mut mode = self.edit_ssh_mode;
+        if user.is_empty() || !crate::ssh::valid_ssh_user(&user) {
+            self.cfg.ssh_users.remove(&did.to_string());
+            if mode == Some(SshOpenMode::Direct) {
+                // Sin usuario no se puede entrar directo: queda el login de la terminal.
+                mode = Some(SshOpenMode::Login);
+            }
+        } else {
+            self.cfg.ssh_users.insert(did.to_string(), user.clone());
+        }
+        self.cfg.set_ssh_mode(did, mode);
+        let Some(tok) = self.auth.as_ref().map(|a| a.token.clone()) else { return };
+        if user.is_empty() || !crate::ssh::valid_ssh_user(&user) {
+            return;
+        }
+        let base = self.base_url(cx);
+        let forget = self.edit_ssh_pw_clear && pw.is_empty();
+        if !pw.is_empty() || forget {
+            std::thread::spawn(move || {
+                crate::ssh::store_ssh_password(&base, &tok, did, &user, Some(pw.as_str()).filter(|p| !p.is_empty()), forget)
+            });
+        }
+    }
+
     pub fn save_device_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(auth) = &self.auth else { return };
+        let Some(tok) = self.auth.as_ref().map(|a| a.token.clone()) else { return };
         let Some((device_id, agenda_id, _)) = self.editing_device.take() else { return };
         let alias = self.agenda_alias_in.read(cx).value().trim().to_string();
         if alias.is_empty() {
@@ -3409,6 +3507,9 @@ impl Client {
             } else if self.edit_pw_clear {
                 self.cfg.set_device_password(did, None);
             }
+            if self.devices.iter().any(|d| d.id == did && d.kind == "server") {
+                self.save_ssh_profile(did, cx);
+            }
             let _ = self.cfg.save(&self.config_path);
             // Se ve al instante, sin esperar la recarga del servidor.
             if let Some(d) = self.devices.iter_mut().find(|d| d.id == did) {
@@ -3430,7 +3531,7 @@ impl Client {
         self.agenda_notes_in = cx.new(|cx| InputState::new(window, cx).placeholder("Notas (horario, detalles)"));
 
         let base = self.base_url(cx);
-        let tok = auth.token.clone();
+        let _ = &tok;
         let payload = UpsertAddressBookRequest {
             device_id,
             group_id,
@@ -5072,16 +5173,10 @@ impl Client {
     fn render_ai_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let connected = self.is_ai_connected();
-        div()
-            .flex()
-            .flex_col()
-            .w(px(360.))
-            .h_full()
+        crate::ui::side_float(p)
+            .id("ai-panel")
             .p_4()
             .gap_3()
-            .border_l_1()
-            .border_color(rgb(p.border))
-            .bg(rgb(p.panel))
             .child(
                 div()
                     .flex()
@@ -5711,6 +5806,7 @@ impl Render for Client {
         let ai_cfg_pop = self.render_ai_config_popup(p, cx);
         let ssh_pop = self.render_ssh_popup(p, cx);
         let agent_pop = self.render_agent_install_popup(p, cx);
+        let dssh_pop = self.render_direct_ssh_dialog(p, cx);
         let rail = self.render_rail(cx);
         let topbar = self.render_topbar(cx);
         let page = self.render_page(cx);
@@ -5748,6 +5844,7 @@ impl Render for Client {
                             .flex()
                             .flex_1()
                             .min_h_0()
+                            .relative()
                             .child(if full_bleed {
                                 div().flex_1().min_w_0().h_full().child(page).into_any_element()
                             } else {
@@ -5761,6 +5858,22 @@ impl Render for Client {
                                     .overflow_y_scrollbar()
                                     .child(page)
                                     .into_any_element()
+                            })
+                            // Notificaciones e IA flotan sobre la página (no la achican).
+                            .when(show_notif, |this| {
+                                this.child(
+                                    div()
+                                        .id("notif-backdrop")
+                                        .absolute()
+                                        .inset_0()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.show_notifications = false;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                )
                             })
                             .when(show_ai, |this| this.child(self.render_ai_panel(cx)))
                             .when(show_notif, |this| this.child(self.render_notifications_panel(cx))),
@@ -5790,6 +5903,7 @@ impl Render for Client {
             .when_some(ai_cfg_pop, |this, pop| this.child(pop))
             .when_some(ssh_pop, |this, pop| this.child(pop))
             .when_some(agent_pop, |this, pop| this.child(pop))
+            .when_some(dssh_pop, |this, pop| this.child(pop))
             // Versión instalada, discreta abajo a la derecha.
             .child(
                 div()
@@ -6558,6 +6672,7 @@ impl Client {
         let os_name = dev.as_ref().map(|d| d.os_name.clone()).unwrap_or_default();
         let kind = dev.as_ref().map(|d| d.kind.clone()).unwrap_or_default();
         let online = dev.as_ref().is_some_and(|d| d.status.to_lowercase().contains("online"));
+        let is_server = kind == "server";
 
         let section = |icon: IconName, title: &'static str| {
             div()
@@ -6640,7 +6755,7 @@ impl Client {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(section(IconName::KeyRound, "CONTRASEÑA FIJA"))
+                        .child(section(IconName::KeyRound, if is_server { "CONTRASEÑA DE SESIÓN" } else { "CONTRASEÑA FIJA" }))
                         .when(has_pw, |d| {
                             d.child(
                                 div()
@@ -6673,8 +6788,108 @@ impl Client {
                     div()
                         .text_xs()
                         .text_color(rgb(p.faint))
-                        .child("Si el cliente tiene una contraseña fija, guardala acá: Conectar la usa sin preguntar. Se guarda cifrada solo en esta PC."),
+                        .child(if is_server {
+                            "La contraseña de acceso del servidor (la del agente). La terminal la usa sin preguntar. Se guarda cifrada solo en esta PC."
+                        } else {
+                            "Si el cliente tiene una contraseña fija, guardala acá: Conectar la usa sin preguntar. Se guarda cifrada solo en esta PC."
+                        }),
                 )
+        });
+
+        let ssh_section = (is_server && did_opt.is_some()).then(|| {
+            use crate::config::SshOpenMode;
+            let mode = self.edit_ssh_mode;
+            let has = self.edit_ssh_has_pw && !self.edit_ssh_pw_clear;
+            let chip = |id: &'static str, icon: IconName, text: &'static str, on: bool| {
+                div()
+                    .id(id)
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.))
+                    .h(px(32.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .border_1()
+                    .border_color(rgb(if on { p.accent } else { p.border }))
+                    .bg(rgb(if on { p.active } else { p.raised }))
+                    .text_color(rgb(if on { p.text } else { p.muted }))
+                    .hover(|s| s.text_color(rgb(p.text)))
+                    .child(Icon::new(icon).size(px(14.)))
+                    .child(text)
+            };
+            let hint = match mode {
+                None => "Al abrir la terminal aparece el diálogo de SSH para elegir el usuario.",
+                Some(SshOpenMode::Direct) => "Entra directo con este usuario y su contraseña guardada (si no hay, la terminal la pide).",
+                Some(SshOpenMode::Login) => "La terminal se abre y pide usuario y contraseña, como un login de consola.",
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(section(IconName::SquareTerminal, "TERMINAL SSH"))
+                        .when(has, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_xs()
+                                    .text_color(rgb(p.success))
+                                    .child(Icon::new(IconName::ShieldCheck).size(px(13.)))
+                                    .child("Contraseña SSH guardada"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(chip("ed-ssh-ask", IconName::MessageSquare, "Diálogo", mode.is_none()).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.edit_ssh_mode = None;
+                                cx.notify();
+                            },
+                        )))
+                        .child(chip("ed-ssh-direct", IconName::LogIn, "Entrar directo", mode == Some(SshOpenMode::Direct)).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.edit_ssh_mode = Some(SshOpenMode::Direct);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(chip("ed-ssh-login", IconName::SquareTerminal, "Login en la terminal", mode == Some(SshOpenMode::Login)).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.edit_ssh_mode = Some(SshOpenMode::Login);
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .when(mode != Some(SshOpenMode::Login), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().w(px(170.)).flex_none().child(Input::new(&self.edit_ssh_user_in).prefix(Icon::new(IconName::User).size(px(15.)))))
+                            .child(div().flex_1().child(Input::new(&self.edit_ssh_pw_in).mask_toggle().prefix(Icon::new(IconName::Lock).size(px(15.)))))
+                            .when(has, |d| {
+                                d.child(icon_btn("ed-ssh-pw-del", IconName::Trash, "Olvidar la contraseña SSH guardada", false, p).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.edit_ssh_pw_clear = true;
+                                        cx.notify();
+                                    }),
+                                ))
+                            }),
+                    )
+                })
+                .child(div().text_xs().text_color(rgb(p.faint)).child(hint))
         });
 
         let icons = [
@@ -6827,6 +7042,7 @@ impl Client {
                                 .py(px(18.))
                                 .child(data)
                                 .when_some(password, |d, pw| d.child(pw))
+                                .when_some(ssh_section, |d, x| d.child(x))
                                 .child(appearance)
                                 .child(folder),
                         )
@@ -7532,7 +7748,8 @@ fn main() {
     if let Some(i) = std::env::args().position(|a| a == "--ssh-demo") {
         let args: Vec<String> = std::env::args().collect();
         let addr = args.get(i + 1).cloned().unwrap_or_else(|| "127.0.0.1:22".into());
-        let user = args.get(i + 2).cloned().unwrap_or_else(|| "root".into());
+        // «-» deja el usuario vacío: la terminal lo pide (login estilo consola).
+        let user = args.get(i + 2).cloned().map(|u| if u == "-" { String::new() } else { u }).unwrap_or_else(|| "root".into());
         application().with_assets(crate::os_icons::AppAssets).run(move |cx| {
             gpui_kit::init(cx);
             let launch = crate::ssh_term::SshLaunch {
@@ -7549,6 +7766,7 @@ fn main() {
                 password: std::env::var("AGENTDESK_SSH_DEMO_PW").ok(),
                 remember: false,
                 on_password_ok: None,
+                direct_addr: None,
             };
             session_tabs::open_session_window(true, None, "SSH demo".into(), cx, move |window, cx| {
                 vec![session_tabs::Tab::Ssh(cx.new(|cx| crate::ssh_term::SshTerm::new(launch, window, cx)))]
@@ -8034,6 +8252,40 @@ impl Client {
                 })
                 .collect();
         }
+        // Conexiones SSH directas de ejemplo (la demo usa su propio LOCALAPPDATA).
+        if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| ["dssh", "dsshtree", "addhub", "drawer", "ai", "notifpop", "sshprops"].contains(&v.as_str())) {
+            self.cfg.direct_ssh = vec![
+                crate::config::DirectSsh { id: Uuid::from_u128(901), name: "VPS producción".into(), host: "203.0.113.10".into(), port: 22, user: "root".into() },
+                crate::config::DirectSsh { id: Uuid::from_u128(902), name: "Router borde".into(), host: "10.1.1.1".into(), port: 2222, user: String::new() },
+            ];
+        }
+        match std::env::var("AGENTDESK_DEMO_PAGE").unwrap_or_default().as_str() {
+            // Agregar compacto.
+            "addhub" => self.add_hub = Some(Some(Uuid::from_u128(1))),
+            // Dispositivos en lista con el detalle flotando encima.
+            "drawer" => {
+                self.cfg.devices_tree = false;
+                self.selected_device_id = self.devices.get(1).map(|d| d.id);
+            }
+            "ai" => self.show_ai = true,
+            "notifpop" => {
+                self.cfg.devices_tree = false;
+                self.show_notifications = true;
+            }
+            "dssh" => self.direct_ssh_edit = Some(None),
+            "dsshtree" => self.cfg.tree_collapsed = self.groups.iter().map(|g| g.id.to_string()).collect(),
+            "sshprops" => {
+                if let Some(d) = self.devices.iter().find(|d| d.kind == "server").cloned() {
+                    self.edit_icon_kind = "server".into();
+                    self.edit_ssh_mode = Some(crate::config::SshOpenMode::Direct);
+                    self.edit_ssh_has_pw = true;
+                    self.cfg.ssh_users.insert(d.id.to_string(), "root".into());
+                    self.editing_device = Some((Some(d.id), None, d.hostname.clone()));
+
+                }
+            }
+            _ => {}
+        }
         // AGENTDESK_DEMO_PAGE=sshprompt: diálogo SSH con dos usuarios guardados.
         if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "sshprompt") {
             if let Some(d) = self.devices.iter().find(|d| d.kind == "server").cloned() {
@@ -8065,7 +8317,9 @@ impl Client {
         }
         // AGENTDESK_DEMO_PAGE=rmm-metrics|rmm-inventory|rmm-services|term|auth: panel del
         // equipo con datos reales de esta PC, la terminal emergente o el pedido de contraseña.
-        if let Ok(pg) = std::env::var("AGENTDESK_DEMO_PAGE") {
+        if let Ok(pg) = std::env::var("AGENTDESK_DEMO_PAGE").map(|v| v).and_then(|v| {
+            if ["dssh", "dsshtree", "addhub", "drawer", "ai", "notifpop", "sshprops"].contains(&v.as_str()) { Err(std::env::VarError::NotPresent) } else { Ok(v) }
+        }) {
             if let Some(d) = self.devices.get(1).cloned() {
                 self.selected_device_id = Some(d.id);
                 self.rmm_device_idx = 1;

@@ -1,0 +1,278 @@
+//! Conexiones SSH directas (host:puerto, sin agente). Se guardan en esta PC; la
+//! contraseña, cifrada con la clave del usuario (DPAPI en Windows).
+
+use crate::ssh::valid_ssh_user;
+use crate::theme::Palette;
+use crate::ui::*;
+use crate::Client;
+use gpui_kit::assets::IconName;
+use gpui_kit::base::StyledExt;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
+use uuid::Uuid;
+
+impl Client {
+    pub fn open_direct_ssh_dialog(&mut self, id: Option<Uuid>, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_hub = None;
+        self.plus_menu_open = false;
+        let e = id.and_then(|id| self.cfg.direct_ssh.iter().find(|e| e.id == id).cloned());
+        let has_pw = e.as_ref().is_some_and(|e| self.cfg.device_passwords.contains_key(&e.secret_key()));
+        let mk = |window: &mut Window, cx: &mut Context<Self>, ph: &'static str, val: String, mask: bool| {
+            cx.new(|cx| {
+                let mut st = InputState::new(window, cx).placeholder(ph);
+                if !val.is_empty() {
+                    st = st.default_value(val);
+                }
+                if mask {
+                    st = st.masked(true);
+                }
+                st
+            })
+        };
+        let name = e.as_ref().map(|e| e.name.clone()).unwrap_or_default();
+        let host = e.as_ref().map(|e| e.host.clone()).unwrap_or_default();
+        let port = e.as_ref().map(|e| e.port.to_string()).unwrap_or_else(|| "22".into());
+        let user = e.as_ref().map(|e| e.user.clone()).unwrap_or_default();
+        self.dssh_name_in = mk(window, cx, "Nombre (ej. VPS producción)", name, false);
+        self.dssh_host_in = mk(window, cx, "Host o IP", host, false);
+        self.dssh_port_in = mk(window, cx, "22", port, false);
+        self.dssh_user_in = mk(window, cx, "Usuario (vacío: lo pide la terminal)", user, false);
+        let ph = if has_pw { "Guardada · escribí otra para cambiarla" } else { "Contraseña (opcional)" };
+        self.dssh_pw_in = mk(window, cx, ph, String::new(), true);
+        self.dssh_status.clear();
+        self.direct_ssh_edit = Some(id);
+        self.dssh_host_in.update(cx, |st, cx| st.focus(window, cx));
+        cx.notify();
+    }
+
+    fn save_direct_ssh(&mut self, connect: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.direct_ssh_edit else { return };
+        let mut host = self.dssh_host_in.read(cx).value().trim().trim_start_matches("ssh://").to_string();
+        let mut user = self.dssh_user_in.read(cx).value().trim().to_string();
+        // «usuario@host» en el campo del host también vale.
+        if let Some((u, h)) = host.clone().split_once('@') {
+            if user.is_empty() {
+                user = u.to_string();
+            }
+            host = h.to_string();
+        }
+        let port_txt = self.dssh_port_in.read(cx).value().trim().to_string();
+        let port: u16 = if port_txt.is_empty() { 22 } else { port_txt.parse().unwrap_or(0) };
+        if host.is_empty() || host.contains(char::is_whitespace) || host.contains('/') {
+            self.dssh_status = "Escribí el host o la IP del servidor.".into();
+            cx.notify();
+            return;
+        }
+        if port == 0 {
+            self.dssh_status = "Puerto inválido.".into();
+            cx.notify();
+            return;
+        }
+        if !user.is_empty() && !valid_ssh_user(&user) {
+            self.dssh_status = "Usuario inválido (solo letras, números, punto, guion y guion bajo).".into();
+            cx.notify();
+            return;
+        }
+        let name = self.dssh_name_in.read(cx).value().trim().to_string();
+        let pw = self.dssh_pw_in.read(cx).value().to_string();
+        let id = id.unwrap_or_else(Uuid::new_v4);
+        let entry = crate::config::DirectSsh { id, name, host, port, user };
+        if let Some(e) = self.cfg.direct_ssh.iter_mut().find(|e| e.id == id) {
+            *e = entry.clone();
+        } else {
+            self.cfg.direct_ssh.push(entry.clone());
+        }
+        if !pw.is_empty() {
+            self.cfg.set_secret(&entry.secret_key(), Some(&pw));
+        }
+        let _ = self.cfg.save(&self.config_path);
+        self.direct_ssh_edit = None;
+        self.dssh_status.clear();
+        if connect {
+            self.open_direct_ssh(id, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn delete_direct_ssh(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if let Some(e) = self.cfg.direct_ssh.iter().find(|e| e.id == id).cloned() {
+            self.cfg.set_secret(&e.secret_key(), None);
+        }
+        self.cfg.direct_ssh.retain(|e| e.id != id);
+        let _ = self.cfg.save(&self.config_path);
+        if self.direct_ssh_edit == Some(Some(id)) {
+            self.direct_ssh_edit = None;
+        }
+        cx.notify();
+    }
+
+    /// Filas de las conexiones SSH directas (libreta en lista y en árbol).
+    pub fn direct_ssh_rows(&mut self, indent: f32, p: Palette, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
+        let entries = self.cfg.direct_ssh.clone();
+        entries
+            .into_iter()
+            .map(|e| {
+                let id = e.id;
+                let has_pw = self.cfg.device_passwords.contains_key(&e.secret_key());
+                let target = if e.user.is_empty() {
+                    format!("{}:{}", e.host, e.port)
+                } else {
+                    format!("{}@{}:{}", e.user, e.host, e.port)
+                };
+                let title = if e.name.trim().is_empty() { e.host.clone() } else { e.name.clone() };
+                div()
+                    .id(SharedString::from(format!("dssh-{id}")))
+                    .group("dssh-row")
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .h(px(38.))
+                    .pl(px(10. + indent))
+                    .pr(px(4.))
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .hover(|s| s.bg(rgb(p.raised)).text_color(rgb(p.text)))
+                    .child(Icon::new(IconName::SquareTerminal).size(px(16.)).text_color(rgb(p.accent)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().truncate().line_height(px(16.)).child(title))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .line_height(px(13.))
+                                    .font_family(MONO)
+                                    .text_color(rgb(p.faint))
+                                    .child(target),
+                            ),
+                    )
+                    .when(has_pw, |d| d.child(Icon::new(IconName::KeyRound).size(px(12.)).text_color(rgb(p.faint))))
+                    .child(
+                        div().invisible().group_hover("dssh-row", |s| s.visible()).child(
+                            icon_btn_sm(SharedString::from(format!("dssh-ed-{id}")), IconName::Pencil, "Editar", false, p).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_direct_ssh_dialog(Some(id), window, cx);
+                                }),
+                            ),
+                        ),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_direct_ssh(id, cx)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, _, window, cx| this.open_direct_ssh_dialog(Some(id), window, cx)),
+                    )
+            })
+            .collect()
+    }
+
+    pub fn render_direct_ssh_dialog(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let id = self.direct_ssh_edit?;
+        let editing = id.is_some();
+        let has_pw = id
+            .and_then(|id| self.cfg.direct_ssh.iter().find(|e| e.id == id))
+            .is_some_and(|e| self.cfg.device_passwords.contains_key(&e.secret_key()));
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(34.))
+                    .rounded(px(9.))
+                    .bg(rgba((p.accent << 8) | 0x22))
+                    .text_color(rgb(p.accent))
+                    .child(Icon::new(IconName::SquareTerminal).size(px(18.))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_base().font_semibold().child(if editing {
+                        "Conexión SSH directa"
+                    } else {
+                        "Nueva conexión SSH directa"
+                    }))
+                    .child(div().text_xs().text_color(rgb(p.muted)).child("Desde esta PC al servidor, sin agente de AgentDesk")),
+            )
+            .child(icon_btn_sm("dssh-close", IconName::X, "Cerrar", false, p).on_click(cx.listener(|this, _, _, cx| {
+                this.direct_ssh_edit = None;
+                cx.notify();
+            })));
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .pt(px(4.))
+            .when_some(id, |d, id| {
+                d.child(
+                    ghost_btn("dssh-del", Some(IconName::Trash), "Eliminar", p)
+                        .on_click(cx.listener(move |this, _, _, cx| this.delete_direct_ssh(id, cx))),
+                )
+            })
+            .child(div().flex_1())
+            .child(ghost_btn("dssh-save", None, "Guardar", p).on_click(cx.listener(|this, _, _, cx| this.save_direct_ssh(false, cx))))
+            .child(
+                primary_btn("dssh-connect", Some(IconName::SquareTerminal), "Guardar y conectar", p)
+                    .on_click(cx.listener(|this, _, _, cx| this.save_direct_ssh(true, cx))),
+            );
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x0000009A))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.direct_ssh_edit = None;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    floating(p)
+                        .id("dssh-dialog")
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .w(px(440.))
+                        .p(px(20.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(header)
+                        .child(Input::new(&self.dssh_name_in).prefix(Icon::new(IconName::Tag).size(px(15.))))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .child(div().flex_1().child(Input::new(&self.dssh_host_in).prefix(Icon::new(IconName::Globe).size(px(15.)))))
+                                .child(div().w(px(84.)).child(Input::new(&self.dssh_port_in).prefix(Icon::new(IconName::Hash).size(px(14.))))),
+                        )
+                        .child(Input::new(&self.dssh_user_in).prefix(Icon::new(IconName::User).size(px(15.))))
+                        .child(Input::new(&self.dssh_pw_in).mask_toggle().prefix(Icon::new(IconName::Lock).size(px(15.))))
+                        .child(div().text_xs().text_color(rgb(p.faint)).child(if has_pw {
+                            "La contraseña está guardada cifrada en esta PC. Sin usuario, la terminal pide usuario y contraseña."
+                        } else {
+                            "Sin contraseña, la terminal la pide al conectar (y podés recordarla). Sin usuario, pide los dos."
+                        }))
+                        .when(!self.dssh_status.is_empty(), |d| {
+                            d.child(div().text_xs().text_color(rgb(p.warning)).child(self.dssh_status.clone()))
+                        })
+                        .child(footer),
+                ),
+        )
+    }
+}

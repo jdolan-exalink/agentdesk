@@ -4,6 +4,18 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.15 — 2026-11-30
+- Mac y Linux reciben las actualizaciones: el aviso «Actualización disponible» ahora aparece también ahí (antes solo en Windows).
+- Linux: la actualización reemplaza el AppImage completo y AgentDesk se vuelve a abrir solo.
+- Mac: al actualizar se abre el dmg nuevo para arrastrar AgentDesk a Aplicaciones.
+
+## 0.2.14 — 2026-11-30
+- Servidores Linux: en Propiedades hay una sección «Terminal SSH» para guardar el usuario y la contraseña SSH (cifrada en el servidor) junto con la contraseña de sesión, y elegir cómo se abre la terminal: con el diálogo de siempre, entrando directo o con un login en la terminal.
+- Login estilo consola en la terminal SSH: si falta el usuario o la contraseña, la terminal pide «login as:» y después la contraseña, como una consola.
+- SSH directo: guardá host, puerto, usuario y contraseña de servidores sin agente y abrí la terminal con un clic. Aparecen en la libreta (lista y árbol), en Agregar y en el menú +. Se guardan cifrados en esta PC.
+- Notificaciones, IA y el detalle del equipo ahora flotan encima de la pantalla en vez de achicarla: la tabla de equipos ya no pierde columnas ni corta los nombres.
+- Agregar es más compacto, como el menú +, con Servidor Linux y SSH directo como opciones propias.
+
 ## 0.2.13 — 2026-11-30
 - Seguridad: toda conexión pide el ID y la contraseña del equipo. Ya no se entra sin contraseña al reconectar desde Recientes, por ID o desde la libreta (solo la reconexión automática de una pestaña que se cortó sigue sin pedirla).
 - La contraseña guardada en Propiedades se usa también al conectar por ID o desde Recientes.

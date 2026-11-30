@@ -141,6 +141,16 @@ fn dir_writable(dir: &Path) -> bool {
     ok
 }
 
+/// Lo que hay que reemplazar al actualizar: el ejecutable, o en Linux el AppImage entero
+/// (el exe en uso vive dentro del AppImage montado, de solo lectura).
+fn install_target() -> Result<PathBuf, String> {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    if let Some(p) = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file()) {
+        return Ok(p);
+    }
+    current_exe()
+}
+
 fn current_exe() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|e| e.to_string())
 }
@@ -152,7 +162,7 @@ fn old_exe_path(exe: &Path) -> PathBuf {
 /// Descarga a un temporal hasheando en streaming; solo deja el archivo final si
 /// el tamaño y el SHA-256 coinciden con el manifiesto firmado.
 pub fn download_verified(base: &str, info: &UpdateInfo, progress: &AtomicU64) -> Result<PathBuf, String> {
-    let exe = current_exe()?;
+    let exe = install_target()?;
     let exe_dir = exe.parent().map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
     let dir = if dir_writable(&exe_dir) { exe_dir } else { std::env::temp_dir() };
     download_verified_to(&dir, base, info, progress)
@@ -248,7 +258,7 @@ pub fn install_and_relaunch(new_exe: &Path) -> Result<(), InstallError> {
         }
     }
 
-    let exe = current_exe().map_err(InstallError::Other)?;
+    let exe = install_target().map_err(InstallError::Other)?;
     swap_in(&exe, new_exe)?;
     let old = old_exe_path(&exe);
 
@@ -275,7 +285,7 @@ pub(crate) fn swap_in(exe: &Path, new_exe: &Path) -> Result<(), InstallError> {
     let old = old_exe_path(exe);
     let _ = std::fs::remove_file(&old);
     if let Err(e) = std::fs::rename(&exe, &old) {
-        return Err(if e.kind() == std::io::ErrorKind::PermissionDenied {
+        return Err(if matches!(e.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) {
             InstallError::NoPermission
         } else {
             InstallError::Other(format!("no pude apartar el ejecutable actual: {e}"))
@@ -355,7 +365,7 @@ pub fn after_update_startup() {
     {
         wait_for_process_exit(pid, Duration::from_secs(30));
     }
-    if let Ok(exe) = current_exe() {
+    if let Ok(exe) = install_target() {
         let old = old_exe_path(&exe);
         if old.exists() {
             std::thread::spawn(move || {
