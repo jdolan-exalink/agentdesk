@@ -374,6 +374,27 @@ pub fn floating(p: Palette) -> Div {
         .shadow_lg()
 }
 
+/// Panel lateral flotante (IA, notificaciones, detalle del equipo): queda por encima de la
+/// página, pegado a la derecha, sin achicar lo de abajo.
+pub fn side_float(p: Palette) -> Div {
+    div()
+        .absolute()
+        .top(px(6.))
+        .right(px(10.))
+        .bottom(px(10.))
+        .w(px(370.))
+        .flex()
+        .flex_col()
+        .rounded(px(14.))
+        .border_1()
+        .border_color(rgb(p.line2))
+        .bg(rgb(p.panel))
+        .shadow_2xl()
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+}
+
 /// Agrupa un ID numérico en bloques de 3 ("482119730" → "482 119 730").
 pub fn group_id(raw: &str) -> String {
     let clean: String = raw.chars().filter(|c| !c.is_whitespace()).collect();

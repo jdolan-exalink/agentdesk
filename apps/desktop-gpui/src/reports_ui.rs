@@ -720,16 +720,10 @@ impl Client {
         let warn = alerts.iter().filter(|a| a.status != "resolved" && a.severity != "critical").count();
         let rows: Vec<Div> = alerts.iter().map(|a| self.alert_row(a, true, "nf", cx)).collect();
 
-        div()
-            .flex()
-            .flex_col()
-            .w(px(360.))
-            .h_full()
+        crate::ui::side_float(p)
+            .id("notif-panel")
             .p_4()
             .gap_3()
-            .border_l_1()
-            .border_color(rgb(p.border))
-            .bg(rgb(p.panel))
             .child(
                 div()
                     .flex()
