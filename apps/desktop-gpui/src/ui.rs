@@ -10,8 +10,16 @@ use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-/// Familia monoespaciada para IDs, contraseñas y métricas.
+/// Familia monoespaciada para IDs, contraseñas y métricas. Consolas solo existe en Windows:
+/// en Mac y Linux caía en otra fuente más alta y cortaba el texto (el «ID del asociado»), así
+/// que ahí se usa IBM Plex Mono, que viene con la app (`MONO_FONT_BYTES`).
+#[cfg(windows)]
 pub const MONO: &str = "Consolas";
+#[cfg(not(windows))]
+pub const MONO: &str = "IBM Plex Mono";
+
+/// IBM Plex Mono (OFL), para cargar con `add_fonts` junto a Inter.
+pub const MONO_FONT_BYTES: &[u8] = include_bytes!("../../desktop/assets/fonts/IBMPlexMono-Regular.ttf");
 
 /// Constructor de tooltip de texto para `.tooltip(...)`.
 pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {

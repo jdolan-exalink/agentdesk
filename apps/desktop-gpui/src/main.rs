@@ -7416,7 +7416,7 @@ fn main() {
             cx.text_system()
                 .add_fonts(vec![Cow::Borrowed(
                     include_bytes!("../../desktop/assets/fonts/Inter.ttf").as_slice(),
-                )])
+                ), Cow::Borrowed(crate::ui::MONO_FONT_BYTES)])
                 .expect("no se pudo cargar la fuente Inter");
             apply_theme(cx, if init_cfg.is_dark() { ThemeMode::Dark } else { ThemeMode::Light });
             cx.bind_keys([
@@ -7686,7 +7686,7 @@ fn run_panel_demo(light: bool) {
         gpui_kit::init(cx);
         let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(
             include_bytes!("../../desktop/assets/fonts/Inter.ttf").as_slice(),
-        )]);
+        ), Cow::Borrowed(crate::ui::MONO_FONT_BYTES)]);
         apply_theme(cx, if light { ThemeMode::Light } else { ThemeMode::Dark });
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<PanelCommand>();
