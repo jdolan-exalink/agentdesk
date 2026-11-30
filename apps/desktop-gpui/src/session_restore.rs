@@ -42,6 +42,16 @@ fn path() -> std::path::PathBuf {
     crate::config::DesktopConfig::config_path().with_file_name("open_sessions.json")
 }
 
+/// Cuántas pestañas de sesión (escritorio remoto o SSH) hay abiertas ahora en todas las
+/// ventanas. La instalación automática de actualizaciones espera a que sea 0.
+pub fn open_tab_count() -> usize {
+    STATE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|st| st.windows.values().map(Vec::len).sum()))
+        .unwrap_or(0)
+}
+
 /// Lo que quedó abierto la última vez (y lo borra: se reabre una sola vez).
 pub fn take() -> Vec<SavedTab> {
     let p = path();

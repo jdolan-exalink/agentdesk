@@ -93,6 +93,15 @@ pub struct DesktopConfig {
     /// Tilde «Recibir versiones beta»: este equipo baja las betas además de las estables.
     #[serde(default)]
     pub beta_updates: bool,
+    /// Tilde «Instalar actualizaciones automáticamente»: cuando hay una versión nueva se
+    /// baja e instala sola (sin el clic en «Actualizar y reiniciar»), pero solo si no hay
+    /// ninguna sesión abierta en este equipo. Activado por defecto.
+    #[serde(default = "default_true")]
+    pub auto_install_updates: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Cómo se abre la terminal SSH de un servidor (se elige en Propiedades).
@@ -152,6 +161,7 @@ impl Default for DesktopConfig {
             ssh_open_mode: Default::default(),
             direct_ssh: Vec::new(),
             beta_updates: false,
+            auto_install_updates: true,
         }
     }
 }
