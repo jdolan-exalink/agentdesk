@@ -52,7 +52,28 @@ if (-not $SkipLinux) {
 & target\release\agentdesk-release-sign.exe sign --exe "$Out\agentdesk-desktop-v$V-x64.exe" --version $V --changelog CHANGELOG.md --out "$Out\agentdesk-desktop-update.json"
 if ($LASTEXITCODE -ne 0) { throw 'firma del manifiesto falló' }
 
+# macOS y Linux: los dmg/AppImage se compilan en sus máquinas y se dejan en
+# target\release-V-unix (AgentDesk-vV-arm64.dmg, AgentDesk-QuickSupport-vV-arm64.dmg,
+# agentdesk-V-x86_64.AppImage). Si están, se firman sus manifiestos y se publican juntos.
+$Unix = Join-Path $Root "target\release-$V-unix"
+$unixFiles = @()
+$unixSigned = @(
+    @{ File = "AgentDesk-v$V-arm64.dmg"; Product = 'desktop-macos-arm64' },
+    @{ File = "agentdesk-$V-x86_64.AppImage"; Product = 'desktop-linux-x64' }
+)
+foreach ($u in $unixSigned) {
+    $src = Join-Path $Unix $u.File
+    if (-not (Test-Path $src)) { Write-Host "(sin $($u.File): no se publica la actualización de $($u.Product))"; continue }
+    Copy-Item $src "$Out\$($u.File)" -Force
+    & target\release\agentdesk-release-sign.exe sign --exe "$Out\$($u.File)" --product $u.Product --version $V --changelog CHANGELOG.md --out "$Out\agentdesk-$($u.Product)-update.json"
+    if ($LASTEXITCODE -ne 0) { throw "firma del manifiesto de $($u.Product) falló" }
+    $unixFiles += $u.File, "agentdesk-$($u.Product)-update.json"
+}
+$qsMac = "AgentDesk-QuickSupport-v$V-arm64.dmg"
+if (Test-Path (Join-Path $Unix $qsMac)) { Copy-Item (Join-Path $Unix $qsMac) "$Out\$qsMac" -Force; $unixFiles += $qsMac }
+
 $agent = if (Test-Path "$Out\agentdesk-agent-v$V-linux-x64") { "`"`$D\agentdesk-agent-v$V-linux-x64`" " } else { '' }
+$agent += ($unixFiles | ForEach-Object { "`"`$D\$_`" " }) -join ''
 $deploy = @"
 # AgentDesk cliente ${V}: sube exes + agente + manifiesto a $Server y los publica (con respaldo).
 `$ErrorActionPreference = 'Stop'
@@ -87,11 +108,22 @@ for c in desktop host quicksupport setup; do
 done
 # Agente para servidores Linux (lo descarga install-agent.sh).
 [ -f "$STG/agentdesk-agent-v$V-linux-x64" ] && install -m 0644 "$STG/agentdesk-agent-v$V-linux-x64" "$ART/agentdesk-agent-v$V-linux-x64"
+# macOS (dmg) y Linux (AppImage), si vinieron: tienen que estar antes de cambiar client-version.
+for f in "$STG"/*.dmg "$STG"/*.AppImage; do
+  [ -f "$f" ] || continue
+  install -m 0644 "$f" "$ART/$(basename "$f")"
+done
 # El servidor arma los nombres de las descargas con esta versión (no hace falta reiniciarlo).
 echo "$V" > "$ART/client-version"
 # El manifiesto va al final: los clientes solo ven la versión nueva cuando el
 # servidor ya sirve el exe que anuncia.
 install -m 0644 "$STG/agentdesk-desktop-update.json" "$ART/agentdesk-desktop-update.json"
+# Manifiestos de macOS y Linux (desktop-macos-arm64, desktop-linux-x64).
+for m in "$STG"/agentdesk-desktop-*-update.json; do
+  [ -f "$m" ] || continue
+  [ -f "$ART/$(basename "$m")" ] && cp -a "$ART/$(basename "$m")" "$BK/" || true
+  install -m 0644 "$m" "$ART/$(basename "$m")"
+done
 
 echo "== Verificacion"
 for c in desktop host quicksupport; do
@@ -102,6 +134,8 @@ echo "manifiesto $(sha256sum "$ART/agentdesk-desktop-update.json" | cut -c1-16)"
 echo "== Borrando versiones viejas del cliente"
 find "$ART" -maxdepth 1 -name 'agentdesk-*-v*-x64.exe' ! -name "*-v$V-x64.exe" -print -delete
 [ -f "$ART/agentdesk-agent-v$V-linux-x64" ] && find "$ART" -maxdepth 1 -name 'agentdesk-agent-v*' ! -name "agentdesk-agent-v$V-*" -print -delete
+[ -f "$ART/AgentDesk-v$V-arm64.dmg" ] && find "$ART" -maxdepth 1 -name '*.dmg' ! -name "*-v$V-arm64.dmg" -print -exec mv {} "$BK/" \;
+[ -f "$ART/agentdesk-$V-x86_64.AppImage" ] && find "$ART" -maxdepth 1 -name '*.AppImage' ! -name "agentdesk-$V-x86_64.AppImage" -print -exec mv {} "$BK/" \;
 find /root -maxdepth 1 -type d -name 'agentdesk-client-*-staging' ! -name "agentdesk-client-$V-staging" -print -exec rm -rf {} +
 
 echo "== Listo. Volver atras: cp -a $BK/* $ART/"

@@ -4,6 +4,11 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.15 — 2026-11-30
+- Mac y Linux reciben las actualizaciones: el aviso «Actualización disponible» ahora aparece también ahí (antes solo en Windows).
+- Linux: la actualización reemplaza el AppImage completo y AgentDesk se vuelve a abrir solo.
+- Mac: al actualizar se abre el dmg nuevo para arrastrar AgentDesk a Aplicaciones.
+
 ## 0.2.14 — 2026-11-30
 - Servidores Linux: en Propiedades hay una sección «Terminal SSH» para guardar el usuario y la contraseña SSH (cifrada en el servidor) junto con la contraseña de sesión, y elegir cómo se abre la terminal: con el diálogo de siempre, entrando directo o con un login en la terminal.
 - Login estilo consola en la terminal SSH: si falta el usuario o la contraseña, la terminal pide «login as:» y después la contraseña, como una consola.
