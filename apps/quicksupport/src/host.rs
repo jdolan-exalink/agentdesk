@@ -1076,6 +1076,7 @@ async fn run_incoming_host_session(
                             let _ = host_ev_tx.send(HostEvent::IncomingRequest {
                                 caller_name: "El técnico".into(),
                                 allow_control,
+                                allow_clipboard: false,
                                 recording: true,
                                 reply,
                             });
