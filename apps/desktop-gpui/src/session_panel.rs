@@ -146,7 +146,10 @@ fn work_area_rect() -> (i32, i32, i32, i32) {
 /// Linux: el monitor principal (antes era un 1280×720 fijo y el panel quedaba en cualquier lado).
 #[cfg(target_os = "linux")]
 fn work_area_rect() -> (i32, i32, i32, i32) {
-    let (x, y, w, h) = agentdesk_capture::win::monitor_desktop_rect(0).unwrap_or((0, 0, 1280, 720));
+    let mon = agentdesk_capture::win::monitor_desktop_rect(0).unwrap_or((0, 0, 1280, 720));
+    // Sin la barra de tareas (KDE, GNOME, XFCE publican `_NET_WORKAREA`): si no, la pestaña
+    // quedaba encima del panel.
+    let (x, y, w, h) = agentdesk_capture::win::x11_work_area_within(mon).unwrap_or(mon);
     (x, y, x + w, y + h)
 }
 

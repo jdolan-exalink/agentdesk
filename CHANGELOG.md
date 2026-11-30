@@ -10,6 +10,7 @@ viñetas pensando en el técnico que las va a leer, no en el código.
 - Las betas se llaman X.Y.Z-beta.N. Al tildar «Recibir versiones beta» el equipo instala la beta de su versión; al destildarlo vuelve a la estable.
 - Si una versión vuelve atrás sola en algún equipo, el panel de Versiones lo muestra.
 - macOS: la actualización se instala sola (reemplaza la app y la reabre) en vez de solo abrir el .dmg.
+- Linux: el panel de sesión del equipo controlado se achica bien a la pestaña (antes quedaba un recuadro azul grande) y ya no tapa la barra de tareas.
 - Linux: el AppImage ya no se cierra al abrir en distros nuevas (CachyOS, Arch, Fedora): usa el libxkbcommon/libxcb del sistema.
 
 ## 0.3.0 — 2026-11-30

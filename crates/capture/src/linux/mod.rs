@@ -221,17 +221,20 @@ pub fn x11_focus_window(xid: u32) {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
     if let Ok((conn, _)) = x11rb::rust_connection::RustConnection::connect(None) {
-        let _ = conn.set_input_focus(InputFocus::PARENT, xid, x11rb::CURRENT_TIME);
+        // `.check()` espera la respuesta del servidor: si se cierra la conexión apenas se
+        // manda el pedido (solo `flush`), el servidor a veces lo descarta.
+        if let Ok(cookie) = conn.set_input_focus(InputFocus::PARENT, xid, x11rb::CURRENT_TIME) {
+            let _ = cookie.check();
+        }
         let _ = conn.flush();
     }
 }
 
 /// X11: mueve y redimensiona una ventana nuestra (px físicos, origen arriba-izquierda).
 pub fn x11_move_resize_window(xid: u32, x: i32, y: i32, w: i32, h: i32) {
-    use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _, StackMode};
     if let Ok((conn, _)) = x11rb::rust_connection::RustConnection::connect(None) {
-        let _ = conn.configure_window(
+        let cookie = conn.configure_window(
             xid,
             &ConfigureWindowAux::new()
                 .x(x)
@@ -240,6 +243,39 @@ pub fn x11_move_resize_window(xid: u32, x: i32, y: i32, w: i32, h: i32) {
                 .height(h.max(1) as u32)
                 .stack_mode(StackMode::ABOVE),
         );
-        let _ = conn.flush();
+        // Esperar la respuesta antes de cerrar la conexión: con solo `flush` el servidor
+        // descartaba el pedido casi siempre y el panel quedaba grande (un recuadro azul con la
+        // pestaña adentro).
+        if let Ok(cookie) = cookie {
+            let _ = cookie.check();
+        }
     }
+}
+
+/// X11: el área de trabajo (`_NET_WORKAREA`, sin paneles ni barras de tareas) recortada al
+/// rectángulo dado (x, y, ancho, alto). `None` si el gestor de ventanas no la publica.
+pub fn x11_work_area_within(rect: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+    let (conn, screen) = x11rb::rust_connection::RustConnection::connect(None).ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    let atom = conn.intern_atom(true, b"_NET_WORKAREA").ok()?.reply().ok()?.atom;
+    if atom == 0 {
+        return None;
+    }
+    let reply = conn
+        .get_property(false, root, atom, AtomEnum::CARDINAL, 0, 4)
+        .ok()?
+        .reply()
+        .ok()?;
+    let v: Vec<i32> = reply.value32()?.map(|n| n as i32).collect();
+    if v.len() < 4 || v[2] <= 0 || v[3] <= 0 {
+        return None;
+    }
+    let (rx, ry, rw, rh) = rect;
+    let x0 = v[0].max(rx);
+    let y0 = v[1].max(ry);
+    let x1 = (v[0] + v[2]).min(rx + rw);
+    let y1 = (v[1] + v[3]).min(ry + rh);
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
 }
