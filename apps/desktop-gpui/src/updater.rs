@@ -45,6 +45,24 @@ const FIRST_CHECK: Duration = Duration::from_secs(20);
 /// Mientras el cliente está abierto consulta cada minuto (pedido de Juan).
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 const MAX_SIZE: u64 = 512 * 1024 * 1024;
+/// Arranques sin confirmar de una versión nueva antes de volver a la anterior.
+const MAX_UNCONFIRMED_STARTS: u32 = 3;
+/// Una versión nueva que sigue viva este tiempo se da por buena.
+const CONFIRM_AFTER: Duration = Duration::from_secs(45);
+
+/// ID del equipo en el servidor (lo fija el host al registrarse). Con él el servidor decide
+/// el canal (estable o beta) que le toca a este equipo o a su grupo.
+static DEVICE_ID: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
+
+pub fn set_device_id(id: uuid::Uuid) {
+    let _ = DEVICE_ID.set(id);
+    // Registrarse en el servidor también prueba que la versión nueva anda.
+    confirm_update_ok();
+}
+
+pub fn device_id() -> Option<uuid::Uuid> {
+    DEVICE_ID.get().copied()
+}
 
 #[derive(Clone, Debug)]
 pub enum UpdateState {
@@ -69,6 +87,10 @@ pub struct Updater {
     pub in_flight: bool,
     /// Popup "Nueva versión" abierto (desde el botón del topbar).
     pub popup_open: bool,
+    /// Tablero de versiones (`GET /api/v1/releases`): estable/beta por plataforma.
+    pub releases: Option<serde_json::Value>,
+    pub releases_loading: bool,
+    pub releases_msg: String,
 }
 
 impl Default for Updater {
@@ -80,6 +102,9 @@ impl Default for Updater {
             last_check: None,
             in_flight: false,
             popup_open: false,
+            releases: None,
+            releases_loading: false,
+            releases_msg: String::new(),
         }
     }
 }
@@ -105,9 +130,45 @@ fn http() -> Result<reqwest::blocking::Client, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Llamada JSON autenticada para el tablero de versiones; devuelve el error del servidor.
+fn releases_call(method: &str, url: &str, tok: &str, body: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    let c = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let rb = match method {
+        "PUT" => c.put(url),
+        "POST" => c.post(url),
+        "DELETE" => c.delete(url),
+        _ => c.get(url),
+    }
+    .bearer_auth(tok);
+    let rb = match body {
+        Some(b) => rb.json(&b),
+        None => rb,
+    };
+    let r = rb.send().map_err(|e| e.to_string())?;
+    let ok = r.status().is_success();
+    let v: serde_json::Value = r.json().unwrap_or_default();
+    if ok {
+        Ok(v)
+    } else {
+        Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("error del servidor").to_string())
+    }
+}
+
 /// `Ok(None)` = no hay nada más nuevo (o el servidor aún no publica manifiesto).
 pub fn fetch_update(base: &str) -> Result<Option<UpdateInfo>, String> {
-    fetch_update_with(base, RELEASE_PUBKEY_HEX, CURRENT_VERSION)
+    let info = fetch_update_with(base, RELEASE_PUBKEY_HEX, CURRENT_VERSION)?;
+    // Una versión que ya se volvió atrás en este equipo no se ofrece de nuevo.
+    Ok(info.filter(|i| skipped_version().as_deref() != Some(i.version.as_str())))
+}
+
+fn manifest_url(base: &str) -> String {
+    match device_id() {
+        Some(d) => format!("{base}/api/v1/updates/{PRODUCT}?device={d}"),
+        None => format!("{base}/api/v1/updates/{PRODUCT}"),
+    }
 }
 
 fn fetch_update_with(base: &str, pubkey: &str, current: &str) -> Result<Option<UpdateInfo>, String> {
@@ -115,7 +176,7 @@ fn fetch_update_with(base: &str, pubkey: &str, current: &str) -> Result<Option<U
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?
-        .get(format!("{base}/api/v1/updates/{PRODUCT}"))
+        .get(manifest_url(base))
         .send()
         .map_err(|e| format!("sin conexión con el servidor: {e}"))?;
     if r.status() == reqwest::StatusCode::NOT_FOUND {
@@ -302,7 +363,129 @@ pub(crate) fn swap_in(exe: &Path, new_exe: &Path) -> Result<(), InstallError> {
         let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755));
     }
     let _ = std::fs::remove_file(new_exe);
+    // La versión nueva queda «a prueba» hasta que demuestre que arranca.
+    write_pending(exe, &PendingUpdate { from: CURRENT_VERSION.to_string(), starts: 0 });
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Vuelta atrás automática
+// ---------------------------------------------------------------------------
+//
+// Al instalar se deja `<exe>.old` (la versión anterior) y `<exe>.update-pending`.
+// Cada arranque de la versión nueva suma uno; si sigue viva 45 s o se registra en el
+// servidor, se confirma (se borran los dos). Si arranca 3 veces sin confirmarse
+// (se cierra o se cuelga al empezar), se vuelve a poner la anterior y esa versión ya
+// no se ofrece en este equipo (`<exe>.skip-version`).
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct PendingUpdate {
+    from: String,
+    starts: u32,
+}
+
+fn pending_path(exe: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.update-pending", exe.display()))
+}
+
+fn skip_path(exe: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.skip-version", exe.display()))
+}
+
+fn write_pending(exe: &Path, p: &PendingUpdate) {
+    if let Ok(json) = serde_json::to_vec(p) {
+        let _ = std::fs::write(pending_path(exe), json);
+    }
+}
+
+fn read_pending(exe: &Path) -> Option<PendingUpdate> {
+    serde_json::from_slice(&std::fs::read(pending_path(exe)).ok()?).ok()
+}
+
+fn skipped_version() -> Option<String> {
+    let exe = install_target().ok()?;
+    std::fs::read_to_string(skip_path(&exe)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// La versión en uso funciona: borra la anterior y la marca de prueba.
+pub fn confirm_update_ok() {
+    let Ok(exe) = install_target() else { return };
+    if std::fs::remove_file(pending_path(&exe)).is_ok() {
+        agentdesk_protocol::telemetry::tlog("updater", format!("versión {CURRENT_VERSION} confirmada"));
+    }
+    let old = old_exe_path(&exe);
+    for _ in 0..20 {
+        if !old.exists() || std::fs::remove_file(&old).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Qué hacer al arrancar con una actualización a prueba.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GuardAction {
+    /// No hay nada a prueba.
+    Nothing,
+    /// Seguir a prueba (ya se contó este arranque).
+    OnTrial,
+    /// Se restauró la versión anterior: hay que relanzarla y salir.
+    RolledBack { bad: String, back_to: String },
+}
+
+/// Cuenta el arranque y, si la versión nueva ya falló demasiadas veces, restaura la anterior.
+pub(crate) fn update_guard_at(exe: &Path) -> GuardAction {
+    let Some(mut p) = read_pending(exe) else { return GuardAction::Nothing };
+    let old = old_exe_path(exe);
+    if !old.exists() {
+        // Sin la versión anterior no hay a dónde volver.
+        let _ = std::fs::remove_file(pending_path(exe));
+        return GuardAction::Nothing;
+    }
+    p.starts += 1;
+    if p.starts <= MAX_UNCONFIRMED_STARTS {
+        write_pending(exe, &p);
+        return GuardAction::OnTrial;
+    }
+    // En Windows el exe en uso se puede renombrar; en Linux/macOS, reemplazar.
+    let bad = PathBuf::from(format!("{}.bad", exe.display()));
+    let _ = std::fs::remove_file(&bad);
+    if std::fs::rename(exe, &bad).is_err() {
+        return GuardAction::OnTrial;
+    }
+    if std::fs::rename(&old, exe).is_err() {
+        let _ = std::fs::rename(&bad, exe);
+        return GuardAction::OnTrial;
+    }
+    let _ = std::fs::remove_file(pending_path(exe));
+    let _ = std::fs::write(skip_path(exe), CURRENT_VERSION);
+    GuardAction::RolledBack { bad: CURRENT_VERSION.to_string(), back_to: p.from }
+}
+
+/// Llamar al arrancar (UI o servicio). Devuelve `true` si se volvió a la versión anterior
+/// y este proceso tiene que terminar (la UI la relanza; el servicio se reinicia).
+pub fn update_guard(relaunch: bool) -> bool {
+    let Ok(exe) = install_target() else { return false };
+    match update_guard_at(&exe) {
+        GuardAction::Nothing => false,
+        GuardAction::OnTrial => {
+            std::thread::spawn(|| {
+                std::thread::sleep(CONFIRM_AFTER);
+                confirm_update_ok();
+            });
+            false
+        }
+        GuardAction::RolledBack { bad, back_to } => {
+            agentdesk_protocol::telemetry::tlog(
+                "updater",
+                format!("la versión {bad} no arrancó bien: se volvió a la {back_to}"),
+            );
+            if relaunch {
+                let _ = std::process::Command::new(&exe).spawn();
+            }
+            true
+        }
+    }
 }
 
 /// Actualización pedida por el servidor ("Forzar actualización" en Informes), sin nadie
@@ -365,18 +548,9 @@ pub fn after_update_startup() {
     {
         wait_for_process_exit(pid, Duration::from_secs(30));
     }
-    if let Ok(exe) = install_target() {
-        let old = old_exe_path(&exe);
-        if old.exists() {
-            std::thread::spawn(move || {
-                for _ in 0..20 {
-                    if std::fs::remove_file(&old).is_ok() || !old.exists() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(500));
-                }
-            });
-        }
+    // La versión anterior (`.old`) se borra recién cuando esta se confirma.
+    if update_guard(true) {
+        std::process::exit(0);
     }
 }
 
@@ -485,6 +659,10 @@ impl Client {
         }
         if self.updater.in_flight {
             return;
+        }
+        // El tablero de versiones (canal beta de equipos y grupos) se carga una vez con la sesión.
+        if self.updater.releases.is_none() && self.auth.is_some() {
+            self.load_releases(cx);
         }
         self.updater.in_flight = true;
         let base = self.base_url(cx);
@@ -754,6 +932,219 @@ impl Client {
                 );
         }
         panel
+    }
+
+    // -- Canal beta y tablero de versiones -------------------------------------
+
+    fn auth_token(&self) -> Option<String> {
+        self.auth.as_ref().map(|a| a.token.clone())
+    }
+
+    /// Carga `GET /api/v1/releases` (técnicos y administradores).
+    pub fn load_releases(&mut self, cx: &mut Context<Self>) {
+        let Some(tok) = self.auth_token() else { return };
+        if self.updater.releases_loading {
+            return;
+        }
+        self.updater.releases_loading = true;
+        let base = self.base_url(cx);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { releases_call("GET", &format!("{base}/api/v1/releases"), &tok, None) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.updater.releases_loading = false;
+                match res {
+                    Ok(v) => this.updater.releases = Some(v),
+                    // Usuarios sin permiso: el panel simplemente no aparece.
+                    Err(_) => this.updater.releases = Some(serde_json::json!({ "hidden": true })),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// ¿El equipo está en beta (él mismo, no su grupo)?
+    pub fn device_in_beta(&self, device_id: uuid::Uuid) -> bool {
+        self.updater
+            .releases
+            .as_ref()
+            .and_then(|r| r.get("beta_devices"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(&device_id.to_string())))
+    }
+
+    pub fn group_in_beta(&self, group_id: uuid::Uuid) -> bool {
+        self.updater
+            .releases
+            .as_ref()
+            .and_then(|r| r.get("beta_groups"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(&group_id.to_string())))
+    }
+
+    /// Pone un equipo o un grupo en el canal beta (o lo devuelve a estable).
+    pub fn set_update_channel(&mut self, kind: &'static str, id: uuid::Uuid, beta: bool, cx: &mut Context<Self>) {
+        let Some(tok) = self.auth_token() else { return };
+        let base = self.base_url(cx);
+        let body = serde_json::json!({ "channel": if beta { "beta" } else { "stable" } });
+        cx.spawn(async move |this, cx| {
+            let url = format!("{base}/api/v1/{kind}/{id}/update-channel");
+            let res = cx.background_executor().spawn(async move { releases_call("PUT", &url, &tok, Some(body)) }).await;
+            this.update(cx, |this, cx| {
+                this.updater.releases_msg = match res {
+                    Ok(_) if beta => "Listo: recibe las versiones beta.".into(),
+                    Ok(_) => "Listo: vuelve al canal estable.".into(),
+                    Err(e) => format!("No se pudo cambiar el canal: {e}"),
+                };
+                this.load_releases(cx);
+                // Este mismo equipo: que consulte enseguida con el canal nuevo.
+                if device_id() == Some(id) || kind == "groups" {
+                    this.check_updates(true, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Promover la beta a estable o retirarla (administrador de la instancia).
+    fn release_action(&mut self, promote: bool, cx: &mut Context<Self>) {
+        let Some(tok) = self.auth_token() else { return };
+        let base = self.base_url(cx);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if promote {
+                        releases_call("POST", &format!("{base}/api/v1/releases/promote"), &tok, None)
+                    } else {
+                        releases_call("DELETE", &format!("{base}/api/v1/releases/beta"), &tok, None)
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.updater.releases_msg = match res {
+                    Ok(_) if promote => "La beta ahora es la versión estable para todos.".into(),
+                    Ok(_) => "Beta retirada: todos vuelven a recibir la estable.".into(),
+                    Err(e) => e,
+                };
+                this.load_releases(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Panel «Versiones» en Ajustes: canal de este equipo y, para administradores, estable/beta.
+    pub fn render_releases_panel(&mut self, cx: &mut Context<Self>) -> Option<Div> {
+        self.auth.as_ref()?;
+        if self.updater.releases.is_none() {
+            self.load_releases(cx);
+        }
+        let p = self.palette();
+        let rel = self.updater.releases.clone().unwrap_or_default();
+        if rel.get("hidden").is_some() {
+            return None;
+        }
+        let mut panel = crate::workspace_panel("Versiones y canal beta", p);
+
+        if let Some(me) = device_id() {
+            let on = self.device_in_beta(me);
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(Icon::new(IconName::FlaskConical).size(px(18.)).text_color(rgb(if on { p.accent } else { p.muted })))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_sm().font_medium().child("Recibir versiones beta en este equipo"))
+                            .child(div().text_xs().text_color(rgb(p.muted)).child(
+                                "Las versiones nuevas llegan primero a los equipos en beta. Si una no arranca, vuelve sola a la anterior.",
+                            )),
+                    )
+                    .child(
+                        crate::ui::toggle_chip("rel-me-beta", IconName::FlaskConical, Some(if on { "Beta" } else { "Estable" }), "Cambiar el canal de este equipo", on, p)
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_update_channel("devices", me, !on, cx))),
+                    ),
+            );
+        }
+
+        let products = rel.get("products").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let any_beta = products.iter().any(|x| !x["beta"].is_null());
+        let label = |prod: &str| match prod {
+            "desktop" => "Windows",
+            "desktop-macos-arm64" => "macOS (Apple Silicon)",
+            "desktop-macos-x64" => "macOS (Intel)",
+            "desktop-linux-x64" => "Linux x86_64",
+            "desktop-linux-arm64" => "Linux ARM64",
+            _ => "Otro",
+        };
+        for (i, x) in products.iter().enumerate() {
+            let st = x["stable"]["version"].as_str().unwrap_or("");
+            let be = x["beta"]["version"].as_str().unwrap_or("");
+            if st.is_empty() && be.is_empty() {
+                continue;
+            }
+            let prod = x["product"].as_str().unwrap_or("").to_string();
+            panel = panel.child(
+                div()
+                    .id(("rel-row", i))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_sm()
+                    .child(div().w(px(170.)).text_color(rgb(p.muted)).child(label(&prod)))
+                    .child(div().flex().items_center().gap_1().child(Icon::new(IconName::ShieldCheck).size(px(14.)).text_color(rgb(p.success))).child(
+                        if st.is_empty() { "—".to_string() } else { format!("v{st}") },
+                    ))
+                    .when(!be.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_color(rgb(p.accent))
+                                .child(Icon::new(IconName::FlaskConical).size(px(14.)))
+                                .child(format!("beta v{be}")),
+                        )
+                    }),
+            );
+        }
+        let nd = rel["beta_devices"].as_array().map(|a| a.len()).unwrap_or(0);
+        let ng = rel["beta_groups"].as_array().map(|a| a.len()).unwrap_or(0);
+        panel = panel.child(div().text_xs().text_color(rgb(p.muted)).child(format!(
+            "En beta: {nd} equipo(s) y {ng} grupo(s). Se marcan desde Informes (equipo) o con clic derecho en un grupo."
+        )));
+
+        if rel["can_manage"].as_bool() == Some(true) && any_beta {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        primary_btn("rel-promote", Some(IconName::Rocket), "Pasar la beta a estable", p)
+                            .on_click(cx.listener(|this, _, _, cx| this.release_action(true, cx))),
+                    )
+                    .child(
+                        ghost_btn("rel-withdraw", Some(IconName::RotateCcw), "Retirar la beta", p)
+                            .on_click(cx.listener(|this, _, _, cx| this.release_action(false, cx))),
+                    ),
+            );
+        }
+        if !self.updater.releases_msg.is_empty() {
+            panel = panel.child(div().text_xs().text_color(rgb(p.accent)).child(self.updater.releases_msg.clone()));
+        }
+        Some(panel)
     }
 
     /// Popup "Nueva versión disponible": versión, changelog y botón de actualizar.
@@ -1118,6 +1509,24 @@ mod tests {
         assert!(err.contains("SHA-256"), "{err}");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no debe quedar nada descargado");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[::core::prelude::v1::test]
+    fn bad_update_rolls_back_after_three_failed_starts() {
+        let dir = tmpdir("guard");
+        let exe = dir.join("agentdesk.exe");
+        let new = dir.join("new.exe");
+        std::fs::write(&exe, b"v1").unwrap();
+        std::fs::write(&new, b"v2").unwrap();
+        assert!(swap_in(&exe, &new).is_ok());
+        for _ in 0..MAX_UNCONFIRMED_STARTS {
+            assert_eq!(update_guard_at(&exe), GuardAction::OnTrial);
+        }
+        assert!(matches!(update_guard_at(&exe), GuardAction::RolledBack { .. }));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"v1");
+        assert!(!pending_path(&exe).exists());
+        assert_eq!(std::fs::read_to_string(skip_path(&exe)).unwrap(), CURRENT_VERSION);
+        assert_eq!(update_guard_at(&exe), GuardAction::Nothing);
     }
 
     #[::core::prelude::v1::test]

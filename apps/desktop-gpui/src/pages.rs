@@ -3726,7 +3726,8 @@ impl Client {
                     "Identificador para recibir soporte.",
                     div().child(div().text_sm().font_semibold().child(self.local_connection_id.clone())),
                 )))
-                .child(self.render_update_panel(cx)),
+                .child(self.render_update_panel(cx))
+                .children(self.render_releases_panel(cx)),
             "auth" => {
                 let mut mfa_panel = workspace_panel("Autenticación y MFA TOTP", p)
                     .child(

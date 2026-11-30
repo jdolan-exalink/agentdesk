@@ -1161,6 +1161,17 @@ impl Client {
                         .on_click(cx.listener(move |this, _, _, cx| this.force_update_devices(vec![did], cx))),
                 )
             })
+            .child({
+                let beta = self.device_in_beta(did);
+                icon_btn(
+                    "rp-beta",
+                    IconName::FlaskConical,
+                    if beta { "En canal beta: tocá para volver a estable" } else { "Pasar este equipo al canal beta" },
+                    beta,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.set_update_channel("devices", did, !beta, cx)))
+            })
             .child(icon_btn("rp-refresh", IconName::RefreshCw, "Actualizar informe", false, p).on_click(cx.listener(|this, _, _, cx| {
                 this.load_device_report(cx);
                 this.live_error.clear();

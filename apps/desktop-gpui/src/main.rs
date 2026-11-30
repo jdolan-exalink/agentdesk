@@ -6638,6 +6638,21 @@ impl Client {
                                     }),
                                 ))
                         })
+                        .when(self.is_admin(), |this| {
+                            let beta = self.group_in_beta(gid);
+                            this.child(
+                                item(
+                                    "gctx-beta",
+                                    IconName::FlaskConical,
+                                    if beta { "Volver al canal estable" } else { "Recibir versiones beta" },
+                                    false,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.grp_ctx_menu = None;
+                                    this.set_update_channel("groups", gid, !beta, cx);
+                                })),
+                            )
+                        })
                         .when(!can_write, |this| {
                             this.child(item("gctx-inspect", IconName::Eye, "Ver detalles", false).on_click(
                                 cx.listener(move |this, _, _, cx| {
