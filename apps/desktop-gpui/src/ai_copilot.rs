@@ -446,6 +446,51 @@ impl Copilot {
         .detach();
     }
 
+    /// Resumen de la conversación (Problema / Causa / Solución / Pendiente) para registrar el caso.
+    fn summarize(&mut self, cx: &mut Context<Self>) {
+        let (Some(token), Some(sid)) = (self.token.clone(), self.chat_session_id) else { return };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.msgs.push(Msg::Note("Resumiendo la conversación…".into()));
+        cx.notify();
+        let base = self.server_url.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = reqwest::blocking::Client::builder()
+                        .timeout(Duration::from_secs(150))
+                        .build()
+                        .map_err(|e| e.to_string())?
+                        .post(format!("{base}/api/v1/ai/sessions/{sid}/summary"))
+                        .bearer_auth(&token)
+                        .send()
+                        .map_err(|e| e.to_string())?;
+                    let ok = r.status().is_success();
+                    let v: Value = r.json().unwrap_or_default();
+                    if ok {
+                        Ok(v.get("summary").and_then(|s| s.as_str()).unwrap_or_default().to_string())
+                    } else {
+                        Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("el servidor no respondió").to_string())
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                match res {
+                    Ok(t) => this.msgs.push(Msg::Ai { text: t, actions: Vec::new(), health: None }),
+                    Err(e) => this.msgs.push(Msg::Note(format!("No pude resumir: {e}"))),
+                }
+                this.scroll.scroll_to_bottom();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Pide a la IA que interprete el último resultado de un comando.
     fn explain_last(&mut self, cx: &mut Context<Self>) {
         let last = self.msgs.iter().rev().find_map(|m| match m {
@@ -686,6 +731,12 @@ impl Copilot {
                         this.with_screen = !this.with_screen;
                         cx.notify();
                     })),
+                )
+            })
+            .when(self.chat_session_id.is_some() && self.msgs.len() > 2, |d| {
+                d.child(
+                    icon_btn_sm("cop-sum", IconName::NotebookPen, "Resumir la conversación (problema, causa y solución)", false, p)
+                        .on_click(cx.listener(|this, _, _, cx| this.summarize(cx))),
                 )
             })
             .when(!self.windowed, |d| {
