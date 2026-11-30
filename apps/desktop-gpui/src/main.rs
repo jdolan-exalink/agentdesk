@@ -21,6 +21,8 @@ mod ssh;
 mod ssh_term;
 mod theme;
 mod os_icons;
+mod owner_claim;
+mod peer_trust;
 mod quick_menu;
 mod reports_ui;
 mod rmm_views;
@@ -1348,6 +1350,15 @@ impl Client {
                     self.local_device_token = Some(device_token);
                     self.local_password = password;
                     self.local_access_status = format!("En línea (ID: {connection_id})");
+                    if let Some(auth) = &self.auth {
+                        owner_claim::maybe_claim(
+                            self.base_url(cx),
+                            auth.token.clone(),
+                            &auth.user.email,
+                            &self.cfg.owner_email,
+                            &connection_id,
+                        );
+                    }
                 }
                 HostEvent::PasswordRotated(pw) => {
                     self.local_password = pw;
@@ -2165,6 +2176,7 @@ impl Client {
                             "{ws_base}{}?role=viewer&token={}",
                             dr.relay_ws_path, dr.viewer_relay_token
                         );
+                        peer_trust::expect(dr.session_id, &dr.device_pubkey);
                         this.open_viewer(
                             dr.session_id,
                             ws_url,
@@ -2375,6 +2387,7 @@ impl Client {
                             "{ws_base}{}?role=viewer&token={}",
                             sr.relay_ws_path, sr.viewer_relay_token
                         );
+                        peer_trust::expect(sr.session.id, &sr.device_pubkey);
                         this.open_viewer_with_panel(
                             sr.session.id,
                             ws_url,

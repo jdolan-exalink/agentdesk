@@ -239,6 +239,8 @@ pub fn start_embedded_host(
                 return;
             }
         };
+        // SEC-01: cada túnel E2EE firma su clave Noise con esta identidad.
+        agentdesk_transport::set_local_identity(identity.clone());
 
         let host_name = hostname::get()
             .ok()
@@ -733,6 +735,13 @@ pub(crate) async fn run_incoming_host_session(
         }
     };
     agentdesk_protocol::telemetry::tlog("host", format!("relay + Noise E2EE ready in {} ms", t_sess.elapsed().as_millis()));
+    agentdesk_protocol::telemetry::tlog(
+        "host",
+        match tunnel.peer_identity() {
+            Some(pk) => format!("viewer identity {}", agentdesk_identity::identity_fingerprint(pk)),
+            None => "viewer sent no identity (old version)".into(),
+        },
+    );
     let mut net_send = agentdesk_protocol::telemetry::Stat::default();
     let mut net_report = std::time::Instant::now();
     let mut net_udp_frames = 0u32;
