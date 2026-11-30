@@ -79,6 +79,12 @@ use uuid::Uuid;
 use viewer::{ReconnectTarget, RemoteSession, ViewerEndedNotice, ViewerLaunch};
 
 /// El equipo destino es Linux (servidores del agente o un escritorio Linux): su terminal es bash.
+/// Terminal remota con bash (Linux y macOS); Windows usa PowerShell/CMD.
+pub(crate) fn uses_bash_shell(os_name: &str, kind: &str) -> bool {
+    let lo = os_name.to_ascii_lowercase();
+    is_linux_os(os_name, kind) || lo.contains("macos") || lo.contains("mac os") || lo.contains("darwin")
+}
+
 pub(crate) fn is_linux_os(os_name: &str, kind: &str) -> bool {
     if kind.eq_ignore_ascii_case("server") {
         return true;
@@ -3897,7 +3903,7 @@ impl Client {
             .devices
             .iter()
             .find(|d| d.id == did)
-            .is_some_and(|d| is_linux_os(&d.os_name, &d.kind));
+            .is_some_and(|d| uses_bash_shell(&d.os_name, &d.kind));
         let shell = if target_linux {
             "bash".to_string()
         } else if self.rmm_shell == "bash" {
@@ -5988,7 +5994,13 @@ impl Client {
                                 cx.notify();
                             }),
                         ))
-                        .child(item("ctx-rmm", IconName::SquareTerminal, "Terminal y diagnóstico", false, false).on_click(
+                        .child(item("ctx-term", IconName::SquareTerminal, "Terminal remota", false, false).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.dev_ctx_menu = None;
+                                this.open_terminal_popup(did, cx);
+                            }),
+                        ))
+                        .child(item("ctx-rmm", IconName::Activity, "Terminal y diagnóstico", false, false).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 this.dev_ctx_menu = None;
                                 if let Some(idx) = this.devices.iter().position(|d| d.id == did) {
@@ -6161,6 +6173,16 @@ impl Client {
                                         }))
                                         .on_click(cx.listener(|this, _, _, cx| open_sub(this, "connect", cx))),
                                 )
+                                .when_some(did_opt.filter(|_| online), |d, did| {
+                                    d.child(
+                                        item("ctx-terminal", IconName::SquareTerminal, "Terminal remota", false, false)
+                                            .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.dev_ctx_menu = None;
+                                                this.open_terminal_popup(did, cx);
+                                            })),
+                                    )
+                                })
                                 .child(
                                     item("ctx-details", IconName::Info, "Mostrar detalles", false, false)
                                         .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))

@@ -411,7 +411,7 @@ impl Client {
         if let Some(idx) = self.devices.iter().position(|x| x.id == did) {
             self.rmm_device_idx = idx;
             let d = &self.devices[idx];
-            let linux = crate::is_linux_os(&d.os_name, &d.kind);
+            let linux = crate::uses_bash_shell(&d.os_name, &d.kind);
             if linux {
                 self.rmm_shell = "bash".into();
             } else if self.rmm_shell == "bash" {

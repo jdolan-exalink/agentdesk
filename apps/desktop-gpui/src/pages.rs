@@ -3392,7 +3392,7 @@ impl Client {
             .devices
             .iter()
             .find(|d| d.id == did)
-            .is_some_and(|d| crate::is_linux_os(&d.os_name, &d.kind));
+            .is_some_and(|d| crate::uses_bash_shell(&d.os_name, &d.kind));
         let shell_label = if target_linux {
             "bash"
         } else if self.rmm_shell == "bash" {
