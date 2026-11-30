@@ -300,6 +300,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentdesk-bench"
+version = "0.2.15"
+dependencies = [
+ "agentdesk-capture",
+ "agentdesk-protocol",
+ "agentdesk-transport",
+ "anyhow",
+ "futures-util",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "agentdesk-capture"
 version = "0.2.15"
 dependencies = [

@@ -9,6 +9,7 @@ members = [
     "crates/opus",
     "apps/agent-host",
     "apps/agent-linux",
+    "apps/bench",
     "apps/desktop",
     "apps/desktop-gpui",
     "apps/quicksupport",
