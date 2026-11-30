@@ -379,8 +379,8 @@ pub fn install_and_relaunch(new_exe: &Path) -> Result<(), InstallError> {
 }
 
 /// Mac: monta el dmg (verificado), copia la app nueva al lado de la instalada, cambia una por
-/// otra y la abre. La app vieja queda como `AgentDesk.app.old` hasta la próxima
-/// actualización. Si la carpeta no se puede escribir (usuario sin permisos de administrador),
+/// otra y la abre. La app vieja queda como `AgentDesk.app.old` hasta que la nueva se
+/// confirma (`confirm_update_ok`). Si la carpeta no se puede escribir (usuario sin permisos de administrador),
 /// devuelve error y se abre el dmg como antes.
 #[cfg(target_os = "macos")]
 fn install_mac_dmg(dmg: &Path) -> Result<(), String> {
@@ -559,6 +559,15 @@ pub fn confirm_update_ok() {
             break;
         }
         std::thread::sleep(Duration::from_millis(500));
+    }
+    // Mac: la actualización deja la app anterior entera como `AgentDesk.app.old` al lado de
+    // la instalada (~100 MB). Una vez que la nueva arrancó y se registró, ya no hace falta.
+    #[cfg(target_os = "macos")]
+    if let Some(app) = exe.ancestors().find(|p| p.extension().and_then(|e| e.to_str()) == Some("app")) {
+        let old_app = PathBuf::from(format!("{}.old", app.display()));
+        if old_app.is_dir() && std::fs::remove_dir_all(&old_app).is_ok() {
+            agentdesk_protocol::telemetry::tlog("updater", format!("borrada la app anterior {}", old_app.display()));
+        }
     }
 }
 
