@@ -4,10 +4,10 @@ use agentdesk_capture::win::{
     WindowsCapturer,
 };
 use agentdesk_capture::{
-    encode_frame, enumerate_printers, print_file_to_printer, spawn_audio_capture_worker, spawn_capture_worker,
+    encode_frame, enumerate_printers, print_file_to_printer, spawn_capture_worker,
     AbrController, ScreenCapturer, WhiteboardOverlay,
 };
-use agentdesk_capture::{is_voice_packet, spawn_voice_capture_worker, AudioPlayer};
+use agentdesk_capture::{is_voice_packet, AudioPlayer};
 use crate::session_panel::PanelCommand;
 use agentdesk_identity::DeviceIdentity;
 use agentdesk_protocol::{
@@ -685,8 +685,10 @@ async fn run_incoming_host_session(
     );
     // Voz: el micrófono local lo abre el panel; la voz del técnico va a su propio reproductor.
     let mic_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    spawn_voice_capture_worker(stop_rx.clone(), mic_enabled.clone(), audio_tx.clone());
-    spawn_audio_capture_worker(stop_rx.clone(), audio_enabled.clone(), audio_tx);
+    // Opus cuando el visor lo anuncia ("audio-opus"); hasta entonces IMA-ADPCM.
+    let audio_codec = agentdesk_capture::AudioCodecSel::new();
+    agentdesk_capture::spawn_voice_capture_worker_with(stop_rx.clone(), mic_enabled.clone(), audio_codec.clone(), audio_tx.clone());
+    agentdesk_capture::spawn_audio_capture_worker_with(stop_rx.clone(), audio_enabled.clone(), audio_codec.clone(), audio_tx);
     let mut voice_player: Option<AudioPlayer> = None;
     let mut last_voice_rx: Option<std::time::Instant> = None;
     // Audio del equipo pedido por el visor; se silencia mientras hay voz para no hacer eco.
@@ -1019,6 +1021,15 @@ async fn run_incoming_host_session(
                     }
                     Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == "voice_on" || action == "voice_off" => {
                         let _ = host_ev_tx.send(HostEvent::RemoteVoice(action == "voice_on"));
+                    }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::AUDIO_OPUS_ACTION => {
+                        audio_codec.set_opus(true);
+                        // Este host también reproduce Opus (la voz del técnico).
+                        let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::SessionAction {
+                            action: agentdesk_protocol::AUDIO_OPUS_ACTION.into(),
+                            target_user: None,
+                            delay_secs: None,
+                        })).await;
                     }
                     Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == "fs2" => {
                         fs.accept_hello();

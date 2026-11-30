@@ -7,7 +7,7 @@ use agentdesk_capture::win::{
     write_clipboard_text,
 };
 use agentdesk_capture::{
-    enumerate_printers, is_voice_packet, print_file_to_printer, spawn_voice_capture_worker, AudioPlayer,
+    enumerate_printers, is_voice_packet, print_file_to_printer, AudioPlayer,
     ViewerFrameCanvas,
 };
 use agentdesk_protocol::{
@@ -408,7 +408,9 @@ impl RemoteSession {
             let voice_player = AudioPlayer::new();
             let (voice_tx, mut voice_rx) = tokio_mpsc::channel::<DataPacket>(12);
             let (voice_stop_tx, voice_stop_rx) = tokio::sync::watch::channel(false);
-            spawn_voice_capture_worker(voice_stop_rx, mic_bg, voice_tx);
+            // La voz sale en Opus solo si el host avisa que lo reproduce ("audio-opus").
+            let voice_codec = agentdesk_capture::AudioCodecSel::new();
+            agentdesk_capture::spawn_voice_capture_worker_with(voice_stop_rx, mic_bg, voice_codec.clone(), voice_tx);
 
             tel_transport.store(false, std::sync::atomic::Ordering::Relaxed);
                             let _ = ev_tx.send(TunnelEvent::TransportMode(false, "☁ Relay WSS".into()));
@@ -458,6 +460,15 @@ impl RemoteSession {
             let _ = tunnel
                 .send_packet(&DataPacket::Control(ControlMessage::SessionAction {
                     action: "fs2".into(),
+                    target_user: None,
+                    delay_secs: None,
+                }))
+                .await;
+            // Este visor reproduce Opus: el host puede pasar el audio a Opus (un host viejo
+            // ignora la acción y sigue en IMA-ADPCM).
+            let _ = tunnel
+                .send_packet(&DataPacket::Control(ControlMessage::SessionAction {
+                    action: agentdesk_protocol::AUDIO_OPUS_ACTION.into(),
                     target_user: None,
                     delay_secs: None,
                 }))
@@ -751,6 +762,9 @@ impl RemoteSession {
                             }
                             Ok(DataPacket::Control(m)) if FsEngine::is_fs_message(&m) => {
                                 fs.handle(m);
+                            }
+                            Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::AUDIO_OPUS_ACTION => {
+                                voice_codec.set_opus(true);
                             }
                             Ok(DataPacket::Control(ControlMessage::Terminate { reason })) => {
                                 let _ = ev_tx.send(TunnelEvent::Terminated(reason));

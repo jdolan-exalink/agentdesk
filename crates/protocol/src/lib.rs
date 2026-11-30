@@ -29,7 +29,15 @@ pub enum FrameEncoding {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AudioCodec {
     ImaAdpcm,
+    /// Tramas Opus de 20 ms con su largo delante (ver `agentdesk-opus`). Solo se manda a
+    /// quien la anunció con `SessionAction { action: "audio-opus" }`: un par viejo no sabe
+    /// decodificar esta variante y cortaría la sesión.
+    Opus,
 }
+
+/// `SessionAction` con que cada lado anuncia que sabe reproducir audio Opus (un par viejo
+/// ignora acciones desconocidas).
+pub const AUDIO_OPUS_ACTION: &str = "audio-opus";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioPacket {

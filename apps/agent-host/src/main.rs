@@ -6,7 +6,7 @@ use agentdesk_capture::win::{
     write_clipboard_text, WallpaperBlackoutGuard, WindowsCapturer,
 };
 use agentdesk_capture::{
-    encode_frame, enumerate_printers, print_file_to_printer, spawn_audio_capture_worker,
+    encode_frame, enumerate_printers, print_file_to_printer,
     AbrController, ScreenCapturer, WhiteboardOverlay,
 };
 use agentdesk_identity::DeviceIdentity;
@@ -979,7 +979,9 @@ async fn run_host_session(
         pkt_tx,
         cursor_tx,
     );
-    spawn_audio_capture_worker(stop_rx.clone(), audio_enabled.clone(), audio_tx);
+    // Opus cuando el visor lo anuncia ("audio-opus"); hasta entonces IMA-ADPCM.
+    let audio_codec = agentdesk_capture::AudioCodecSel::new();
+    agentdesk_capture::spawn_audio_capture_worker_with(stop_rx.clone(), audio_enabled.clone(), audio_codec.clone(), audio_tx);
 
     let whiteboard = WhiteboardOverlay::new();
     let mut injector = agentdesk_capture::RemoteInputInjector::new();
@@ -1254,6 +1256,9 @@ async fn run_host_session(
                                 let _ = hw_done_tx.send(hw.to_string());
                             });
                         }
+                    }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::AUDIO_OPUS_ACTION => {
+                        audio_codec.set_opus(true);
                     }
                     Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == "fs2" => {
                         fs.accept_hello();

@@ -14,6 +14,97 @@ pub const VOICE_SEQ_FLAG: u64 = 1 << 63;
 pub fn is_voice_packet(pkt: &AudioPacket) -> bool {
     pkt.seq & VOICE_SEQ_FLAG != 0
 }
+
+/// Codec con que se manda el audio de una sesión. Arranca en IMA-ADPCM (lo entiende
+/// cualquier versión) y pasa a Opus cuando el otro lado lo anuncia.
+#[derive(Clone, Default)]
+pub struct AudioCodecSel(Arc<AtomicBool>);
+
+impl AudioCodecSel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_opus(&self, on: bool) {
+        self.0.store(on, Ordering::Relaxed);
+    }
+
+    pub fn opus(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Arma el `payload` de los paquetes de audio con el codec elegido.
+struct Packer {
+    sel: AudioCodecSel,
+    profile: agentdesk_opus::Profile,
+    enc: Option<agentdesk_opus::Encoder>,
+}
+
+impl Packer {
+    fn new(sel: AudioCodecSel, voice: bool) -> Self {
+        let profile = if voice { agentdesk_opus::Profile::Voice } else { agentdesk_opus::Profile::System };
+        Self { sel, profile, enc: None }
+    }
+
+    /// PCM estéreo entrelazado → (codec, payload). `None` mientras Opus junta su trama.
+    fn pack(&mut self, pcm: &[i16], rate: u32) -> Option<(AudioCodec, Vec<u8>)> {
+        if self.sel.opus() && agentdesk_opus::supported_rate(rate) {
+            if self.enc.as_ref().is_none_or(|e| e.rate() != rate) {
+                self.enc = agentdesk_opus::Encoder::new(rate, 2, self.profile).ok();
+            }
+            if let Some(enc) = self.enc.as_mut() {
+                let payload = enc.push(pcm);
+                return (!payload.is_empty()).then_some((AudioCodec::Opus, payload));
+            }
+        }
+        self.enc = None;
+        let payload = encode_ima_adpcm_stereo_i16(pcm);
+        (!payload.is_empty()).then_some((AudioCodec::ImaAdpcm, payload))
+    }
+}
+
+/// PCM ya decodificado que va a los hilos de reproducción.
+struct PcmChunk {
+    sample_rate: u32,
+    pcm: Vec<i16>,
+}
+
+/// Decodifica paquetes de un mismo flujo (Opus tiene estado entre tramas).
+#[derive(Default)]
+struct Unpacker {
+    opus: Option<agentdesk_opus::Decoder>,
+    last_seq: u64,
+}
+
+impl Unpacker {
+    fn unpack(&mut self, pkt: &AudioPacket) -> Vec<i16> {
+        let stereo = |v: Vec<i16>, ch: u8| -> Vec<i16> {
+            if ch == 1 {
+                v.into_iter().flat_map(|s| [s, s]).collect()
+            } else {
+                v
+            }
+        };
+        let seq = pkt.seq & !VOICE_SEQ_FLAG;
+        let gap = seq.saturating_sub(self.last_seq);
+        self.last_seq = seq;
+        match pkt.codec {
+            AudioCodec::ImaAdpcm => decode_ima_adpcm_stereo_i16(&pkt.payload),
+            AudioCodec::Opus => {
+                let ch = pkt.channels.clamp(1, 2) as usize;
+                if self.opus.as_ref().is_none_or(|d| !d.matches(pkt.sample_rate, ch)) {
+                    self.opus = agentdesk_opus::Decoder::new(pkt.sample_rate, ch).ok();
+                }
+                let Some(dec) = self.opus.as_mut() else { return Vec::new() };
+                // Hasta 3 paquetes perdidos (P2P UDP): Opus rellena en lugar de cortar.
+                let mut out = if (2..=4).contains(&gap) { dec.conceal(gap as usize - 1) } else { Vec::new() };
+                out.extend(dec.decode_payload(&pkt.payload));
+                stereo(out, pkt.channels)
+            }
+        }
+    }
+}
 const SILENCE_PEAK_THRESHOLD: i16 = 48;
 
 const INDEX_TABLE: [i8; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
@@ -244,10 +335,12 @@ mod win_audio {
         enabled: Arc<AtomicBool>,
         audio_tx: mpsc::Sender<DataPacket>,
         voice: bool,
+        codec: AudioCodecSel,
     ) {
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let mut seq = 0u64;
+            let mut packer = Packer::new(codec, voice);
             let (rate, flags, seq_flag) = if voice {
                 (VOICE_SAMPLE_RATE, 0, VOICE_SEQ_FLAG)
             } else {
@@ -364,17 +457,17 @@ mod win_audio {
                                                             rate,
                                                         );
                                                         if pcm.len() >= 16 && !is_silence(&pcm) {
-                                                            let payload =
-                                                                encode_ima_adpcm_stereo_i16(&pcm);
-                                                            seq += 1;
-                                                            let pkt = DataPacket::Audio(AudioPacket {
-                                                                seq: seq | seq_flag,
-                                                                sample_rate: rate,
-                                                                channels: 2,
-                                                                codec: AudioCodec::ImaAdpcm,
-                                                                payload,
-                                                            });
-                                                            let _ = audio_tx.try_send(pkt);
+                                                            if let Some((codec, payload)) = packer.pack(&pcm, rate) {
+                                                                seq += 1;
+                                                                let pkt = DataPacket::Audio(AudioPacket {
+                                                                    seq: seq | seq_flag,
+                                                                    sample_rate: rate,
+                                                                    channels: 2,
+                                                                    codec,
+                                                                    payload,
+                                                                });
+                                                                let _ = audio_tx.try_send(pkt);
+                                                            }
                                                         }
                                                         stereo_scratch.clear();
                                                     }
@@ -405,7 +498,7 @@ mod win_audio {
     pub fn spawn_player_thread(
         muted: Arc<AtomicBool>,
         stopped: Arc<AtomicBool>,
-        rx: std::sync::mpsc::Receiver<AudioPacket>,
+        rx: std::sync::mpsc::Receiver<PcmChunk>,
     ) {
         std::thread::spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -457,7 +550,7 @@ mod win_audio {
                     match rx.recv_timeout(Duration::from_millis(10)) {
                         Ok(pkt) => {
                             if !muted.load(Ordering::Relaxed) {
-                                let i16_pcm = decode_ima_adpcm_stereo_i16(&pkt.payload);
+                                let i16_pcm = pkt.pcm;
                                 let f32_pcm =
                                     resample_stereo_i16_to_f32(&i16_pcm, pkt.sample_rate, dst_rate);
                                 if queue.len() > (dst_rate as usize * 2 / 4) {
@@ -473,7 +566,7 @@ mod win_audio {
                     }
                     while let Ok(pkt) = rx.try_recv() {
                         if !muted.load(Ordering::Relaxed) {
-                            let i16_pcm = decode_ima_adpcm_stereo_i16(&pkt.payload);
+                            let i16_pcm = pkt.pcm;
                             let f32_pcm =
                                 resample_stereo_i16_to_f32(&i16_pcm, pkt.sample_rate, dst_rate);
                             if queue.len() > (dst_rate as usize * 2 / 4) {
@@ -579,12 +672,14 @@ mod mac_audio {
         enabled: Arc<AtomicBool>,
         audio_tx: mpsc::Sender<DataPacket>,
         mic: bool,
+        codec: AudioCodecSel,
     ) {
         let rate = if mic { VOICE_SAMPLE_RATE } else { TARGET_SAMPLE_RATE };
         let seq_flag = if mic { VOICE_SEQ_FLAG } else { 0 };
         let chunk_samples = (rate as usize / 50) * 2; // 20 ms stereo
         std::thread::spawn(move || {
             let mut seq = 0u64;
+            let mut packer = Packer::new(codec, mic);
             let mut buf = vec![0i16; chunk_samples];
             while !*stop_rx.borrow() {
                 if !enabled.load(Ordering::Relaxed) {
@@ -619,16 +714,17 @@ mod mac_audio {
                         }
                     };
                     if n >= 16 && !is_silence(&buf[..n]) {
-                        let payload = encode_ima_adpcm_stereo_i16(&buf[..n]);
-                        seq += 1;
-                        let pkt = DataPacket::Audio(AudioPacket {
-                            seq: seq | seq_flag,
-                            sample_rate: rate,
-                            channels: 2,
-                            codec: AudioCodec::ImaAdpcm,
-                            payload,
-                        });
-                        let _ = audio_tx.try_send(pkt);
+                        if let Some((codec, payload)) = packer.pack(&buf[..n], rate) {
+                            seq += 1;
+                            let pkt = DataPacket::Audio(AudioPacket {
+                                seq: seq | seq_flag,
+                                sample_rate: rate,
+                                channels: 2,
+                                codec,
+                                payload,
+                            });
+                            let _ = audio_tx.try_send(pkt);
+                        }
                     }
                 }
             }
@@ -638,7 +734,7 @@ mod mac_audio {
     pub fn spawn_player_thread(
         muted: Arc<AtomicBool>,
         stopped: Arc<AtomicBool>,
-        rx: std::sync::mpsc::Receiver<AudioPacket>,
+        rx: std::sync::mpsc::Receiver<PcmChunk>,
     ) {
         std::thread::spawn(move || {
             let mut player: Option<RawGuard> = None;
@@ -661,9 +757,7 @@ mod mac_audio {
                                 destroy: ad_mac_audio_player_destroy,
                             });
                         }
-                        let pcm = match pkt.codec {
-                            AudioCodec::ImaAdpcm => decode_ima_adpcm_stereo_i16(&pkt.payload),
-                        };
+                        let pcm = pkt.pcm;
                         if !pcm.is_empty() {
                             if let Some(ref g) = player {
                                 unsafe {
@@ -851,8 +945,10 @@ mod linux_audio {
         enabled: Arc<AtomicBool>,
         audio_tx: mpsc::Sender<DataPacket>,
         is_voice: bool,
+        codec: AudioCodecSel,
     ) {
         std::thread::spawn(move || {
+            let mut packer = Packer::new(codec, is_voice);
             let rate = if is_voice { VOICE_SAMPLE_RATE } else { TARGET_SAMPLE_RATE };
             let frames_per_chunk = (rate / 50) as usize; // 20 ms
             let mut pcm = vec![0i16; frames_per_chunk * 2];
@@ -889,19 +985,18 @@ mod linux_audio {
                         continue;
                     }
                     if !is_silence(&pcm) {
-                        let encoded = encode_ima_adpcm_stereo_i16(&pcm);
-                        if !encoded.is_empty() {
+                        if let Some((codec, encoded)) = packer.pack(&pcm, rate) {
                             let pkt_seq = if is_voice { seq | VOICE_SEQ_FLAG } else { seq };
                             let _ = audio_tx.try_send(DataPacket::Audio(AudioPacket {
                                 seq: pkt_seq,
-                                codec: AudioCodec::ImaAdpcm,
+                                codec,
                                 sample_rate: rate,
                                 channels: 2,
                                 payload: encoded,
                             }));
+                            seq = seq.wrapping_add(1);
                         }
                     }
-                    seq = seq.wrapping_add(1);
                 }
             }
         });
@@ -910,7 +1005,7 @@ mod linux_audio {
     pub fn spawn_player_thread(
         muted: Arc<AtomicBool>,
         stopped: Arc<AtomicBool>,
-        rx: Receiver<AudioPacket>,
+        rx: Receiver<PcmChunk>,
     ) {
         std::thread::spawn(move || {
             let mut stream: Option<SimpleStream> = None;
@@ -929,20 +1024,10 @@ mod linux_audio {
                                 continue;
                             }
                         }
-                        let samples = decode_ima_adpcm_stereo_i16(&pkt.payload);
-                        if samples.is_empty() {
+                        let stereo = pkt.pcm;
+                        if stereo.is_empty() {
                             continue;
                         }
-                        let stereo: Vec<i16> = if pkt.channels == 1 {
-                            let mut out = Vec::with_capacity(samples.len() * 2);
-                            for s in samples {
-                                out.push(s);
-                                out.push(s);
-                            }
-                            out
-                        } else {
-                            samples
-                        };
                         if let Some(s) = stream.as_mut() {
                             if !s.write_all(&stereo) {
                                 stream = None;
@@ -962,18 +1047,28 @@ pub fn spawn_audio_capture_worker(
     enabled: Arc<AtomicBool>,
     audio_tx: mpsc::Sender<DataPacket>,
 ) {
+    spawn_audio_capture_worker_with(stop_rx, enabled, AudioCodecSel::new(), audio_tx);
+}
+
+/// Audio del equipo con el codec que diga `codec` (Opus cuando el visor lo anunció).
+pub fn spawn_audio_capture_worker_with(
+    stop_rx: watch::Receiver<bool>,
+    enabled: Arc<AtomicBool>,
+    codec: AudioCodecSel,
+    audio_tx: mpsc::Sender<DataPacket>,
+) {
     #[cfg(windows)]
-    win_audio::spawn_capture(stop_rx, enabled, audio_tx, false);
+    win_audio::spawn_capture(stop_rx, enabled, audio_tx, false, codec);
 
     #[cfg(target_os = "macos")]
-    mac_audio::spawn_capture(stop_rx, enabled, audio_tx, false);
+    mac_audio::spawn_capture(stop_rx, enabled, audio_tx, false, codec);
 
     #[cfg(target_os = "linux")]
-    linux_audio::spawn_capture(stop_rx, enabled, audio_tx, false);
+    linux_audio::spawn_capture(stop_rx, enabled, audio_tx, false, codec);
 
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
-        let _ = (stop_rx, enabled, audio_tx);
+        let _ = (stop_rx, enabled, audio_tx, codec);
     }
 }
 
@@ -984,30 +1079,41 @@ pub fn spawn_voice_capture_worker(
     enabled: Arc<AtomicBool>,
     audio_tx: mpsc::Sender<DataPacket>,
 ) {
+    spawn_voice_capture_worker_with(stop_rx, enabled, AudioCodecSel::new(), audio_tx);
+}
+
+/// Micrófono con el codec que diga `codec` (Opus cuando el otro lado lo anunció).
+pub fn spawn_voice_capture_worker_with(
+    stop_rx: watch::Receiver<bool>,
+    enabled: Arc<AtomicBool>,
+    codec: AudioCodecSel,
+    audio_tx: mpsc::Sender<DataPacket>,
+) {
     #[cfg(windows)]
-    win_audio::spawn_capture(stop_rx, enabled, audio_tx, true);
+    win_audio::spawn_capture(stop_rx, enabled, audio_tx, true, codec);
 
     #[cfg(target_os = "macos")]
-    mac_audio::spawn_capture(stop_rx, enabled, audio_tx, true);
+    mac_audio::spawn_capture(stop_rx, enabled, audio_tx, true, codec);
 
     #[cfg(target_os = "linux")]
-    linux_audio::spawn_capture(stop_rx, enabled, audio_tx, true);
+    linux_audio::spawn_capture(stop_rx, enabled, audio_tx, true, codec);
 
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
-        let _ = (stop_rx, enabled, audio_tx);
+        let _ = (stop_rx, enabled, audio_tx, codec);
     }
 }
 
 pub struct AudioPlayer {
-    tx: SyncSender<AudioPacket>,
+    tx: SyncSender<PcmChunk>,
     muted: Arc<AtomicBool>,
     stopped: Arc<AtomicBool>,
+    unpacker: std::sync::Mutex<Unpacker>,
 }
 
 impl AudioPlayer {
     pub fn new() -> Self {
-        let (tx, rx) = sync_channel::<AudioPacket>(8);
+        let (tx, rx) = sync_channel::<PcmChunk>(8);
         let muted = Arc::new(AtomicBool::new(false));
         let stopped = Arc::new(AtomicBool::new(false));
 
@@ -1020,16 +1126,22 @@ impl AudioPlayer {
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         let _ = rx;
 
-        Self { tx, muted, stopped }
+        Self { tx, muted, stopped, unpacker: std::sync::Mutex::new(Unpacker::default()) }
     }
 
     pub fn set_muted(&self, mute: bool) {
         self.muted.store(mute, Ordering::Relaxed);
     }
 
+    /// Reproduce un paquete (IMA-ADPCM u Opus). Opus se decodifica acá, en orden de
+    /// llegada, porque cada trama depende de la anterior.
     pub fn push(&self, pkt: AudioPacket) {
-        if !self.muted.load(Ordering::Relaxed) {
-            let _ = self.tx.try_send(pkt);
+        if self.muted.load(Ordering::Relaxed) || pkt.sample_rate == 0 {
+            return;
+        }
+        let pcm = self.unpacker.lock().unwrap().unpack(&pkt);
+        if !pcm.is_empty() {
+            let _ = self.tx.try_send(PcmChunk { sample_rate: pkt.sample_rate, pcm });
         }
     }
 }
@@ -1043,6 +1155,37 @@ impl Drop for AudioPlayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packer_switches_to_opus_and_unpacker_follows() {
+        let sel = AudioCodecSel::new();
+        let mut packer = Packer::new(sel.clone(), false);
+        let mut unpacker = Unpacker::default();
+        let rate = TARGET_SAMPLE_RATE;
+        let block: Vec<i16> = (0..rate as usize / 50 * 2).map(|i| ((i as f32 * 0.05).sin() * 8000.0) as i16).collect();
+        let (codec, payload) = packer.pack(&block, rate).unwrap();
+        assert_eq!(codec, AudioCodec::ImaAdpcm);
+        let adpcm_len = payload.len();
+        sel.set_opus(true);
+        let mut seq = 0;
+        let mut total = 0;
+        let mut opus_bytes = 0;
+        for _ in 0..50 {
+            if let Some((codec, payload)) = packer.pack(&block, rate) {
+                assert_eq!(codec, AudioCodec::Opus);
+                opus_bytes += payload.len();
+                seq += 1;
+                let pkt = AudioPacket { seq, sample_rate: rate, channels: 2, codec, payload };
+                total += unpacker.unpack(&pkt).len();
+            }
+        }
+        assert_eq!(total, block.len() * 50);
+        assert!(opus_bytes / 50 < adpcm_len / 2, "opus {} vs adpcm {adpcm_len}", opus_bytes / 50);
+        // Un paquete perdido: se rellena una trama de más.
+        let (codec, payload) = packer.pack(&block, rate).unwrap();
+        let pkt = AudioPacket { seq: seq + 2, sample_rate: rate, channels: 2, codec, payload };
+        assert_eq!(unpacker.unpack(&pkt).len(), block.len() * 2);
+    }
 
     /// Abre el micrófono real 3 s (necesita uno conectado):
     /// `cargo test -p agentdesk-capture voice_capture -- --ignored --nocapture`
