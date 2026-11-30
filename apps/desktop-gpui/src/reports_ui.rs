@@ -356,6 +356,75 @@ impl Client {
             .collect()
     }
 
+    /// Versión del agente para mostrar en la lista de equipos y si está atrasada.
+    pub fn device_version(&self, d: &agentdesk_protocol::DeviceDto) -> (String, bool) {
+        let v = d.agent_version.trim().trim_start_matches('v').to_string();
+        let old = version_older(&v, &self.target_client_version());
+        (v, old)
+    }
+
+    /// Se puede actualizar a distancia desde la lista: en línea, atrasado y con la contraseña
+    /// guardada (la del equipo, o en un servidor Linux el usuario y la contraseña SSH de
+    /// Propiedades). Igual que conectarse, sin contraseña guardada no se ofrece.
+    pub fn can_remote_update(&self, d: &agentdesk_protocol::DeviceDto) -> bool {
+        let online = d.status.to_lowercase().contains("online");
+        let saved = self.cfg.has_device_password(d.id)
+            || (d.kind == "server" && self.cfg.ssh_mode(d.id) == Some(crate::config::SshOpenMode::Direct));
+        online && saved && self.device_version(d).1
+    }
+
+    /// Versión del equipo con el botón de actualizar (lista y árbol de equipos).
+    pub fn render_device_version(&self, d: &agentdesk_protocol::DeviceDto, id_prefix: &str, p: Palette, cx: &mut Context<Self>) -> Div {
+        let (v, old) = self.device_version(d);
+        let target = self.target_client_version();
+        let did = d.id;
+        let can = self.can_remote_update(d);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .min_w_0()
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-ver-{did}")))
+                    .font_family(MONO)
+                    .text_xs()
+                    .truncate()
+                    .text_color(rgb(if v.is_empty() {
+                        p.faint
+                    } else if old {
+                        p.warning
+                    } else {
+                        p.muted
+                    }))
+                    .child(if v.is_empty() { "—".to_string() } else { v.clone() })
+                    .when(old, |x| {
+                        x.tooltip(tip(if can {
+                            format!("Tiene la {v}; hay {target}")
+                        } else if d.status.to_lowercase().contains("online") {
+                            format!("Tiene la {v}; hay {target}. Guardá la contraseña del equipo en Propiedades para actualizarlo desde acá.")
+                        } else {
+                            format!("Tiene la {v}; hay {target}. Se puede actualizar cuando esté en línea.")
+                        }))
+                    }),
+            )
+            .when(can, |x| {
+                x.child(
+                    icon_btn_sm(
+                        SharedString::from(format!("{id_prefix}-upd-{did}")),
+                        IconName::ArrowDownToLine,
+                        format!("Actualizar a la {target} ahora"),
+                        false,
+                        p,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.force_update_devices(vec![did], cx);
+                    })),
+                )
+            })
+    }
+
     /// Pide al servidor que actualice estos equipos ya, sin abrir sesión.
     pub fn force_update_devices(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
         let Some(auth) = &self.auth else { return };

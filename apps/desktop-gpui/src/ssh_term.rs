@@ -56,12 +56,55 @@ pub struct SshLaunch {
     pub on_password_ok: Option<Arc<dyn Fn(String, String) + Send + Sync>>,
     /// Conexión SSH directa a `host:puerto` (sin agente ni relay de AgentDesk).
     pub direct_addr: Option<String>,
+    /// Sesión persistente (tmux en el servidor): con la misma clave se vuelve al mismo lugar
+    /// después de un corte o de reiniciar el cliente. `None` = una nueva.
+    pub persist_key: Option<String>,
+}
+
+/// Clave nueva para la sesión persistente de una pestaña.
+pub fn new_persist_key() -> String {
+    Uuid::new_v4().simple().to_string()[..12].to_string()
+}
+
+/// Nombre de la sesión de tmux en el servidor.
+fn tmux_session(key: &str) -> String {
+    let k: String = key.chars().filter(|c| c.is_ascii_alphanumeric()).take(32).collect();
+    format!("agentdesk-{k}")
+}
+
+/// Comando que abre la terminal: se engancha (o crea) una sesión de tmux en un socket propio
+/// (`-L agentdesk`, sin tocar el tmux del usuario) para que un corte no mate lo que estaba
+/// corriendo. tmux queda «invisible»: sin barra, sin tecla prefijo, sin pantalla alternativa
+/// (el historial queda en la terminal de AgentDesk y la rueda funciona). Sin tmux, el shell
+/// de siempre con un aviso. Corre en `sh` para no depender del shell del usuario (fish, csh).
+fn persistent_shell_cmd(key: &str) -> String {
+    let n = tmux_session(key);
+    format!(
+        "exec sh -c 'N={n}; set -f; \
+if command -v tmux >/dev/null 2>&1; then \
+T=\"tmux -u -L agentdesk -f /dev/null\"; \
+$T has-session -t $N 2>/dev/null || $T new-session -d -s $N 2>/dev/null; \
+if $T has-session -t $N 2>/dev/null; then \
+for o in \"status off\" \"prefix None\" \"prefix2 None\" \"history-limit 20000\" \"mouse off\" \"set-clipboard off\" \"destroy-unattached off\"; do $T set -g $o >/dev/null 2>&1; done; \
+$T set -s escape-time 0 >/dev/null 2>&1; \
+$T show -g terminal-overrides 2>/dev/null | grep -q smcup@ || $T set -ga terminal-overrides \",xterm*:smcup@:rmcup@\" >/dev/null 2>&1; \
+exec $T attach -d -t $N; \
+fi; fi; \
+echo \"[AgentDesk] Este servidor no tiene tmux: si se corta la conexion, lo que estaba corriendo se pierde. Instala tmux para sesiones persistentes.\"; \
+exec \"${{SHELL:-/bin/sh}}\" -l'"
+    )
+}
+
+/// Termina la sesión de tmux (al cerrar la pestaña a propósito).
+fn kill_cmd(key: &str) -> String {
+    format!("tmux -L agentdesk kill-session -t {} 2>/dev/null; true", tmux_session(key))
 }
 
 enum Cmd {
     Data(Vec<u8>),
     Resize(u16, u16),
-    Close,
+    /// Cortar; `true` además termina la sesión persistente del servidor.
+    Close(bool),
 }
 
 enum Ev {
@@ -72,14 +115,23 @@ enum Ev {
     /// Se cortó el transporte (p. ej. el agente se reinició): reconectar sola.
     Lost(String),
     AuthFailed(String),
+    /// Error que no se arregla reintentando (huella cambiada, falta la contraseña del equipo).
+    Fatal(String),
 }
 
+/// Respuestas de la terminal hacia el servidor. El canal se cambia en cada reconexión sin
+/// recrear la terminal (así no se pierde el historial).
 #[derive(Clone)]
-struct Listener(mpsc::UnboundedSender<Cmd>);
+struct Listener(Arc<Mutex<mpsc::UnboundedSender<Cmd>>>);
+impl Listener {
+    fn new(tx: mpsc::UnboundedSender<Cmd>) -> Self {
+        Self(Arc::new(Mutex::new(tx)))
+    }
+}
 impl EventListener for Listener {
     fn send_event(&self, ev: TermEvent) {
         if let TermEvent::PtyWrite(s) = ev {
-            let _ = self.0.send(Cmd::Data(s.into_bytes()));
+            let _ = self.0.lock().unwrap().send(Cmd::Data(s.into_bytes()));
         }
     }
 }
@@ -120,10 +172,10 @@ pub struct SshTerm {
     status: String,
     term: Term<Listener>,
     parser: Processor,
-    cmd_tx: mpsc::UnboundedSender<Cmd>,
+    /// Canal que usa la terminal para responder (se apunta al de cada conexión).
+    listener: Listener,
     /// El canal real hacia la sesión SSH (se crea al conectar).
     live_tx: Option<mpsc::UnboundedSender<Cmd>>,
-    pending_rx: Option<mpsc::UnboundedReceiver<Cmd>>,
     cols: usize,
     rows: usize,
     cell_w: f32,
@@ -133,7 +185,11 @@ pub struct SshTerm {
     want_focus: bool,
     /// Para reconectar sola sin volver a pedirla (solo en memoria).
     last_password: Option<String>,
-    retries: u8,
+    retries: u32,
+    /// Estuvo conectada y se cortó: se sigue mostrando la pantalla y se reintenta sola.
+    reconnecting: Option<String>,
+    /// Ya entró alguna vez (los cortes después de eso se reintentan sin límite).
+    was_live: bool,
     closed: bool,
     /// Recordar la contraseña escrita en la pestaña.
     remember: bool,
@@ -149,18 +205,22 @@ pub struct SshTerm {
 
 impl SshTerm {
     pub fn new(launch: SshLaunch, _window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let term = Term::new(TermConfig::default(), &Size { cols: 100, rows: 30 }, Listener(cmd_tx.clone()));
+        let (cmd_tx, _) = mpsc::unbounded_channel();
+        let listener = Listener::new(cmd_tx);
+        let term = Term::new(TermConfig::default(), &Size { cols: 100, rows: 30 }, listener.clone());
         let focus = cx.focus_handle();
+        let mut launch = launch;
+        if launch.persist_key.as_deref().is_none_or(|k| k.is_empty()) {
+            launch.persist_key = Some(new_persist_key());
+        }
         let mut s = Self {
             launch,
             phase: Phase::Login,
             status: String::new(),
             term,
             parser: Processor::new(),
-            cmd_tx,
+            listener,
             live_tx: None,
-            pending_rx: Some(cmd_rx),
             cols: 100,
             rows: 30,
             cell_w: 8.4,
@@ -170,6 +230,8 @@ impl SshTerm {
             want_focus: false,
             last_password: None,
             retries: 0,
+            reconnecting: None,
+            was_live: false,
             closed: false,
             remember: false,
             pending_save: None,
@@ -212,30 +274,81 @@ impl SshTerm {
     pub fn palette(&self) -> Palette {
         if self.launch.dark { DARK } else { LIGHT }
     }
-    pub fn finish(&mut self) {
+    /// Cierra la pestaña. `end_remote` también termina la sesión persistente del servidor
+    /// (cerrar a propósito); sin eso queda viva para volver (p. ej. al reiniciar el cliente).
+    pub fn finish_with(&mut self, end_remote: bool) {
         if let Some(tx) = &self.live_tx {
-            let _ = tx.send(Cmd::Close);
+            let _ = tx.send(Cmd::Close(end_remote));
         }
         self.closed = true;
+    }
+    pub fn finish(&mut self) {
+        self.finish_with(true);
+    }
+
+    /// Lo necesario para volver a abrir esta pestaña al reiniciar el cliente.
+    pub fn saved(&self) -> Option<crate::session_restore::SavedTab> {
+        if self.closed || matches!(self.phase, Phase::Ended(_)) || self.launch.server_url.starts_with("tcp://") {
+            return None;
+        }
+        let key = self.launch.persist_key.clone().unwrap_or_default();
+        Some(if self.launch.direct_addr.is_some() {
+            crate::session_restore::SavedTab::DirectSsh { entry_id: self.launch.device_id, user: self.launch.user.clone(), persist_key: key }
+        } else {
+            crate::session_restore::SavedTab::Ssh { device_id: self.launch.device_id, user: self.launch.user.clone(), persist_key: key }
+        })
+    }
+
+    /// Espera antes del reintento `n` (1, 2, 4, 8, 15 y después cada 30 s).
+    fn backoff(n: u32) -> Duration {
+        Duration::from_secs([1, 2, 4, 8, 15, 30][(n.saturating_sub(1) as usize).min(5)])
+    }
+
+    /// Programa un reintento (los cortes después de haber entrado se reintentan sin límite).
+    fn schedule_retry(&mut self, e: String, cx: &mut Context<Self>) {
+        if self.closed {
+            return;
+        }
+        self.retries += 1;
+        let wait = Self::backoff(self.retries);
+        if self.was_live && self.phase == Phase::Live {
+            self.reconnecting = Some(format!(
+                "Se cortó la conexión ({e}). Reconectando en {} s… (intento {})",
+                wait.as_secs(),
+                self.retries
+            ));
+        } else {
+            self.phase = Phase::Connecting;
+            self.status = format!("Se cortó la conexión ({e}). Reconectando…");
+        }
+        let pw = self.last_password.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| {
+                if !this.closed && this.live_tx.is_none() {
+                    this.start(pw, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn start(&mut self, password: Option<String>, cx: &mut Context<Self>) {
         if password.is_some() {
             self.last_password = password.clone();
         }
-        // Cada intento usa un canal de comandos nuevo.
-        let rx = match self.pending_rx.take() {
-            Some(rx) => rx,
-            None => {
-                let (tx, rx) = mpsc::unbounded_channel();
-                self.cmd_tx = tx.clone();
-                self.term = Term::new(TermConfig::default(), &Size { cols: self.cols, rows: self.rows }, Listener(tx));
-                rx
-            }
-        };
-        self.live_tx = Some(self.cmd_tx.clone());
-        self.phase = Phase::Connecting;
-        self.status = "Abriendo el túnel…".into();
+        // Cada intento usa un canal de comandos nuevo; la terminal (y su historial) sigue.
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.listener.0.lock().unwrap() = tx.clone();
+        self.live_tx = Some(tx);
+        if self.was_live && self.phase == Phase::Live {
+            // Se sigue viendo la pantalla de antes con el aviso de reconexión.
+            self.reconnecting = Some(format!("Reconectando… (intento {})", self.retries.max(1)));
+        } else {
+            self.phase = Phase::Connecting;
+            self.status = "Abriendo el túnel…".into();
+        }
         cx.notify();
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Ev>();
         let l = self.launch.clone();
@@ -246,20 +359,38 @@ impl SshTerm {
                 Ok(()) => Ev::Closed("La sesión SSH terminó.".into()),
                 Err(SshErr::Auth(e)) => Ev::AuthFailed(e),
                 Err(SshErr::Lost(e)) => Ev::Lost(e),
+                Err(SshErr::Fatal(e)) => Ev::Fatal(e),
                 Err(SshErr::Other(e)) => Ev::Closed(e),
             });
         });
+        let mine = self.live_tx.clone();
         cx.spawn(async move |this, cx| {
             while let Some(ev) = ev_rx.recv().await {
                 let alive = this
                     .update(cx, |this, cx| {
+                        // Eventos de un intento viejo (ya reemplazado) no cuentan.
+                        let current = match (&this.live_tx, &mine) {
+                            (Some(a), Some(b)) => a.same_channel(b),
+                            _ => false,
+                        };
+                        if !current {
+                            return;
+                        }
                         match ev {
-                            Ev::Status(s) => this.status = s,
+                            Ev::Status(s) => {
+                                if this.reconnecting.is_some() {
+                                    this.reconnecting = Some(s);
+                                } else {
+                                    this.status = s;
+                                }
+                            }
                             Ev::Connected => {
                                 if let (Some(pw), Some(cb)) = (this.pending_save.take(), this.launch.on_password_ok.clone()) {
                                     cb(this.launch.user.clone(), pw);
                                 }
                                 this.retries = 0;
+                                this.reconnecting = None;
+                                this.was_live = true;
                                 this.phase = Phase::Live;
                                 this.want_focus = true;
                                 this.status.clear();
@@ -268,6 +399,7 @@ impl SshTerm {
                                 this.parser.advance(&mut this.term, &d);
                             }
                             Ev::AuthFailed(e) => {
+                                this.reconnecting = None;
                                 this.pending_save = None;
                                 this.login_step = LoginStep::Password;
                                 this.login_buf.clear();
@@ -278,27 +410,22 @@ impl SshTerm {
                             }
                             Ev::Lost(e) => {
                                 this.live_tx = None;
-                                if !this.closed && this.retries < 6 {
-                                    this.retries += 1;
-                                    this.phase = Phase::Connecting;
-                                    this.status = format!("Se cortó la conexión ({e}). Reconectando…");
-                                    let pw = this.last_password.clone();
-                                    cx.spawn(async move |this, cx| {
-                                        cx.background_executor().timer(Duration::from_secs(4)).await;
-                                        this.update(cx, |this, cx| {
-                                            if !this.closed {
-                                                this.start(pw, cx);
-                                            }
-                                        })
-                                        .ok();
-                                    })
-                                    .detach();
+                                if !this.closed && (this.was_live || this.retries < 6) {
+                                    this.schedule_retry(e, cx);
                                 } else {
+                                    this.reconnecting = None;
                                     this.phase = Phase::Ended(format!("Se cortó la conexión: {e}"));
                                 }
                             }
-                            Ev::Closed(e) => {
+                            Ev::Closed(e) if this.reconnecting.is_some() && !this.closed => {
+                                // Reconectando: no llegar al túnel (agente reiniciándose, sin red)
+                                // es otro corte más; se sigue intentando.
                                 this.live_tx = None;
+                                this.schedule_retry(e, cx);
+                            }
+                            Ev::Closed(e) | Ev::Fatal(e) => {
+                                this.live_tx = None;
+                                this.reconnecting = None;
                                 if this.phase != Phase::Login {
                                     this.phase = Phase::Ended(e);
                                 }
@@ -419,7 +546,7 @@ impl SshTerm {
             self.on_login_key(ev, cx);
             return;
         }
-        if self.phase != Phase::Live {
+        if self.phase != Phase::Live || self.reconnecting.is_some() {
             return;
         }
         let k = &ev.keystroke;
@@ -563,6 +690,7 @@ impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> ReadWrite f
 enum SshErr {
     Auth(String),
     Lost(String),
+    Fatal(String),
     Other(String),
 }
 impl<E: std::fmt::Display> From<E> for SshErr {
@@ -627,11 +755,11 @@ async fn run_ssh(
                 .ok()
                 .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
                 .unwrap_or(t);
-            return Err(SshErr::Other(if msg.contains("device_password_required") {
-                "Este servidor tiene contraseña de acceso: cerrá la pestaña y volvé a abrir SSH escribiéndola.".into()
+            return Err(if msg.contains("device_password_required") {
+                SshErr::Fatal("Este servidor tiene contraseña de acceso: cerrá la pestaña y volvé a abrir SSH escribiéndola.".into())
             } else {
-                format!("No se pudo abrir el túnel: {msg}")
-            }));
+                SshErr::Other(format!("No se pudo abrir el túnel: {msg}"))
+            });
         }
         let t: SshTunnelResponse = r.json().await?;
         let url = format!("{}{}?role=viewer&token={}", ws_base(&l.server_url), t.relay_path, t.viewer_relay_token);
@@ -673,7 +801,9 @@ async fn run_ssh(
     // 2) SSH.
     let seen = Arc::new(Mutex::new(None));
     let config = Arc::new(russh::client::Config {
-        keepalive_interval: Some(Duration::from_secs(30)),
+        // Un corte silencioso (Wi-Fi caído, notebook que se suspendió) se detecta en ~30 s.
+        keepalive_interval: Some(Duration::from_secs(10)),
+        keepalive_max: 3,
         ..Default::default()
     });
     let mut session = russh::client::connect_stream(
@@ -684,7 +814,7 @@ async fn run_ssh(
     .await
     .map_err(|e| {
         if l.known_fingerprint.is_some() && seen.lock().unwrap().as_ref() != l.known_fingerprint.as_ref() {
-            SshErr::Other(format!(
+            SshErr::Fatal(format!(
                 "¡La huella del servidor cambió! Esperada {}, recibida {}. Si reinstalaste el servidor, borrá la huella guardada.",
                 l.known_fingerprint.clone().unwrap_or_default(),
                 seen.lock().unwrap().clone().unwrap_or_default()
@@ -729,7 +859,10 @@ async fn run_ssh(
     }
     let mut ch = session.channel_open_session().await?;
     ch.request_pty(false, "xterm-256color", cols, rows, 0, 0, &[]).await?;
-    ch.request_shell(false).await?;
+    match l.persist_key.as_deref().filter(|k| !k.is_empty()) {
+        Some(k) => ch.exec(false, persistent_shell_cmd(k)).await?,
+        None => ch.request_shell(false).await?,
+    }
     let _ = ev.send(Ev::Connected);
     let mut exited = false;
     loop {
@@ -744,7 +877,27 @@ async fn run_ssh(
             c = cmds.recv() => match c {
                 Some(Cmd::Data(b)) => { ch.data(&b[..]).await?; }
                 Some(Cmd::Resize(c, r)) => { let _ = ch.window_change(c as u32, r as u32, 0, 0).await; }
-                Some(Cmd::Close) | None => { exited = true; break }
+                Some(Cmd::Close(kill)) => {
+                    if kill {
+                        if let Some(k) = l.persist_key.as_deref().filter(|k| !k.is_empty()) {
+                            if let Ok(kc) = session.channel_open_session().await {
+                                let _ = kc.exec(true, kill_cmd(k)).await;
+                                let mut kc = kc;
+                                let _ = tokio::time::timeout(Duration::from_secs(3), async {
+                                    while let Some(m) = kc.wait().await {
+                                        if matches!(m, russh::ChannelMsg::ExitStatus { .. } | russh::ChannelMsg::Close) {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .await;
+                            }
+                        }
+                    }
+                    exited = true;
+                    break
+                }
+                None => { exited = true; break }
             }
         }
     }
@@ -1079,6 +1232,53 @@ impl Render for SshTerm {
                     }
                     grid = grid.child(line);
                 }
+                if let Some(msg) = self.reconnecting.clone() {
+                    // Cortada: la pantalla queda como estaba y arriba el aviso; al volver, tmux
+                    // la redibuja en el mismo lugar.
+                    grid = grid.child(
+                        div()
+                            .absolute()
+                            .top(px(8.))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .rounded(px(8.))
+                                    .bg(rgb(0x2A2210))
+                                    .border_1()
+                                    .border_color(rgb(p.warning))
+                                    .text_xs()
+                                    .text_color(rgb(0xF5E6C4))
+                                    .child(Icon::new(IconName::RefreshCw).size(px(14.)).text_color(rgb(p.warning)))
+                                    .child(msg)
+                                    .child(
+                                        div()
+                                            .id("ssh-retry-now")
+                                            .px(px(8.))
+                                            .py(px(2.))
+                                            .rounded(px(6.))
+                                            .bg(rgb(0x3A3018))
+                                            .hover(|s| s.bg(rgb(0x4A3E20)))
+                                            .cursor_pointer()
+                                            .child("Reintentar ya")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if !this.closed && this.live_tx.is_none() {
+                                                    let pw = this.last_password.clone();
+                                                    this.start(pw, cx);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    );
+                }
                 grid.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -1186,11 +1386,12 @@ mod tests {
                 remember: false,
                 on_password_ok: None,
                 direct_addr: None,
+                persist_key: None,
             };
             let (tx, rx) = mpsc::unbounded_channel();
             let (etx, mut erx) = mpsc::unbounded_channel();
             let task = tokio::spawn(run_ssh(l, Some("test1234".into()), 80, 24, rx, etx));
-            let mut term = Term::new(TermConfig::default(), &Size { cols: 80, rows: 24 }, Listener(tx.clone()));
+            let mut term = Term::new(TermConfig::default(), &Size { cols: 80, rows: 24 }, Listener::new(tx.clone()));
             let mut parser: Processor = Processor::new();
             let mut connected = false;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -1206,7 +1407,7 @@ mod tests {
                             tx.send(Cmd::Data(b"echo AGENTDESK_$((40+2))\r".to_vec())).unwrap();
                         }
                     }
-                    Ev::Closed(e) | Ev::Lost(e) | Ev::AuthFailed(e) => panic!("{e}"),
+                    Ev::Closed(e) | Ev::Lost(e) | Ev::AuthFailed(e) | Ev::Fatal(e) => panic!("{e}"),
                     Ev::Status(_) => {}
                 }
                 let text: String = term
@@ -1219,8 +1420,87 @@ mod tests {
                 }
             }
             assert!(connected);
-            tx.send(Cmd::Close).unwrap();
+            tx.send(Cmd::Close(true)).unwrap();
             let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
         });
     }
+
+    /// Corre una sesión con `persist_key`, escribe `cmd` y espera `want` en pantalla. Devuelve
+    /// el canal de comandos y la tarea (para cortarla de golpe o cerrarla).
+    async fn persistent_round(
+        key: &str,
+        cmd: &str,
+        want: &str,
+    ) -> (mpsc::UnboundedSender<Cmd>, tokio::task::JoinHandle<Result<(), SshErr>>) {
+        let l = SshLaunch {
+            device_id: Uuid::nil(),
+            hostname: "demo".into(),
+            public_code: "DEMO".into(),
+            user: "juan".into(),
+            device_password: None,
+            server_url: "tcp://127.0.0.1:2222".into(),
+            auth_token: String::new(),
+            dark: true,
+            known_fingerprint: None,
+            on_fingerprint: Arc::new(|_, _| {}),
+            password: None,
+            remember: false,
+            on_password_ok: None,
+            direct_addr: None,
+            persist_key: Some(key.into()),
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (etx, mut erx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(run_ssh(l, Some("test1234".into()), 80, 24, rx, etx));
+        let mut term = Term::new(TermConfig::default(), &Size { cols: 80, rows: 24 }, Listener::new(tx.clone()));
+        let mut parser: Processor = Processor::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut sent = false;
+        loop {
+            let ev = tokio::time::timeout_at(deadline, erx.recv()).await.expect("timeout").expect("canal");
+            match ev {
+                Ev::Data(d) => {
+                    parser.advance(&mut term, &d);
+                    if !sent {
+                        sent = true;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        tx.send(Cmd::Data(cmd.as_bytes().to_vec())).unwrap();
+                    }
+                }
+                Ev::Closed(e) | Ev::Lost(e) | Ev::AuthFailed(e) | Ev::Fatal(e) => panic!("{e}"),
+                _ => {}
+            }
+            let text: String = term.grid().display_iter().map(|c| c.c).collect();
+            if text.contains(want) {
+                return (tx, task);
+            }
+        }
+    }
+
+    /// Persistencia con tmux: se corta la conexión de golpe y al volver con la misma clave
+    /// sigue la misma shell (con su variable); cerrar a propósito mata la sesión de tmux.
+    /// Mismo sshd que el test anterior, con tmux instalado.
+    #[::core::prelude::v1::test]
+    #[ignore]
+    fn ssh_persistent_reattach() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let key = new_persist_key();
+            let (_tx, task) = persistent_round(&key, "MARCA=persiste_$((40+2)); echo uno_$((1+1))\r", "uno_2").await;
+            // Corte de golpe (como si se cayera la red): se suelta la conexión sin cerrar nada.
+            task.abort();
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let (tx, task) = persistent_round(&key, "echo vuelta_$MARCA\r", "vuelta_persiste_42").await;
+            tx.send(Cmd::Close(true)).unwrap();
+            let _ = tokio::time::timeout(Duration::from_secs(8), task).await;
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("su juan -c 'tmux -L agentdesk has-session -t {}' 2>&1; echo rc=$?", tmux_session(&key)))
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&out.stdout);
+            assert!(!out.contains("rc=0"), "la sesión de tmux sigue viva: {out}");
+        });
+    }
+
 }

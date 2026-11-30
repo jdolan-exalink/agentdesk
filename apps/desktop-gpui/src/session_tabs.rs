@@ -67,6 +67,28 @@ impl Tab {
             Tab::Ssh(_) => "Linux".into(),
         }
     }
+    /// Para reabrirla al reiniciar el cliente.
+    fn saved(&self, cx: &App) -> Option<crate::session_restore::SavedTab> {
+        use crate::session_restore::SavedTab;
+        use crate::viewer::ReconnectTarget;
+        match self {
+            Tab::Ssh(t) => t.read(cx).saved(),
+            Tab::Remote(t) => {
+                let s = t.read(cx);
+                if !s.is_active() {
+                    return None;
+                }
+                match s.target_ref()? {
+                    ReconnectTarget::Managed { device_id, allow_control, .. } => {
+                        Some(SavedTab::Remote { device_id: Some(*device_id), connection_id: String::new(), allow_control: *allow_control })
+                    }
+                    ReconnectTarget::Direct { connection_id, allow_control, .. } => {
+                        Some(SavedTab::Remote { device_id: None, connection_id: connection_id.clone(), allow_control: *allow_control })
+                    }
+                }
+            }
+        }
+    }
     fn element(&self) -> AnyElement {
         match self {
             Tab::Remote(t) => t.clone().into_any_element(),
@@ -121,6 +143,8 @@ pub struct SessionTabs {
     /// La ventana principal de pestañas (las nuevas conexiones se abren acá).
     pub primary: bool,
     last_title: String,
+    /// Última vez que se anotaron las pestañas para reabrirlas al reiniciar.
+    last_saved: std::time::Instant,
 }
 
 impl SessionTabs {
@@ -141,7 +165,13 @@ impl SessionTabs {
                 }
             })
             .detach();
-        Self { tabs, active: 0, primary, last_title: String::new() }
+        Self {
+            tabs,
+            active: 0,
+            primary,
+            last_title: String::new(),
+            last_saved: std::time::Instant::now() - Duration::from_secs(10),
+        }
     }
 
     pub fn add(&mut self, view: Tab, cx: &mut Context<Self>) {
@@ -254,8 +284,14 @@ impl SessionTabs {
             cx.notify();
         }
         if self.tabs.is_empty() {
+            crate::session_restore::report(cx.entity_id().as_u64(), Vec::new());
             window.remove_window();
             return false;
+        }
+        if self.last_saved.elapsed() >= Duration::from_secs(1) {
+            self.last_saved = std::time::Instant::now();
+            let saved: Vec<_> = self.tabs.iter().filter_map(|t| t.saved(cx)).collect();
+            crate::session_restore::report(cx.entity_id().as_u64(), saved);
         }
         let title = format!("{} — AgentDesk", self.tabs[self.active].label(cx));
         if title != self.last_title {

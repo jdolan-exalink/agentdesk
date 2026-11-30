@@ -328,6 +328,7 @@ impl Client {
             remember,
             on_password_ok: Some(on_ok),
             direct_addr: None,
+            persist_key: None,
         };
         // El diálogo se cierra ya y la contraseña de la cuenta no queda en memoria del formulario.
         self.ssh_prompt = None;
@@ -390,8 +391,6 @@ impl Client {
     pub fn try_quick_ssh(&mut self, device_id: Uuid, cx: &mut Context<Self>) -> bool {
         use crate::config::SshOpenMode;
         let Some(mode) = self.cfg.ssh_mode(device_id) else { return false };
-        let Some(d) = self.devices.iter().find(|d| d.id == device_id).cloned() else { return false };
-        let Some(token) = self.auth.as_ref().map(|a| a.token.clone()) else { return false };
         let user = match mode {
             SshOpenMode::Login => String::new(),
             SshOpenMode::Direct => match self.cfg.ssh_users.get(&device_id.to_string()) {
@@ -399,6 +398,17 @@ impl Client {
                 _ => return false,
             },
         };
+        self.open_agent_ssh(device_id, user, None, cx)
+    }
+
+    /// Abre la terminal de un servidor con este usuario (vacío = la terminal lo pide) y la
+    /// contraseña guardada si hay. `persist_key` vuelve a la misma sesión persistente.
+    pub fn open_agent_ssh(&mut self, device_id: Uuid, user: String, persist_key: Option<String>, cx: &mut Context<Self>) -> bool {
+        let Some(d) = self.devices.iter().find(|d| d.id == device_id).cloned() else { return false };
+        let Some(token) = self.auth.as_ref().map(|a| a.token.clone()) else { return false };
+        if !user.is_empty() && !valid_ssh_user(&user) {
+            return false;
+        }
         let base = self.base_url(cx);
         let (b2, t2) = (base.clone(), token.clone());
         let on_ok: std::sync::Arc<dyn Fn(String, String) + Send + Sync> = std::sync::Arc::new(move |u: String, pw: String| {
@@ -420,6 +430,7 @@ impl Client {
             remember: false,
             on_password_ok: Some(on_ok),
             direct_addr: None,
+            persist_key,
         };
         if user.is_empty() {
             self.open_ssh_tab(launch, cx);
@@ -460,6 +471,11 @@ impl Client {
 
     /// Abre una conexión SSH directa guardada (host:puerto, sin agente).
     pub fn open_direct_ssh(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.open_direct_ssh_with(id, None, cx);
+    }
+
+    /// Igual, volviendo a la sesión persistente `persist_key` (al reabrir las pestañas).
+    pub fn open_direct_ssh_with(&mut self, id: Uuid, persist_key: Option<String>, cx: &mut Context<Self>) {
         let Some(e) = self.cfg.direct_ssh.iter().find(|e| e.id == id).cloned() else { return };
         let addr = if e.host.contains(':') && !e.host.starts_with('[') {
             format!("[{}]:{}", e.host, e.port)
@@ -488,6 +504,7 @@ impl Client {
             password,
             on_password_ok: Some(on_ok),
             direct_addr: Some(addr),
+            persist_key,
         };
         self.open_ssh_tab(launch, cx);
     }
