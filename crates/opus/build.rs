@@ -40,8 +40,15 @@ fn mk_list(root: &Path, file: &str, var: &str) -> Vec<PathBuf> {
 }
 
 fn main() {
-    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../../vendor/libopus");
-    let root = root.canonicalize().expect("vendor/libopus");
+    // Sin canonicalize(): en Windows devuelve rutas \\?\ que el gcc de MinGW no entiende.
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let root = manifest
+        .parent()
+        .and_then(Path::parent)
+        .expect("raíz del workspace")
+        .join("vendor")
+        .join("libopus");
+    assert!(root.is_dir(), "falta vendor/libopus en {}", root.display());
     println!("cargo:rerun-if-changed={}", root.display());
     println!("cargo:rerun-if-changed=build.rs");
 
