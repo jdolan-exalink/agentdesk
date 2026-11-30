@@ -67,6 +67,15 @@ El cliente y el servidor se versionan por separado desde la 0.2.7. Las notas de
 cada versión del cliente están en [CHANGELOG.md](CHANGELOG.md) y en las
 [releases](https://github.com/jdolan-exalink/agentdesk-desk/releases).
 
+## Firma de código y privacidad
+
+Los exes de Windows se firman con SignPath: ver la
+[Code signing policy](CODE_SIGNING_POLICY.md) (política de firma de código).
+Free code signing provided by [SignPath.io](https://about.signpath.io),
+certificate by [SignPath Foundation](https://signpath.org).
+
+Qué datos envía AgentDesk y a dónde: [política de privacidad](PRIVACY.md).
+
 ## Licencia
 
 MIT o Apache-2.0, a elección: [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE).
