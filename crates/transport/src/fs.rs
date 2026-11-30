@@ -8,15 +8,26 @@
 //! Seguridad: el visor nunca atiende pedidos de listado del host, y solo acepta archivos
 //! que él mismo pidió (`pull`) o que van a su portapapeles (carpeta temporal propia).
 //! El host atiende todo solo si la sesión tiene control.
+//!
+//! Versión 2 (los dos lados saludan con `FsHello { version >= 2 }`; el trabajo se anuncia con
+//! `FsJobStartV2`):
+//! * Cada archivo termina con `FsItemEnd { sha256 }`. El receptor calcula el SHA-256 de lo que
+//!   escribió y solo renombra el `.agentdesk-part` si coincide.
+//! * Para archivos de `FS_RESUME_MIN_BYTES` o más, el emisor espera `FsItemAck { offset }`.
+//!   Si quedó un `.agentdesk-part` de una copia cortada (con su `.agentdesk-meta` que dice
+//!   tamaño y fecha del original), el receptor contesta desde dónde seguir; el emisor manda
+//!   solo lo que falta y el hash final cubre el archivo entero.
+//! * `FsConflict::Resume` además saltea los archivos que ya están completos.
 
 use agentdesk_protocol::{
-    ControlMessage, DataPacket, FsConflict, FsDest, FsDrive, FsEntry, FsOp, FsReply,
+    ControlMessage, DataPacket, FsConflict, FsDest, FsDrive, FsEntry, FsOp, FsReply, FS_RESUME_MIN_BYTES,
 };
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
@@ -26,6 +37,12 @@ use uuid::Uuid;
 pub const CHUNK: usize = 64 * 1024;
 const PROGRESS_EVERY: Duration = Duration::from_millis(120);
 const PART_SUFFIX: &str = ".agentdesk-part";
+/// Al lado del `.agentdesk-part`: "tamaño fecha_ms" del original, para saber si se puede seguir.
+const META_SUFFIX: &str = ".agentdesk-meta";
+/// Comienzo de los mensajes de error de verificación (esa copia a medias no se guarda).
+const HASH_FAIL: &str = "SHA-256 no coincide";
+/// Cuánto espera el emisor el `FsItemAck` de un archivo grande.
+const ACK_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Clone)]
 pub enum FsEvent {
@@ -64,6 +81,10 @@ impl FsOutbox {
     }
 }
 
+/// Hash de la parte ya recibida de una copia reanudada; lo llena una tarea aparte antes de
+/// mandar el `FsItemAck`, así que ya está listo cuando llegan los datos.
+type PrefixSlot = Arc<Mutex<Option<Sha256>>>;
+
 struct CurFile {
     file: std::io::BufWriter<std::fs::File>,
     part: PathBuf,
@@ -71,12 +92,35 @@ struct CurFile {
     remaining: u64,
     mtime_ms: i64,
     skip: bool,
+    /// v2: se verifica con `FsItemEnd` (y el archivo no se cierra al llegar el último byte).
+    verify: bool,
+    hasher: Option<Sha256>,
+    prefix: Option<PrefixSlot>,
+    /// `.agentdesk-meta` (solo archivos reanudables).
+    meta: Option<PathBuf>,
+}
+
+impl CurFile {
+    fn resumable(&self) -> bool {
+        self.meta.is_some()
+    }
+}
+
+/// Qué contestarle al emisor después de `FsItem` (v2, archivos grandes).
+enum AckPlan {
+    Now(u64),
+    /// Seguir desde `offset`: antes hay que calcular el hash de lo que ya está en `part`.
+    AfterPrefix { part: PathBuf, offset: u64, slot: PrefixSlot },
 }
 
 struct Incoming {
     root: PathBuf,
     dest: FsDest,
     conflict: FsConflict,
+    /// Trabajo anunciado con `FsJobStartV2`.
+    v2: bool,
+    /// Bytes que no hizo falta mandar (reanudados o ya presentes).
+    resumed_bytes: u64,
     total_bytes: u64,
     total_files: u32,
     done_bytes: u64,
@@ -92,6 +136,7 @@ struct Incoming {
 struct Outgoing {
     cancel: Arc<AtomicBool>,
     dest: FsDest,
+    acks: mpsc::UnboundedSender<u64>,
 }
 
 pub struct FsEngine {
@@ -108,6 +153,8 @@ pub struct FsEngine {
     clip_job: Option<Uuid>,
     /// El otro lado respondió el saludo (visor) o lo pidió (host).
     pub peer_ready: bool,
+    /// Versión que anunció el otro lado (0 = no saludó con `FsHello`).
+    peer_version: u32,
 }
 
 impl FsEngine {
@@ -128,6 +175,7 @@ impl FsEngine {
                 next_req: 1,
                 clip_job: None,
                 peer_ready: false,
+                peer_version: 0,
             },
             FsOutbox { ctrl: ctrl_rx, data: data_rx },
             ev_rx,
@@ -137,6 +185,20 @@ impl FsEngine {
     pub fn set_allow(&mut self, allow: bool) {
         if let FsRole::Host { .. } = self.role {
             self.role = FsRole::Host { allow };
+        }
+    }
+
+    /// El otro lado entiende copias reanudables y verificación por archivo.
+    pub fn supports_resume(&self) -> bool {
+        self.peer_version >= 2
+    }
+
+    /// `Resume` solo existe en v2: a un par viejo se le manda `Overwrite`.
+    fn normalize(&self, conflict: FsConflict) -> FsConflict {
+        if conflict == FsConflict::Resume && !self.supports_resume() {
+            FsConflict::Overwrite
+        } else {
+            conflict
         }
     }
 
@@ -160,6 +222,9 @@ impl FsEngine {
                 | ControlMessage::FsData { .. }
                 | ControlMessage::FsJobEnd { .. }
                 | ControlMessage::FsJobResult { .. }
+                | ControlMessage::FsItemAck { .. }
+                | ControlMessage::FsItemEnd { .. }
+                | ControlMessage::FsJobStartV2 { .. }
         )
     }
 
@@ -191,14 +256,18 @@ impl FsEngine {
                 self.cancel(prev);
             }
         }
+        let conflict = self.normalize(conflict);
         let cancel = Arc::new(AtomicBool::new(false));
-        self.outgoing.insert(job, Outgoing { cancel: cancel.clone(), dest: dest.clone() });
+        let (ack_tx, ack_rx) = mpsc::unbounded_channel();
+        self.outgoing.insert(job, Outgoing { cancel: cancel.clone(), dest: dest.clone(), acks: ack_tx });
         let (data, ev) = (self.data.clone(), self.ev.clone());
-        tokio::spawn(run_push(job, paths, dest, conflict, data, ev, cancel));
+        let v2 = self.supports_resume();
+        tokio::spawn(run_push(job, paths, dest, conflict, data, ev, cancel, v2, ack_rx));
     }
 
     /// Visor: pide archivos remotos hacia una carpeta local.
     pub fn pull(&mut self, job: Uuid, remote_paths: Vec<String>, local_dest: PathBuf, conflict: FsConflict) {
+        let conflict = self.normalize(conflict);
         let dest = FsDest::Dir(local_dest.to_string_lossy().into_owned());
         self.expected.insert(job, local_dest);
         self.request(FsOp::Get { job, paths: remote_paths, dest, conflict });
@@ -243,6 +312,12 @@ impl FsEngine {
         match msg {
             ControlMessage::FsHello { version } => {
                 self.peer_ready = true;
+                self.peer_version = version;
+                // El visor contesta el saludo de un host v2 para que el host sepa que puede
+                // mandarle trabajos v2 (un host v1 nunca recibe esto).
+                if self.role == FsRole::Viewer && version >= 2 {
+                    self.send_ctrl(ControlMessage::FsHello { version: agentdesk_protocol::FS_PROTOCOL_VERSION });
+                }
                 self.emit(FsEvent::Hello(version));
             }
             ControlMessage::FsRequest { req_id, op } => self.on_request(req_id, op),
@@ -263,11 +338,54 @@ impl FsEngine {
                 self.emit(FsEvent::Reply { req_id, result });
             }
             ControlMessage::FsJobStart { job, dest, conflict, total_bytes, total_files } => {
-                self.on_job_start(job, dest, conflict, total_bytes, total_files)
+                self.on_job_start(job, dest, conflict, total_bytes, total_files, false)
+            }
+            ControlMessage::FsJobStartV2 { job, dest, conflict, total_bytes, total_files } => {
+                self.on_job_start(job, dest, conflict, total_bytes, total_files, true)
             }
             ControlMessage::FsItem { job, rel_path, size, is_dir, mtime_ms } => {
                 if let Some(mut inc) = self.incoming.remove(&job) {
                     match begin_item(&mut inc, &rel_path, size, is_dir, mtime_ms) {
+                        Ok(plan) => {
+                            match plan {
+                                None => {}
+                                Some(AckPlan::Now(offset)) => {
+                                    self.send_ctrl(ControlMessage::FsItemAck { job, offset });
+                                }
+                                Some(AckPlan::AfterPrefix { part, offset, slot }) => {
+                                    let ctrl = self.ctrl.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        let offset = match hash_prefix(&part, offset) {
+                                            Ok(h) => {
+                                                *slot.lock().unwrap() = Some(h);
+                                                offset
+                                            }
+                                            Err(_) => {
+                                                // No se pudo leer lo que había: se empieza de cero.
+                                                let _ = std::fs::OpenOptions::new().write(true).open(&part).and_then(|f| f.set_len(0));
+                                                *slot.lock().unwrap() = Some(Sha256::new());
+                                                0
+                                            }
+                                        };
+                                        let _ = ctrl.send(DataPacket::Control(ControlMessage::FsItemAck { job, offset }));
+                                    });
+                                }
+                            }
+                            self.maybe_progress(job, &mut inc, false);
+                            self.incoming.insert(job, inc);
+                        }
+                        Err(e) => self.abort_incoming(job, inc, e, true),
+                    }
+                }
+            }
+            ControlMessage::FsItemAck { job, offset } => {
+                if let Some(out) = self.outgoing.get(&job) {
+                    let _ = out.acks.send(offset);
+                }
+            }
+            ControlMessage::FsItemEnd { job, sha256 } => {
+                if let Some(mut inc) = self.incoming.remove(&job) {
+                    match end_item(&mut inc, &sha256) {
                         Ok(()) => {
                             self.maybe_progress(job, &mut inc, false);
                             self.incoming.insert(job, inc);
@@ -293,6 +411,8 @@ impl FsEngine {
                         self.abort_incoming(job, inc, message, false);
                     } else if inc.cur.as_ref().is_some_and(|c| c.remaining > 0) {
                         self.abort_incoming(job, inc, "La copia llegó incompleta".into(), true);
+                    } else if inc.cur.as_ref().is_some_and(|c| c.verify) {
+                        self.abort_incoming(job, inc, "Falta la verificación SHA-256 del último archivo".into(), true);
                     } else {
                         if let Some(c) = inc.cur.take() {
                             if let Err(e) = finish_file(c) {
@@ -302,7 +422,13 @@ impl FsEngine {
                         }
                         self.maybe_progress(job, &mut inc, true);
                         let n = inc.files_done;
-                        let message = format!("{n} archivo(s) recibidos");
+                        let mut message = format!("{n} archivo(s) recibidos");
+                        if inc.v2 {
+                            message.push_str(" · SHA-256 verificado");
+                            if inc.resumed_bytes > 0 {
+                                message.push_str(&format!(" · {} reanudados", human_size(inc.resumed_bytes)));
+                            }
+                        }
                         self.send_ctrl(ControlMessage::FsJobResult { job, ok: true, message: message.clone() });
                         self.emit(FsEvent::Finished {
                             job,
@@ -352,7 +478,7 @@ impl FsEngine {
         });
     }
 
-    fn on_job_start(&mut self, job: Uuid, dest: FsDest, conflict: FsConflict, total_bytes: u64, total_files: u32) {
+    fn on_job_start(&mut self, job: Uuid, dest: FsDest, conflict: FsConflict, total_bytes: u64, total_files: u32, v2: bool) {
         let root = match (&self.role, &dest) {
             (_, FsDest::Clipboard) => {
                 if matches!(self.role, FsRole::Host { allow: false }) {
@@ -400,6 +526,8 @@ impl FsEngine {
                 root,
                 dest,
                 conflict,
+                v2,
+                resumed_bytes: 0,
                 total_bytes,
                 total_files,
                 done_bytes: 0,
@@ -430,8 +558,18 @@ impl FsEngine {
 
     fn abort_incoming(&mut self, job: Uuid, mut inc: Incoming, message: String, tell_sender: bool) {
         if let Some(c) = inc.cur.take() {
-            drop(c.file);
-            let _ = std::fs::remove_file(&c.part);
+            // Una copia grande cortada por un error (no cancelada ni dañada) queda a medias
+            // para poder reanudarla.
+            let keep = c.resumable() && !c.skip && message != "Cancelado" && !message.starts_with(HASH_FAIL);
+            if keep {
+                let _ = c.file.into_inner().map(|f| f.sync_all());
+            } else {
+                drop(c.file);
+                let _ = std::fs::remove_file(&c.part);
+                if let Some(m) = &c.meta {
+                    let _ = std::fs::remove_file(m);
+                }
+            }
         }
         if inc.dest == FsDest::Clipboard {
             let _ = std::fs::remove_dir_all(&inc.root);
@@ -483,11 +621,15 @@ fn unique_name(dir: &Path, name: &str) -> String {
     format!("{stem} ({}){ext}", Uuid::new_v4().simple())
 }
 
-fn begin_item(inc: &mut Incoming, rel: &str, size: u64, is_dir: bool, mtime_ms: i64) -> Result<(), String> {
+fn begin_item(inc: &mut Incoming, rel: &str, size: u64, is_dir: bool, mtime_ms: i64) -> Result<Option<AckPlan>, String> {
     if let Some(c) = inc.cur.take() {
         if c.remaining > 0 {
-            let _ = std::fs::remove_file(&c.part);
+            drop_partial(c);
             return Err("La copia llegó incompleta".into());
+        }
+        if c.verify {
+            drop_partial(c);
+            return Err("Falta la verificación SHA-256 de un archivo".into());
         }
         finish_file(c)?;
     }
@@ -507,43 +649,136 @@ fn begin_item(inc: &mut Incoming, rel: &str, size: u64, is_dir: bool, mtime_ms: 
     inc.current_name = parts.last().cloned().unwrap_or_default();
     if is_dir {
         std::fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
-        return Ok(());
+        return Ok(None);
     }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    let skip = target.exists() && inc.conflict == FsConflict::Skip;
-    let part = if skip {
-        PathBuf::new()
-    } else {
-        let mut s = target.clone().into_os_string();
-        s.push(PART_SUFFIX);
-        PathBuf::from(s)
-    };
+    let big = inc.v2 && size >= FS_RESUME_MIN_BYTES;
+    let exists = target.exists();
+    // Archivo grande que no hace falta: se le avisa al emisor que no lo mande.
+    let already = exists
+        && (inc.conflict == FsConflict::Skip
+            || (inc.conflict == FsConflict::Resume && same_file(&target, size, mtime_ms)));
+    if big && already {
+        inc.files_done += 1;
+        inc.done_bytes += size;
+        inc.resumed_bytes += size;
+        return Ok(Some(AckPlan::Now(size)));
+    }
+    let skip = exists && inc.conflict == FsConflict::Skip;
+    let part = if skip { PathBuf::new() } else { with_suffix(&target, PART_SUFFIX) };
+    let meta = (big && !skip).then(|| with_suffix(&target, META_SUFFIX));
+    let mut plan = None;
+    let mut prefix = None;
     let file = if skip {
         // Se descartan los datos: un sumidero que no toca el disco.
         std::fs::OpenOptions::new()
             .write(true)
             .open(if cfg!(windows) { "NUL" } else { "/dev/null" })
             .map_err(|e| e.to_string())?
+    } else if let Some(meta) = &meta {
+        let tag = format!("{size} {mtime_ms}");
+        let prev = resumable_len(&part, meta, &tag, size);
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&part)
+            .map_err(|e| format!("{}: {e}", target.display()))?;
+        f.set_len(prev).map_err(|e| format!("{}: {e}", target.display()))?;
+        f.seek(std::io::SeekFrom::End(0)).map_err(|e| e.to_string())?;
+        std::fs::write(meta, &tag).map_err(|e| format!("{}: {e}", meta.display()))?;
+        if prev > 0 {
+            let slot: PrefixSlot = Arc::new(Mutex::new(None));
+            prefix = Some(slot.clone());
+            plan = Some(AckPlan::AfterPrefix { part: part.clone(), offset: prev, slot });
+            inc.done_bytes += prev;
+            inc.resumed_bytes += prev;
+        } else {
+            plan = Some(AckPlan::Now(0));
+        }
+        f
     } else {
         std::fs::File::create(&part).map_err(|e| format!("{}: {e}", target.display()))?
+    };
+    let remaining = match &plan {
+        Some(AckPlan::AfterPrefix { offset, .. }) => size - offset,
+        _ => size,
     };
     let cur = CurFile {
         file: std::io::BufWriter::with_capacity(256 * 1024, file),
         part,
         final_path: target,
-        remaining: size,
+        remaining,
         mtime_ms,
         skip,
+        verify: inc.v2,
+        hasher: (inc.v2 && prefix.is_none()).then(Sha256::new),
+        prefix,
+        meta,
     };
-    if size == 0 {
+    if size == 0 && !inc.v2 {
         inc.files_done += 1;
         finish_file(cur)?;
     } else {
         inc.cur = Some(cur);
     }
-    Ok(())
+    Ok(plan)
+}
+
+fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
+    let mut s = p.to_path_buf().into_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Mismo tamaño y misma fecha (±2 s: FAT y algunos recursos de red redondean).
+fn same_file(path: &Path, size: u64, mtime: i64) -> bool {
+    std::fs::metadata(path).is_ok_and(|md| md.is_file() && md.len() == size && (mtime_ms(&md) - mtime).abs() <= 2000)
+}
+
+/// Cuánto de `part` sirve para seguir: 0 si no hay copia previa del mismo original. Nunca
+/// devuelve el tamaño completo, así siempre llegan datos y el `FsItemEnd` que la verifica.
+fn resumable_len(part: &Path, meta: &Path, tag: &str, size: u64) -> u64 {
+    let same = std::fs::read_to_string(meta).is_ok_and(|t| t.trim() == tag);
+    if !same {
+        return 0;
+    }
+    let len = std::fs::metadata(part).map(|m| m.len()).unwrap_or(0);
+    if len > size || size == 0 {
+        return 0;
+    }
+    // Se retrocede al bloque anterior: lo último escrito antes del corte es lo menos confiable.
+    let back = len.min(size - 1);
+    back - back % CHUNK as u64
+}
+
+fn hash_prefix(part: &Path, len: u64) -> std::io::Result<Sha256> {
+    let mut f = std::fs::File::open(part)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut left = len;
+    while left > 0 {
+        let want = (left as usize).min(buf.len());
+        let n = f.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        h.update(&buf[..n]);
+        left -= n as u64;
+    }
+    Ok(h)
+}
+
+fn drop_partial(c: CurFile) {
+    drop(c.file);
+    if !c.skip {
+        let _ = std::fs::remove_file(&c.part);
+    }
+    if let Some(m) = &c.meta {
+        let _ = std::fs::remove_file(m);
+    }
 }
 
 fn write_data(inc: &mut Incoming, data: &[u8]) -> Result<(), String> {
@@ -556,14 +791,54 @@ fn write_data(inc: &mut Incoming, data: &[u8]) -> Result<(), String> {
     if !cur.skip {
         cur.file.write_all(data).map_err(|e| format!("{}: {e}", cur.final_path.display()))?;
     }
+    if cur.verify && !cur.skip {
+        if cur.hasher.is_none() {
+            let slot = cur.prefix.take().ok_or("Datos sin hash en curso")?;
+            let h = slot.lock().unwrap().take().ok_or("Llegaron datos antes de confirmar la reanudación")?;
+            cur.hasher = Some(h);
+        }
+        if let Some(h) = cur.hasher.as_mut() {
+            h.update(data);
+        }
+    }
     cur.remaining -= data.len() as u64;
     inc.done_bytes += data.len() as u64;
-    if cur.remaining == 0 {
+    if cur.remaining == 0 && !cur.verify {
         inc.files_done += 1;
         let c = inc.cur.take().unwrap();
         finish_file(c)?;
     }
     Ok(())
+}
+
+/// v2: el emisor terminó el archivo y manda su SHA-256.
+fn end_item(inc: &mut Incoming, sha256: &str) -> Result<(), String> {
+    let Some(mut cur) = inc.cur.take() else {
+        return Err("Verificación sin archivo en curso".into());
+    };
+    if cur.remaining > 0 || !cur.verify {
+        drop_partial(cur);
+        return Err("La copia llegó incompleta".into());
+    }
+    if !cur.skip {
+        // Archivo vacío o reanudado sin datos nuevos: el hash puede seguir en la ranura.
+        let h = match cur.hasher.take() {
+            Some(h) => h,
+            None => cur.prefix.take().and_then(|s| s.lock().unwrap().take()).unwrap_or_default(),
+        };
+        let got = hex_lower(&h.finalize());
+        if !got.eq_ignore_ascii_case(sha256.trim()) {
+            let name = cur.final_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            drop_partial(cur);
+            return Err(format!("{HASH_FAIL} en {name}: el archivo llegó dañado y se descartó"));
+        }
+    }
+    inc.files_done += 1;
+    finish_file(cur)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn finish_file(c: CurFile) -> Result<(), String> {
@@ -576,6 +851,9 @@ fn finish_file(c: CurFile) -> Result<(), String> {
         let _ = file.set_modified(t);
     }
     drop(file);
+    if let Some(m) = &c.meta {
+        let _ = std::fs::remove_file(m);
+    }
     if c.final_path.exists() {
         // Overwrite (Skip ya se descartó, KeepBoth renombró el primer nivel).
         if c.final_path.is_dir() {
@@ -652,6 +930,8 @@ async fn run_push(
     data: mpsc::Sender<DataPacket>,
     ev: mpsc::UnboundedSender<FsEvent>,
     cancel: Arc<AtomicBool>,
+    v2: bool,
+    mut acks: mpsc::UnboundedReceiver<u64>,
 ) {
     let send = |m: ControlMessage| {
         let data = data.clone();
@@ -687,7 +967,12 @@ async fn run_push(
         many => format!("{} elementos", many.len()),
     };
     let _ = ev.send(FsEvent::Started { job, incoming: false, dest: dest.clone(), total_bytes, total_files, label });
-    if !send(ControlMessage::FsJobStart { job, dest: dest.clone(), conflict, total_bytes, total_files }).await {
+    let start = if v2 {
+        ControlMessage::FsJobStartV2 { job, dest: dest.clone(), conflict, total_bytes, total_files }
+    } else {
+        ControlMessage::FsJobStart { job, dest: dest.clone(), conflict, total_bytes, total_files }
+    };
+    if !send(start).await {
         return;
     }
     let mut done_bytes = 0u64;
@@ -717,6 +1002,57 @@ async fn run_push(
         }
         if let Some(mut f) = file {
             let mut left = it.size;
+            let mut hasher = Sha256::new();
+            if v2 && it.size >= FS_RESUME_MIN_BYTES {
+                // El receptor dice desde dónde seguir (o que ya lo tiene).
+                let deadline = Instant::now() + ACK_TIMEOUT;
+                let offset = loop {
+                    if cancel.load(Ordering::Acquire) {
+                        let _ = send(ControlMessage::FsJobEnd { job, ok: false, message: "Cancelado".into() }).await;
+                        return;
+                    }
+                    match tokio::time::timeout(Duration::from_millis(500), acks.recv()).await {
+                        Ok(Some(o)) => break o,
+                        Ok(None) => return,
+                        Err(_) if Instant::now() >= deadline => {
+                            let msg = "El otro equipo no respondió a tiempo".to_string();
+                            let _ = send(ControlMessage::FsJobEnd { job, ok: false, message: msg.clone() }).await;
+                            fail(msg);
+                            return;
+                        }
+                        Err(_) => {}
+                    }
+                };
+                if offset >= it.size {
+                    done_bytes += it.size;
+                    files_done += 1;
+                    continue;
+                }
+                if offset > 0 {
+                    // Lo que ya tiene el receptor no viaja, pero entra en el hash.
+                    let mut pre = offset;
+                    while pre > 0 {
+                        let want = (pre as usize).min(CHUNK);
+                        match f.read(&mut buf[..want]).await {
+                            Ok(n) if n > 0 => {
+                                hasher.update(&buf[..n]);
+                                pre -= n as u64;
+                            }
+                            r => {
+                                let msg = match r {
+                                    Err(e) => format!("{}: {e}", it.abs.display()),
+                                    _ => format!("{} cambió de tamaño durante la copia", it.abs.display()),
+                                };
+                                let _ = send(ControlMessage::FsJobEnd { job, ok: false, message: msg.clone() }).await;
+                                fail(msg);
+                                return;
+                            }
+                        }
+                    }
+                    left -= offset;
+                    done_bytes += offset;
+                }
+            }
             while left > 0 {
                 if cancel.load(Ordering::Acquire) {
                     let _ = send(ControlMessage::FsJobEnd { job, ok: false, message: "Cancelado".into() }).await;
@@ -738,6 +1074,9 @@ async fn run_push(
                         return;
                     }
                 };
+                if v2 {
+                    hasher.update(&buf[..n]);
+                }
                 if !send(ControlMessage::FsData { job, data: buf[..n].to_vec() }).await {
                     return;
                 }
@@ -754,6 +1093,12 @@ async fn run_push(
                         total_files,
                         current: current.clone(),
                     });
+                }
+            }
+            if v2 {
+                let sha256 = hex_lower(&hasher.finalize());
+                if !send(ControlMessage::FsItemEnd { job, sha256 }).await {
+                    return;
                 }
             }
             files_done += 1;
@@ -1201,6 +1546,116 @@ mod tests {
             Some(DataPacket::Control(ControlMessage::FsJobResult { ok: false, .. })) => {}
             other => panic!("esperaba rechazo, llegó {other:?}"),
         }
+    }
+
+    /// Saludo v2 completo (host → visor → host) y bombeo hasta que el visor termine el trabajo.
+    async fn pull_v2(src: Vec<String>, dst: &Path, conflict: FsConflict) -> (bool, String) {
+        let (mut host, mut host_out, _host_ev) = FsEngine::new(FsRole::Host { allow: true });
+        let (mut viewer, mut viewer_out, mut viewer_ev) = FsEngine::new(FsRole::Viewer);
+        host.accept_hello();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut started = false;
+        let mut finished = None;
+        while finished.is_none() && Instant::now() < deadline {
+            if !started && host.supports_resume() && viewer.supports_resume() {
+                started = true;
+                viewer.pull(Uuid::new_v4(), src.clone(), dst.to_path_buf(), conflict);
+            }
+            tokio::select! {
+                Some(DataPacket::Control(m)) = viewer_out.recv() => host.handle(m),
+                Some(DataPacket::Control(m)) = host_out.recv() => viewer.handle(m),
+                Some(ev) = viewer_ev.recv() => {
+                    if let FsEvent::Finished { ok, message, incoming: true, .. } = ev {
+                        finished = Some((ok, message));
+                    }
+                }
+            }
+        }
+        finished.expect("terminó")
+    }
+
+    fn pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| ((i * 7 + seed as usize) % 253) as u8).collect()
+    }
+
+    #[tokio::test]
+    async fn v2_verifies_sha256() {
+        let src = tmp("v2src");
+        let big = pattern(FS_RESUME_MIN_BYTES as usize * 2 + 123, 1);
+        std::fs::write(src.join("big.bin"), &big).unwrap();
+        std::fs::write(src.join("chico.txt"), b"hola").unwrap();
+        std::fs::write(src.join("vacio.txt"), b"").unwrap();
+        let dst = tmp("v2dst");
+        let paths = ["big.bin", "chico.txt", "vacio.txt"].iter().map(|n| src.join(n).to_string_lossy().into_owned()).collect();
+        let (ok, msg) = pull_v2(paths, &dst, FsConflict::Overwrite).await;
+        assert!(ok, "{msg}");
+        assert!(msg.contains("SHA-256 verificado"), "{msg}");
+        assert_eq!(std::fs::read(dst.join("big.bin")).unwrap(), big);
+        assert_eq!(std::fs::read(dst.join("chico.txt")).unwrap(), b"hola");
+        assert_eq!(std::fs::read(dst.join("vacio.txt")).unwrap(), b"");
+        assert!(!with_suffix(&dst.join("big.bin"), META_SUFFIX).exists());
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    fn fake_partial(src_file: &Path, dst_file: &Path, keep: usize, corrupt: bool) {
+        let data = std::fs::read(src_file).unwrap();
+        let mut part = data[..keep].to_vec();
+        if corrupt {
+            part[10] ^= 0xFF;
+        }
+        std::fs::write(with_suffix(dst_file, PART_SUFFIX), &part).unwrap();
+        let md = std::fs::metadata(src_file).unwrap();
+        std::fs::write(with_suffix(dst_file, META_SUFFIX), format!("{} {}", data.len(), mtime_ms(&md))).unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_resumes_cut_copy() {
+        let src = tmp("ressrc");
+        let big = pattern(FS_RESUME_MIN_BYTES as usize * 3 + 999, 2);
+        std::fs::write(src.join("big.bin"), &big).unwrap();
+        let dst = tmp("resdst");
+        fake_partial(&src.join("big.bin"), &dst.join("big.bin"), big.len() / 2 + 5, false);
+        let (ok, msg) = pull_v2(vec![src.join("big.bin").to_string_lossy().into()], &dst, FsConflict::Resume).await;
+        assert!(ok, "{msg}");
+        assert!(msg.contains("reanudados"), "{msg}");
+        assert_eq!(std::fs::read(dst.join("big.bin")).unwrap(), big);
+        assert!(!with_suffix(&dst.join("big.bin"), PART_SUFFIX).exists());
+        assert!(!with_suffix(&dst.join("big.bin"), META_SUFFIX).exists());
+
+        // Segunda vez en modo reanudar: ya está completo y no se manda de nuevo.
+        let (ok, msg) = pull_v2(vec![src.join("big.bin").to_string_lossy().into()], &dst, FsConflict::Resume).await;
+        assert!(ok, "{msg}");
+        assert!(msg.contains("reanudados"), "{msg}");
+        assert_eq!(std::fs::read(dst.join("big.bin")).unwrap(), big);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[tokio::test]
+    async fn v2_rejects_corrupt_partial() {
+        let src = tmp("badsrc");
+        let big = pattern(FS_RESUME_MIN_BYTES as usize * 2, 3);
+        std::fs::write(src.join("big.bin"), &big).unwrap();
+        let dst = tmp("baddst");
+        fake_partial(&src.join("big.bin"), &dst.join("big.bin"), big.len() - 100, true);
+        let (ok, msg) = pull_v2(vec![src.join("big.bin").to_string_lossy().into()], &dst, FsConflict::Resume).await;
+        assert!(!ok);
+        assert!(msg.starts_with(HASH_FAIL), "{msg}");
+        assert!(!dst.join("big.bin").exists());
+        assert!(!with_suffix(&dst.join("big.bin"), PART_SUFFIX).exists());
+        // Reintento: sin la copia dañada, sale completo.
+        let (ok, msg) = pull_v2(vec![src.join("big.bin").to_string_lossy().into()], &dst, FsConflict::Resume).await;
+        assert!(ok, "{msg}");
+        assert_eq!(std::fs::read(dst.join("big.bin")).unwrap(), big);
+        let _ = std::fs::remove_dir_all(&src);
+        let _ = std::fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn resume_is_downgraded_for_old_peers() {
+        let (e, _o, _ev) = FsEngine::new(FsRole::Viewer);
+        assert_eq!(e.normalize(FsConflict::Resume), FsConflict::Overwrite);
     }
 
     impl FsEngine {

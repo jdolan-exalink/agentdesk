@@ -1419,6 +1419,11 @@ impl Client {
                         let _ = ptx.send(PanelEvent::RemoteVoice(on));
                     }
                 }
+                HostEvent::Recording(on) => {
+                    if let Some(ptx) = &self.incoming_panel_tx {
+                        let _ = ptx.send(PanelEvent::Recording(on));
+                    }
+                }
                 HostEvent::IncomingToast(msg) => {
                     if let Some(ptx) = &self.incoming_panel_tx {
                         let _ = ptx.send(PanelEvent::Toast(msg));
@@ -8195,6 +8200,7 @@ fn run_panel_demo(light: bool) {
                         PanelCommand::ClearBoard => wb.clear(),
                         PanelCommand::PauseControl(p) => { let _ = ptx2.send(PanelEvent::Toast(if p { "Control en pausa".into() } else { "Control devuelto".into() })); }
                         PanelCommand::ShowPointer(on) => { show_ptr = on; if !on { ptr.hide(); } }
+                        PanelCommand::StopRecording => { let _ = ptx2.send(PanelEvent::Recording(false)); }
                     },
                     _ = ptr_tick.tick() => {
                         if show_ptr {

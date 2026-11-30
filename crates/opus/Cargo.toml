@@ -1,0 +1,13 @@
+[package]
+name = "agentdesk-opus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "libopus (vendored, compilado con cc) y una envoltura mínima para el audio de sesión"
+build = "build.rs"
+links = "agentdesk_opus"
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"

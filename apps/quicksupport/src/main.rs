@@ -320,6 +320,7 @@ struct PendingRequest {
     caller: String,
     allow_control: bool,
     allow_clipboard: bool,
+    recording: bool,
     reply: Option<tokio::sync::oneshot::Sender<bool>>,
 }
 
@@ -557,12 +558,14 @@ impl QuickSupportApp {
                     caller_name,
                     allow_control,
                     allow_clipboard,
+                    recording,
                     reply,
                 } => {
                     self.pending_request = Some(PendingRequest {
                         caller: caller_name,
                         allow_control,
                         allow_clipboard,
+                        recording,
                         reply: Some(reply),
                     });
                     #[cfg(windows)]
@@ -621,6 +624,11 @@ impl QuickSupportApp {
                 HostEvent::RemoteVoice(on) => {
                     if let Some(ptx) = &self.incoming_panel_tx {
                         let _ = ptx.send(PanelEvent::RemoteVoice(on));
+                    }
+                }
+                HostEvent::Recording(on) => {
+                    if let Some(ptx) = &self.incoming_panel_tx {
+                        let _ = ptx.send(PanelEvent::Recording(on));
                     }
                 }
                 HostEvent::IncomingToast(msg) => {
@@ -814,7 +822,10 @@ impl QuickSupportApp {
                                 .w_full()
                                 .child(perm(IconName::Eye, "Ver tu pantalla", true))
                                 .child(perm(IconName::MousePointer, "Usar el mouse y el teclado", req.allow_control))
-                                .child(perm(IconName::Copy, "Copiar y pegar entre los equipos", req.allow_clipboard)),
+                                .child(perm(IconName::Copy, "Copiar y pegar entre los equipos", req.allow_clipboard))
+                                .when(req.recording, |d| {
+                                    d.child(perm(IconName::Video, "Grabar la sesión (video de tu pantalla)", true))
+                                }),
                         )
                         .child(
                             div()

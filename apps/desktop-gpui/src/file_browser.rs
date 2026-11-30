@@ -56,6 +56,8 @@ pub struct Transfer {
     pub state: TransferState,
     pub started: Instant,
     pub finished_at: Option<Instant>,
+    /// Copias pedidas desde el explorador: lo necesario para reanudarlas si fallan.
+    pub retry: Option<(Side, Vec<String>, String)>,
 }
 
 impl Transfer {
@@ -107,6 +109,8 @@ fn fmt_eta(secs: u64) -> String {
 #[derive(Clone, Default)]
 pub struct TransferBook {
     pub items: Vec<Transfer>,
+    /// Versión del explorador del remoto (2 = copias reanudables y verificadas).
+    pub remote_fs_version: u32,
 }
 
 impl TransferBook {
@@ -129,6 +133,7 @@ impl TransferBook {
                 state: TransferState::Running,
                 started: Instant::now(),
                 finished_at: None,
+                retry: None,
             },
         );
         self.items.truncate(40);
@@ -137,6 +142,10 @@ impl TransferBook {
     /// Aplica un evento del motor; devuelve true si cambió algo visible.
     pub fn apply(&mut self, ev: &FsEvent) -> bool {
         match ev {
+            FsEvent::Hello(v) => {
+                self.remote_fs_version = *v;
+                false
+            }
             FsEvent::Started { job, incoming, dest, total_bytes, total_files, label } => {
                 let clip = *dest == FsDest::Clipboard;
                 let label = if clip { "Portapapeles".to_string() } else { label.clone() };
@@ -659,7 +668,10 @@ impl FileBrowser {
 
     pub fn on_fs_event(&mut self, ev: &FsEvent, cx: &mut Context<Self>) {
         match ev {
-            FsEvent::Hello(_) => self.set_remote_ready(cx),
+            FsEvent::Hello(_) => {
+                self.book.apply(ev);
+                self.set_remote_ready(cx)
+            }
             FsEvent::Reply { result, .. } => {
                 let pane = self.pane_mut(Side::Remote);
                 match result {
@@ -962,6 +974,7 @@ impl FileBrowser {
         match from {
             Side::Local => {
                 self.book.begin(job, false, false, label);
+                self.set_retry(job, from, &paths, &dest);
                 self.send(FsCmd::Push {
                     job,
                     paths: paths.into_iter().map(PathBuf::from).collect(),
@@ -971,6 +984,7 @@ impl FileBrowser {
             }
             Side::Remote => {
                 self.book.begin(job, true, false, label);
+                self.set_retry(job, from, &paths, &dest);
                 self.send(FsCmd::Pull { job, paths, local_dest: PathBuf::from(dest), conflict });
             }
         }
@@ -1002,6 +1016,22 @@ impl FileBrowser {
                 }
             }
         }
+    }
+
+    fn set_retry(&mut self, job: Uuid, from: Side, paths: &[String], dest: &str) {
+        if let Some(t) = self.book.items.iter_mut().find(|t| t.job == job) {
+            t.retry = Some((from, paths.to_vec(), dest.to_string()));
+        }
+    }
+
+    /// Vuelve a lanzar una copia que falló. Con un remoto v2 sigue desde donde quedó cada
+    /// archivo grande y saltea lo que ya llegó completo.
+    fn resume_job(&mut self, job: Uuid, cx: &mut Context<Self>) {
+        let Some((from, paths, dest)) = self.book.items.iter().find(|t| t.job == job).and_then(|t| t.retry.clone()) else {
+            return;
+        };
+        self.book.items.retain(|t| t.job != job);
+        self.launch_copy(from, paths, dest, FsConflict::Resume, cx);
     }
 
     fn cancel_job(&mut self, job: Uuid, cx: &mut Context<Self>) {
@@ -1632,6 +1662,7 @@ impl FileBrowser {
                         }),
                 )
                 .children(rows.into_iter().enumerate().map(|(i, t)| {
+                    let resume_tip = if self.book.remote_fs_version >= 2 { "Reanudar desde donde quedó" } else { "Reintentar" };
                     let (icon, color) = match &t.state {
                         TransferState::Running => (
                             if t.clipboard { IconName::ClipboardCopy } else if t.incoming { IconName::Download } else { IconName::Upload },
@@ -1642,6 +1673,7 @@ impl FileBrowser {
                     };
                     let dir_txt = if t.incoming { "← al equipo local" } else { "→ al equipo remoto" };
                     let running = t.state == TransferState::Running;
+                    let can_resume = matches!(t.state, TransferState::Failed(_)) && t.retry.is_some();
                     let job = t.job;
                     let pct = t.pct();
                     let files_txt = if t.total_files > 1 { format!(" · {}/{}", t.files_done, t.total_files) } else { String::new() };
@@ -1692,6 +1724,11 @@ impl FileBrowser {
                                 cx.listener(move |this, _, _, cx| this.cancel_job(job, cx)),
                             ))
                         })
+                        .when(can_resume, |d| {
+                            d.child(icon_btn_sm(("resume", i), IconName::RotateCcw, resume_tip, false, p).on_click(
+                                cx.listener(move |this, _, _, cx| this.resume_job(job, cx)),
+                            ))
+                        })
                 })),
         )
     }
@@ -1721,6 +1758,7 @@ impl FileBrowser {
         };
         let needs_input = matches!(prompt, Prompt::Mkdir(_) | Prompt::Rename(..));
         let is_conflict = matches!(prompt, Prompt::Conflict { .. });
+        let resumable = self.book.remote_fs_version >= 2;
         let btn = |id: &'static str, label: &'static str, primary: bool, red: bool| {
             div()
                 .id(id)
@@ -1746,6 +1784,11 @@ impl FileBrowser {
                 window.focus(&this.focus, cx);
                 cx.notify();
             })))
+            .when(is_conflict && resumable, |d| {
+                d.child(btn("pr-resume", "Reanudar", false, false).on_click(
+                    cx.listener(|this, _, window, cx| this.confirm_prompt(Some(FsConflict::Resume), window, cx)),
+                ))
+            })
             .when(is_conflict, |d| {
                 d.child(btn("pr-skip", "Omitir", false, false).on_click(
                     cx.listener(|this, _, window, cx| this.confirm_prompt(Some(FsConflict::Skip), window, cx)),

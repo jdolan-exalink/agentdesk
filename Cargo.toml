@@ -6,8 +6,10 @@ members = [
     "crates/capture",
     "crates/transport",
     "crates/rmm",
+    "crates/opus",
     "apps/agent-host",
     "apps/agent-linux",
+    "apps/bench",
     "apps/desktop",
     "apps/desktop-gpui",
     "apps/quicksupport",
@@ -93,6 +95,7 @@ agentdesk-identity = { path = "crates/identity" }
 agentdesk-capture = { path = "crates/capture" }
 agentdesk-transport = { path = "crates/transport" }
 agentdesk-rmm = { path = "crates/rmm" }
+agentdesk-opus = { path = "crates/opus" }
 
 [profile.release]
 # Strip symbols and build paths from shipped executables: smaller binaries and

@@ -19,6 +19,8 @@ pub enum PanelEvent {
     Toast(String),
     /// El técnico abrió (true) o cerró su micrófono.
     RemoteVoice(bool),
+    /// El técnico graba la sesión (con permiso de esta persona) o dejó de grabar.
+    Recording(bool),
     Close,
 }
 
@@ -35,6 +37,8 @@ pub enum PanelCommand {
     PauseControl(bool),
     /// Mostrar (true) u ocultar la flecha que marca dónde apunta el técnico.
     ShowPointer(bool),
+    /// Retirar el permiso de grabación: el técnico deja de grabar en el acto.
+    StopRecording,
 }
 
 pub struct FloatingPanelLaunch {
@@ -312,6 +316,7 @@ pub struct FloatingSessionPanel {
     time_limit_hit: bool,
     mic_on: bool,
     remote_voice: bool,
+    recording: bool,
     drawing: bool,
     control_paused: bool,
     show_pointer: bool,
@@ -407,6 +412,7 @@ impl FloatingSessionPanel {
             last_second: 0,
             mic_on: false,
             remote_voice: false,
+            recording: false,
             drawing: false,
             control_paused: false,
             show_pointer: false,
@@ -466,6 +472,14 @@ impl FloatingSessionPanel {
                 }
                 PanelEvent::Toast(msg) => {
                     self.last_toast = msg;
+                }
+                PanelEvent::Recording(on) => {
+                    self.recording = on;
+                    self.last_toast = if on {
+                        "El técnico está grabando la sesión. Tocá REC para detenerla.".into()
+                    } else {
+                        "La grabación terminó.".into()
+                    };
                 }
                 PanelEvent::RemoteVoice(on) => {
                     self.remote_voice = on;
@@ -780,6 +794,31 @@ impl Render for FloatingSessionPanel {
                             .child(status_text),
                     ),
             )
+            .when(self.recording, |d| {
+                d.child(
+                    div()
+                        .id("panel-recording")
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .h(px(22.))
+                        .px(px(7.))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(rgb(0xE5484D))
+                        .text_color(rgb(0xFFFFFF))
+                        .text_xs()
+                        .font_semibold()
+                        .child(div().size(px(7.)).rounded_full().bg(rgb(0xFFFFFF)))
+                        .child("REC")
+                        .tooltip(panel_tip("Se está grabando la sesión. Tocá para detener la grabación"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.recording = false;
+                            let _ = this.cmd_tx.send(PanelCommand::StopRecording);
+                            cx.notify();
+                        })),
+                )
+            })
             .when(self.remote_voice, |d| {
                 d.child(
                     div()

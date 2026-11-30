@@ -4,10 +4,10 @@ use agentdesk_capture::win::{
     WindowsCapturer,
 };
 use agentdesk_capture::{
-    encode_frame, enumerate_printers, print_file_to_printer, spawn_audio_capture_worker, spawn_capture_worker,
+    encode_frame, enumerate_printers, print_file_to_printer, spawn_capture_worker,
     AbrController, ScreenCapturer, WhiteboardOverlay,
 };
-use agentdesk_capture::{is_voice_packet, spawn_voice_capture_worker, AudioPlayer};
+use agentdesk_capture::{is_voice_packet, AudioPlayer};
 use crate::session_panel::PanelCommand;
 use agentdesk_identity::DeviceIdentity;
 use agentdesk_protocol::{
@@ -137,6 +137,8 @@ pub enum HostEvent {
         caller_name: String,
         allow_control: bool,
         allow_clipboard: bool,
+        /// Pedido de grabar la sesión en curso (no de entrar).
+        recording: bool,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
     IncomingStarted {
@@ -152,6 +154,8 @@ pub enum HostEvent {
     IncomingToast(String),
     /// El técnico abrió (true) o cerró su micrófono.
     RemoteVoice(bool),
+    /// El técnico graba la sesión (true) o dejó de grabar: el panel lo muestra.
+    Recording(bool),
     IncomingEnded,
 }
 
@@ -367,6 +371,7 @@ pub fn start_embedded_host(
                                     caller_name: technician_name.clone(),
                                     allow_control,
                                     allow_clipboard,
+                                    recording: false,
                                     reply: reply_tx,
                                 });
                                 let accepted = tokio::select! {
@@ -628,6 +633,10 @@ fn run_local_diagnostic(kind: &str) -> (bool, serde_json::Value, Option<String>,
     }
 }
 
+fn session_action(action: &str) -> DataPacket {
+    DataPacket::Control(ControlMessage::SessionAction { action: action.into(), target_user: None, delay_secs: None })
+}
+
 struct PendingHostUpload {
     filename: String,
     expected_sha256: String,
@@ -695,8 +704,10 @@ async fn run_incoming_host_session(
     );
     // Voz: el micrófono local lo abre el panel; la voz del técnico va a su propio reproductor.
     let mic_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    spawn_voice_capture_worker(stop_rx.clone(), mic_enabled.clone(), audio_tx.clone());
-    spawn_audio_capture_worker(stop_rx.clone(), audio_enabled.clone(), audio_tx);
+    // Opus cuando el visor lo anuncia ("audio-opus"); hasta entonces IMA-ADPCM.
+    let audio_codec = agentdesk_capture::AudioCodecSel::new();
+    agentdesk_capture::spawn_voice_capture_worker_with(stop_rx.clone(), mic_enabled.clone(), audio_codec.clone(), audio_tx.clone());
+    agentdesk_capture::spawn_audio_capture_worker_with(stop_rx.clone(), audio_enabled.clone(), audio_codec.clone(), audio_tx);
     let mut voice_player: Option<AudioPlayer> = None;
     let mut last_voice_rx: Option<std::time::Instant> = None;
     // Audio del equipo pedido por el visor; se silencia mientras hay voz para no hacer eco.
@@ -738,6 +749,9 @@ async fn run_incoming_host_session(
     let mut last_clip_seq = clipboard_sequence_number();
     let mut last_clip_text = read_clipboard_text().unwrap_or_default();
     // Explorador de archivos v2: solo se activa si el visor saluda con "fs2".
+    // Grabación: solo con el sí de la persona frente al equipo, que puede retirarlo.
+    let mut recording = false;
+    let mut rec_consent: Option<tokio::sync::oneshot::Receiver<bool>> = None;
     let (mut fs, mut fs_out, mut fs_ev) =
         agentdesk_transport::fs::FsEngine::new(agentdesk_transport::fs::FsRole::Host { allow: allow_control });
 
@@ -785,6 +799,13 @@ async fn run_incoming_host_session(
                             remote_pointer.hide();
                         }
                     }
+                    PanelCommand::StopRecording => {
+                        if recording {
+                            recording = false;
+                            let _ = tunnel.send_packet(&session_action(agentdesk_protocol::RECORD_REVOKE_ACTION)).await;
+                            let _ = host_ev_tx.send(HostEvent::Recording(false));
+                        }
+                    }
                     PanelCommand::PauseControl(paused) => {
                         control_paused = paused;
                         let _ = tunnel.send_packet(&notice(if paused {
@@ -815,6 +836,20 @@ async fn run_incoming_host_session(
                             let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::ClipboardText { text: txt })).await;
                         }
                     }
+                }
+            }
+            rec_res = async {
+                match rec_consent.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                rec_consent = None;
+                recording = matches!(rec_res, Ok(true));
+                let action = if recording { agentdesk_protocol::RECORD_ALLOW_ACTION } else { agentdesk_protocol::RECORD_DENY_ACTION };
+                let _ = tunnel.send_packet(&session_action(action)).await;
+                if recording {
+                    let _ = host_ev_tx.send(HostEvent::Recording(true));
                 }
             }
             p2p_res = async {
@@ -1029,6 +1064,41 @@ async fn run_incoming_host_session(
                     }
                     Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == "voice_on" || action == "voice_off" => {
                         let _ = host_ev_tx.send(HostEvent::RemoteVoice(action == "voice_on"));
+                    }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::RECORD_REQUEST_ACTION => {
+                        if recording {
+                            let _ = tunnel.send_packet(&session_action(agentdesk_protocol::RECORD_ALLOW_ACTION)).await;
+                        } else if rec_consent.is_none() {
+                            // Misma tarjeta Aceptar/Rechazar que para entrar; sin respuesta en 60 s, no.
+                            let (reply, reply_rx) = tokio::sync::oneshot::channel::<bool>();
+                            let (otx, orx) = tokio::sync::oneshot::channel();
+                            rec_consent = Some(orx);
+                            let _ = host_ev_tx.send(HostEvent::IncomingRequest {
+                                caller_name: "El técnico".into(),
+                                allow_control,
+                                recording: true,
+                                reply,
+                            });
+                            tokio::spawn(async move {
+                                let ok = matches!(tokio::time::timeout(Duration::from_secs(60), reply_rx).await, Ok(Ok(true)));
+                                let _ = otx.send(ok);
+                            });
+                        }
+                    }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::RECORD_STOP_ACTION => {
+                        if recording {
+                            recording = false;
+                            let _ = host_ev_tx.send(HostEvent::Recording(false));
+                        }
+                    }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::AUDIO_OPUS_ACTION => {
+                        audio_codec.set_opus(true);
+                        // Este host también reproduce Opus (la voz del técnico).
+                        let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::SessionAction {
+                            action: agentdesk_protocol::AUDIO_OPUS_ACTION.into(),
+                            target_user: None,
+                            delay_secs: None,
+                        })).await;
                     }
                     Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == "fs2" => {
                         fs.accept_hello();

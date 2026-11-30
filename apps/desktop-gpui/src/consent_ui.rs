@@ -114,7 +114,9 @@ impl Render for ConsentWindow {
         };
         let (accent, danger, success) = (0x2F80ED, 0xE5484D, 0x2DA44E);
         let left = CONSENT_TIMEOUT.saturating_sub(self.opened.elapsed()).as_secs();
-        let what = if self.req.allow_control {
+        let what = if self.req.recording {
+            "quiere grabar esta sesión (video de tu pantalla)"
+        } else if self.req.allow_control {
             "quiere ver y controlar este equipo"
         } else {
             "quiere ver este equipo"
@@ -149,7 +151,11 @@ impl Render for ConsentWindow {
             .border_1()
             .border_color(rgb(border))
             .text_color(rgb(fg))
-            .child(Icon::new(IconName::ShieldCheck).size(px(34.)).text_color(rgb(accent)))
+            .child(
+                Icon::new(if self.req.recording { IconName::Video } else { IconName::ShieldCheck })
+                    .size(px(34.))
+                    .text_color(rgb(if self.req.recording { danger } else { accent })),
+            )
             .child(div().text_lg().font_weight(FontWeight::BOLD).child(self.req.caller_name.clone()))
             .child(div().text_sm().text_color(rgb(muted)).child(what))
             .child(

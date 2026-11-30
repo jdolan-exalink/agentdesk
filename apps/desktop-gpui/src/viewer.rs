@@ -7,7 +7,7 @@ use agentdesk_capture::win::{
     write_clipboard_text,
 };
 use agentdesk_capture::{
-    enumerate_printers, is_voice_packet, print_file_to_printer, spawn_voice_capture_worker, AudioPlayer,
+    enumerate_printers, is_voice_packet, print_file_to_printer, AudioPlayer,
     ViewerFrameCanvas,
 };
 use agentdesk_protocol::{
@@ -114,6 +114,46 @@ enum TunnelEvent {
     Ended(String),
     /// El equipo remoto cortó a propósito: no se reconecta solo.
     Terminated(String),
+    /// Respuesta del host sobre la grabación (`record-allow`, `record-deny`, `record-revoke`).
+    RecordAnswer(String),
+    /// El grabador cerró el archivo.
+    RecordSaved(Result<agentdesk_capture::recording::RecordingSummary, String>),
+}
+
+/// Grabación consentida de la sesión (ver `agentdesk_capture::recording`).
+#[derive(Clone, PartialEq)]
+enum RecState {
+    Off,
+    /// Pedido enviado; espera que la persona frente al equipo acepte.
+    Asking(Instant),
+    On(Instant, PathBuf),
+}
+
+/// Sin respuesta del host en este tiempo (60 s del lado remoto + margen), se desiste.
+const REC_ASK_TIMEOUT: Duration = Duration::from_secs(75);
+
+/// Carpeta de grabaciones: Videos\AgentDesk (Películas/AgentDesk en macOS).
+fn recordings_dir() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let videos = if cfg!(target_os = "macos") { "Movies" } else { "Videos" };
+    home.join(videos).join("AgentDesk")
+}
+
+fn recording_path(label: &str) -> PathBuf {
+    let clean: String = label
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .chars()
+        .take(40)
+        .collect();
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let name = if clean.is_empty() { format!("AgentDesk-{stamp}.mp4") } else { format!("AgentDesk-{clean}-{stamp}.mp4") };
+    recordings_dir().join(name)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -229,6 +269,10 @@ pub struct RemoteSession {
     close_file_browser: bool,
     /// Estado de la barra flotante (solo presentación).
     ui: ToolbarUi,
+    rec: RecState,
+    /// Mientras graba, el hilo decodificador le pasa cada cuadro al grabador por acá.
+    rec_tap: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<VideoFrame>>>>,
+    ev_tx_ui: mpsc::Sender<TunnelEvent>,
 }
 
 /// Estado de presentación de la barra flotante del visor: popover abierto,
@@ -277,7 +321,10 @@ impl RemoteSession {
         let (tel_queue_drops_dec, tel_rtt_dec, tel_transport_dec) =
             (tel_queue_drops.clone(), tel_rtt_ms.clone(), tel_transport.clone());
         let ev_tx_dec = ev_tx.clone();
+        let ev_tx_ui = ev_tx.clone();
         let ack_tx_dec = out_tx.clone();
+        let rec_tap: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<VideoFrame>>>> = Default::default();
+        let rec_tap_dec = rec_tap.clone();
         std::thread::spawn(move || {
             let mut canvas = ViewerFrameCanvas::new();
             use agentdesk_protocol::telemetry::{tlog, Stat};
@@ -301,6 +348,9 @@ impl RemoteSession {
                 if secs >= 1.5 {
                     bytes_in_window = 0;
                     bw_start = Instant::now();
+                }
+                if let Some(tx) = rec_tap_dec.lock().unwrap().as_ref() {
+                    let _ = tx.try_send(vf.clone());
                 }
                 st_rx += 1;
                 st_bytes += vf.payload.len() as u64;
@@ -435,7 +485,9 @@ impl RemoteSession {
             let voice_player = AudioPlayer::new();
             let (voice_tx, mut voice_rx) = tokio_mpsc::channel::<DataPacket>(12);
             let (voice_stop_tx, voice_stop_rx) = tokio::sync::watch::channel(false);
-            spawn_voice_capture_worker(voice_stop_rx, mic_bg, voice_tx);
+            // La voz sale en Opus solo si el host avisa que lo reproduce ("audio-opus").
+            let voice_codec = agentdesk_capture::AudioCodecSel::new();
+            agentdesk_capture::spawn_voice_capture_worker_with(voice_stop_rx, mic_bg, voice_codec.clone(), voice_tx);
 
             tel_transport.store(false, std::sync::atomic::Ordering::Relaxed);
                             let _ = ev_tx.send(TunnelEvent::TransportMode(false, "☁ Relay WSS".into()));
@@ -485,6 +537,15 @@ impl RemoteSession {
             let _ = tunnel
                 .send_packet(&DataPacket::Control(ControlMessage::SessionAction {
                     action: "fs2".into(),
+                    target_user: None,
+                    delay_secs: None,
+                }))
+                .await;
+            // Este visor reproduce Opus: el host puede pasar el audio a Opus (un host viejo
+            // ignora la acción y sigue en IMA-ADPCM).
+            let _ = tunnel
+                .send_packet(&DataPacket::Control(ControlMessage::SessionAction {
+                    action: agentdesk_protocol::AUDIO_OPUS_ACTION.into(),
                     target_user: None,
                     delay_secs: None,
                 }))
@@ -779,6 +840,12 @@ impl RemoteSession {
                             Ok(DataPacket::Control(m)) if FsEngine::is_fs_message(&m) => {
                                 fs.handle(m);
                             }
+                            Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::AUDIO_OPUS_ACTION => {
+                                voice_codec.set_opus(true);
+                            }
+                            Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action.starts_with("record-") => {
+                                let _ = ev_tx.send(TunnelEvent::RecordAnswer(action));
+                            }
                             Ok(DataPacket::Control(ControlMessage::Terminate { reason })) => {
                                 let _ = ev_tx.send(TunnelEvent::Terminated(reason));
                                 break;
@@ -921,6 +988,103 @@ impl RemoteSession {
             lag_shown_secs: 0,
             close_file_browser: false,
             ui: ToolbarUi::new(launch.allow_control),
+            rec: RecState::Off,
+            rec_tap,
+            ev_tx_ui,
+        }
+    }
+
+    // ---------------------------------------------------------------- grabación
+
+    fn toggle_recording(&mut self) {
+        match self.rec.clone() {
+            RecState::Off => {
+                if self.active_codec_label.contains("Tiles") {
+                    self.status_line = "La grabación necesita video H.264: poné el códec en Automático".into();
+                    return;
+                }
+                self.send_control(ControlMessage::SessionAction {
+                    action: agentdesk_protocol::RECORD_REQUEST_ACTION.into(),
+                    target_user: None,
+                    delay_secs: None,
+                });
+                self.rec = RecState::Asking(Instant::now());
+                self.status_line = "Grabación: esperando que el usuario del equipo acepte…".into();
+            }
+            RecState::Asking(_) => {
+                self.rec = RecState::Off;
+                self.status_line = "Pedido de grabación cancelado".into();
+            }
+            RecState::On(..) => self.stop_recording(true),
+        }
+    }
+
+    fn start_recording(&mut self) {
+        let path = recording_path(self.label.as_ref());
+        let (tx, rx) = std::sync::mpsc::sync_channel::<VideoFrame>(120);
+        let ev = self.ev_tx_ui.clone();
+        let p = path.clone();
+        std::thread::spawn(move || {
+            let mut rec = agentdesk_capture::recording::Mp4Recorder::new(&p);
+            let mut err = None;
+            while let Ok(vf) = rx.recv() {
+                if let Err(e) = rec.push(&vf) {
+                    err = Some(format!("No se pudo escribir {}: {e}", p.display()));
+                    break;
+                }
+            }
+            let res = match (err, rec.finish()) {
+                (Some(e), _) => Err(e),
+                (None, Ok(sum)) => Ok(sum),
+                (None, Err(e)) => Err(format!("No se pudo cerrar {}: {e}", p.display())),
+            };
+            let _ = ev.send(TunnelEvent::RecordSaved(res));
+        });
+        *self.rec_tap.lock().unwrap() = Some(tx);
+        // El archivo arranca en un cuadro clave.
+        self.send_control(ControlMessage::RequestKeyframe);
+        agentdesk_protocol::telemetry::tlog("viewer", format!("recording started: {}", path.display()));
+        self.status_line = format!("● Grabando con permiso del usuario · {}", path.display());
+        self.rec = RecState::On(Instant::now(), path);
+    }
+
+    /// Cierra el archivo; `tell_host` avisa al equipo remoto (no hace falta si lo cortó él).
+    fn stop_recording(&mut self, tell_host: bool) {
+        if !matches!(self.rec, RecState::On(..)) {
+            return;
+        }
+        *self.rec_tap.lock().unwrap() = None;
+        if tell_host {
+            self.send_control(ControlMessage::SessionAction {
+                action: agentdesk_protocol::RECORD_STOP_ACTION.into(),
+                target_user: None,
+                delay_secs: None,
+            });
+        }
+        self.rec = RecState::Off;
+        self.status_line = "Guardando la grabación…".into();
+    }
+
+    fn on_record_answer(&mut self, action: &str) {
+        match (action, self.rec.clone()) {
+            (a, RecState::Asking(_)) if a == agentdesk_protocol::RECORD_ALLOW_ACTION => self.start_recording(),
+            (a, RecState::Asking(_)) if a == agentdesk_protocol::RECORD_DENY_ACTION => {
+                self.rec = RecState::Off;
+                self.status_line = "El usuario del equipo no aceptó la grabación".into();
+            }
+            (a, RecState::On(..)) if a == agentdesk_protocol::RECORD_REVOKE_ACTION => {
+                self.stop_recording(false);
+                self.status_line = "El usuario del equipo detuvo la grabación. Guardando lo grabado…".into();
+            }
+            // Aceptó tarde (el técnico ya había cancelado): que el host no quede marcando REC.
+            (a, RecState::Off) if a == agentdesk_protocol::RECORD_ALLOW_ACTION => {
+                self.send_control(ControlMessage::SessionAction {
+                    action: agentdesk_protocol::RECORD_STOP_ACTION.into(),
+                    target_user: None,
+                    delay_secs: None,
+                });
+            }
+            _ => {}
         }
     }
 
@@ -1014,6 +1178,21 @@ impl RemoteSession {
                 TunnelEvent::Cursor(x, y, visible, shape) => {
                     self.remote_cursor = Some((x, y, visible, shape));
                 }
+                TunnelEvent::RecordAnswer(action) => self.on_record_answer(&action),
+                TunnelEvent::RecordSaved(res) => {
+                    self.status_line = match res {
+                        Ok(sum) if sum.files.is_empty() => {
+                            "La grabación no guardó nada (no llegó ningún cuadro H.264)".into()
+                        }
+                        Ok(sum) => {
+                            let secs = sum.duration_ms / 1000;
+                            let first = sum.files[0].display();
+                            let more = if sum.files.len() > 1 { format!(" y {} parte(s) más", sum.files.len() - 1) } else { String::new() };
+                            format!("Grabación guardada ({}:{:02}): {first}{more}", secs / 60, secs % 60)
+                        }
+                        Err(e) => e,
+                    };
+                }
                 TunnelEvent::VideoCodecActive(codec_name, hardware) => {
                     self.active_codec_label = codec_name;
                     self.active_codec_hw = hardware;
@@ -1040,6 +1219,7 @@ impl RemoteSession {
                     }
                 }
                 TunnelEvent::Ended(reason) => {
+                    self.stop_recording(false);
                     self.status_line = format!("Sesión finalizada: {reason}");
                     if !self.manual_disconnect && !self.notified_end {
                         self.notified_end = true;
@@ -1051,12 +1231,21 @@ impl RemoteSession {
                     }
                 }
                 TunnelEvent::Terminated(reason) => {
+                    self.stop_recording(false);
                     self.status_line = format!("Sesión finalizada: {reason}");
                     if !self.manual_disconnect && !self.notified_end {
                         self.notified_end = true;
                         let _ = self.on_ended.send(ViewerEndedNotice { reason, reboot_pending: false, target: None });
                     }
                 }
+            }
+        }
+
+        if let RecState::Asking(since) = self.rec {
+            if since.elapsed() >= REC_ASK_TIMEOUT {
+                self.rec = RecState::Off;
+                self.status_line = "El equipo remoto no respondió al pedido de grabación (puede tener una versión sin grabación)".into();
+                changed = true;
             }
         }
 
@@ -3265,6 +3454,22 @@ impl RemoteSession {
                     cx.notify();
                 })),
             )
+            .child({
+                let (icon, tip, active) = match &self.rec {
+                    RecState::Off => (IconName::Video, "Grabar la sesión (el usuario del equipo tiene que aceptar)".to_string(), false),
+                    RecState::Asking(_) => (IconName::LoaderCircle, "Esperando permiso para grabar… (tocá para cancelar)".to_string(), true),
+                    RecState::On(since, _) => {
+                        let s = since.elapsed().as_secs();
+                        (IconName::CircleStop, format!("Detener la grabación ({}:{:02})", s / 60, s % 60), true)
+                    }
+                };
+                icon_btn("tb-rec", icon, tip, active, p).on_click(cx.listener(|this, _, _, cx| {
+                    this.ui.pop = None;
+                    this.toggle_recording();
+                    this.ui.last_activity = Instant::now();
+                    cx.notify();
+                }))
+            })
             .child(
                 side_btn("tb-res", IconName::Cpu, "Recursos del equipo", SidePanel::Resources).on_click(cx.listener(
                     |this, _, _, cx| {

@@ -300,9 +300,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentdesk-bench"
+version = "0.2.15"
+dependencies = [
+ "agentdesk-capture",
+ "agentdesk-protocol",
+ "agentdesk-transport",
+ "anyhow",
+ "futures-util",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "agentdesk-capture"
 version = "0.2.15"
 dependencies = [
+ "agentdesk-opus",
  "agentdesk-protocol",
  "cc",
  "chrono",
@@ -437,6 +452,13 @@ dependencies = [
  "snow",
  "thiserror 2.0.21",
  "windows 0.58.0",
+]
+
+[[package]]
+name = "agentdesk-opus"
+version = "0.2.15"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
