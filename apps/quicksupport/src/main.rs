@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod host;
+mod support_link;
 #[path = "../../desktop-gpui/src/session_panel.rs"]
 mod session_panel;
 
@@ -318,6 +319,7 @@ struct IncomingSession {
 struct PendingRequest {
     caller: String,
     allow_control: bool,
+    allow_clipboard: bool,
     reply: Option<tokio::sync::oneshot::Sender<bool>>,
 }
 
@@ -349,6 +351,13 @@ struct QuickSupportApp {
     ticket_code: Option<String>,
     ticket_status: String,
     sending_ticket: bool,
+    /// Asistencia desde la web: enlace/código por usar, ticket unido y estado.
+    link_code_in: Entity<InputState>,
+    pending_join: Option<support_link::JoinSecret>,
+    joining: bool,
+    join_status: String,
+    joined_ticket: Option<support_link::TicketInfo>,
+    ticket_polled: std::time::Instant,
     /// macOS: permisos de Grabación de pantalla y Accesibilidad (se re-chequean cada segundo
     /// mientras falte alguno).
     mac_perms: agentdesk_capture::PlatformPermissions,
@@ -369,6 +378,7 @@ impl QuickSupportApp {
         let req_name_in = cx.new(|cx| InputState::new(window, cx).placeholder("Tu nombre"));
         let req_contact_in = cx.new(|cx| InputState::new(window, cx).placeholder("Email o teléfono de contacto"));
         let req_desc_in = cx.new(|cx| InputState::new(window, cx).placeholder("¿En qué podemos ayudarte hoy?"));
+        let link_code_in = cx.new(|cx| InputState::new(window, cx).placeholder("Código de 8 dígitos"));
 
         let (host_tx, host_rx) = mpsc::channel();
         let mut app = Self {
@@ -397,6 +407,12 @@ impl QuickSupportApp {
             ticket_code: None,
             ticket_status: String::new(),
             sending_ticket: false,
+            link_code_in,
+            pending_join: support_link::take_pending(),
+            joining: false,
+            join_status: String::new(),
+            joined_ticket: None,
+            ticket_polled: std::time::Instant::now() - Duration::from_secs(60),
             mac_perms: agentdesk_capture::check_platform_permissions(),
             mac_perms_checked: std::time::Instant::now(),
             mac_screen_asked: false,
@@ -406,6 +422,12 @@ impl QuickSupportApp {
         cx.subscribe(&app.req_desc_in, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) && !this.sending_ticket {
                 this.submit_support_ticket(cx);
+            }
+        })
+        .detach();
+        cx.subscribe(&app.link_code_in, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.join_with_code(cx);
             }
         })
         .detach();
@@ -489,6 +511,18 @@ impl QuickSupportApp {
                 dirty = true;
             }
         }
+        if let Some(secret) = support_link::take_pending() {
+            self.pending_join = Some(secret);
+            self.tab = QsTab::Help;
+            dirty = true;
+        }
+        if self.pending_join.is_some() && !self.joining && self.device_id.is_some() {
+            self.start_join(cx);
+            dirty = true;
+        }
+        if self.joined_ticket.is_some() && self.ticket_polled.elapsed() >= Duration::from_secs(8) {
+            self.refresh_ticket(cx);
+        }
         while let Ok(ev) = self.host_rx.try_recv() {
             dirty = true;
             match ev {
@@ -522,11 +556,13 @@ impl QuickSupportApp {
                 HostEvent::IncomingRequest {
                     caller_name,
                     allow_control,
+                    allow_clipboard,
                     reply,
                 } => {
                     self.pending_request = Some(PendingRequest {
                         caller: caller_name,
                         allow_control,
+                        allow_clipboard,
                         reply: Some(reply),
                     });
                     #[cfg(windows)]
@@ -624,9 +660,100 @@ impl QuickSupportApp {
         cx.notify();
     }
 
+    /// Une este equipo al ticket con el enlace o código pendiente.
+    fn start_join(&mut self, cx: &mut Context<Self>) {
+        let (Some(secret), Some(did), Some(tok)) = (self.pending_join.take(), self.device_id, self.device_token.clone())
+        else {
+            return;
+        };
+        let base = self.base_url(cx);
+        self.joining = true;
+        self.join_status = match &secret {
+            support_link::JoinSecret::Token { ticket, .. } => format!("Uniéndote a la solicitud {ticket}…"),
+            support_link::JoinSecret::Code(_) => "Buscando tu solicitud…".into(),
+        };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { support_link::join(&base, did, &tok, &secret) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.joining = false;
+                match res {
+                    Ok(t) => {
+                        this.join_status = String::new();
+                        this.ticket_code = Some(t.public_code.clone());
+                        this.joined_ticket = Some(t);
+                        this.ticket_polled = std::time::Instant::now();
+                    }
+                    Err(e) => this.join_status = e,
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn join_with_code(&mut self, cx: &mut Context<Self>) {
+        let raw = self.link_code_in.read(cx).value().to_string();
+        match support_link::parse_code(&raw) {
+            Some(secret) => {
+                self.pending_join = Some(secret);
+                if self.device_id.is_some() {
+                    self.start_join(cx);
+                } else {
+                    self.join_status = "Esperando la conexión con el servidor…".into();
+                }
+            }
+            None => self.join_status = "El código tiene 8 dígitos.".into(),
+        }
+        cx.notify();
+    }
+
+    /// Refresca el ticket unido (para ver cuándo lo toma un técnico o se cierra).
+    fn refresh_ticket(&mut self, cx: &mut Context<Self>) {
+        let (Some(did), Some(tok)) = (self.device_id, self.device_token.clone()) else { return };
+        self.ticket_polled = std::time::Instant::now();
+        let base = self.base_url(cx);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { support_link::current_ticket(&base, did, &tok) })
+                .await;
+            if let Ok(t) = res {
+                this.update(cx, |this, cx| {
+                    if this.joined_ticket != t {
+                        this.joined_ticket = t;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     fn render_consent(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let req = self.pending_request.as_ref()?;
         let p = self.palette();
+        let (caller_name, caller_ticket) = support_link::split_caller(&req.caller);
+        let perm = |icon: IconName, label: &'static str, on: bool| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(8.))
+                .bg(rgb(p.raised))
+                .text_xs()
+                .text_color(rgb(if on { p.text } else { p.muted }))
+                .child(Icon::new(icon).size(px(14.)).text_color(rgb(if on { p.accent } else { p.muted })))
+                .child(div().flex_1().child(label))
+                .child(if on { "Sí" } else { "No" })
+        };
         let round_btn = |id: &'static str, icon: IconName, bg: u32| {
             div()
                 .id(id)
@@ -664,27 +791,30 @@ impl QuickSupportApp {
                         .border_1()
                         .border_color(rgb(p.border))
                         .child(Icon::new(IconName::ShieldCheck).size(px(34.)).text_color(rgb(p.accent)))
-                        .child(div().text_base().font_bold().child(req.caller.clone()))
+                        .child(div().text_base().font_bold().child(caller_name))
+                        .when_some(caller_ticket, |d, code| {
+                            d.child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(3.))
+                                    .rounded_full()
+                                    .bg(rgb(p.raised))
+                                    .text_xs()
+                                    .font_family(MONO)
+                                    .text_color(rgb(p.success))
+                                    .child(format!("Solicitud {code}")),
+                            )
+                        })
+                        .child(div().text_xs().text_color(rgb(p.muted)).child("quiere conectarse a este equipo y pide:"))
                         .child(
                             div()
                                 .flex()
-                                .items_center()
+                                .flex_col()
                                 .gap_1()
-                                .text_xs()
-                                .text_color(rgb(p.muted))
-                                .child(
-                                    Icon::new(if req.allow_control {
-                                        IconName::MousePointer
-                                    } else {
-                                        IconName::Eye
-                                    })
-                                    .size(px(14.)),
-                                )
-                                .child(if req.allow_control {
-                                    "quiere ver y controlar este equipo"
-                                } else {
-                                    "quiere ver este equipo"
-                                }),
+                                .w_full()
+                                .child(perm(IconName::Eye, "Ver tu pantalla", true))
+                                .child(perm(IconName::MousePointer, "Usar el mouse y el teclado", req.allow_control))
+                                .child(perm(IconName::Copy, "Copiar y pegar entre los equipos", req.allow_clipboard)),
                         )
                         .child(
                             div()
@@ -723,11 +853,11 @@ impl QuickSupportApp {
             cx.notify();
             return;
         }
-        let desc = format!(
-            "{raw_desc}\n[QuickSupport ID: {} | Pass temporal: {}]",
-            self.connection_id, self.password
-        );
+        // La contraseña nunca va en el ticket: QuickSupport se une a la solicitud y el
+        // técnico entra desde ahí (con Aceptar). El ID queda para referencia.
+        let desc = format!("{raw_desc}\n[QuickSupport ID: {}]", self.connection_id);
         let base = self.base_url(cx);
+        let base2 = base.clone();
         self.sending_ticket = true;
         self.ticket_status = "Enviando solicitud a la cola…".into();
         cx.notify();
@@ -751,19 +881,25 @@ impl QuickSupportApp {
                         })
                         .send()
                         .map_err(|e| e.to_string())?;
-                    if r.status().is_success() {
-                        r.json::<CreateSupportResponse>().map_err(|e| e.to_string())
-                    } else {
-                        Err(format!("HTTP {}", r.status()))
+                    if !r.status().is_success() {
+                        return Err(format!("HTTP {}", r.status()));
                     }
+                    let sr = r.json::<CreateSupportResponse>().map_err(|e| e.to_string())?;
+                    // Servidores viejos no tienen enlaces: la solicitud queda igual.
+                    let join = support_link::request_join_token(&base2, &sr.public_code, &sr.tracking_token).ok();
+                    Ok((sr, join))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.sending_ticket = false;
                 match res {
-                    Ok(sr) => {
+                    Ok((sr, join)) => {
                         this.ticket_code = Some(sr.public_code.clone());
                         this.ticket_status = format!("Solicitud {} en cola — aguardando técnico", sr.public_code);
+                        if join.is_some() {
+                            this.pending_join = join;
+                            this.start_join(cx);
+                        }
                     }
                     Err(e) => {
                         this.ticket_status = format!("Error enviando solicitud: {e}");
@@ -1004,6 +1140,52 @@ impl Render for QuickSupportApp {
                         .child(Icon::new(IconName::Check).size(px(14.)))
                         .child(self.feedback_text.clone()),
                 )
+            })
+            .child(div().h(px(1.)).bg(rgb(p.border)))
+            .child(match self.joined_ticket.clone() {
+                // Unido a una solicitud web: quién la tiene y que va a tener que aceptar.
+                Some(t) => div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(Icon::new(IconName::Ticket).size(px(18.)).text_color(rgb(p.success)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_semibold().child(format!("Solicitud {}", t.public_code)))
+                            .child(div().text_xs().text_color(rgb(p.muted)).child(match &t.technician_name {
+                                Some(n) => format!("Técnico: {n}. Cuando se conecte vas a tener que tocar Aceptar."),
+                                None => "Esperando que un técnico tome tu solicitud.".to_string(),
+                            })),
+                    )
+                    .into_any_element(),
+                None => div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(div().text_xs().text_color(rgb(p.muted)).child("¿Pediste ayuda en la web? Tipeá el código que te mostró."))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_1().child(Input::new(&self.link_code_in)))
+                            .child(
+                                primary("qs-join-code", IconName::ArrowRight, if self.joining { "…" } else { "Unirme" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.joining {
+                                            this.join_with_code(cx);
+                                        }
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
+            })
+            .when(!self.join_status.is_empty(), |this| {
+                this.child(div().text_xs().text_color(rgb(p.muted)).child(self.join_status.clone()))
             });
         let call_card = card()
             .child(
@@ -1385,6 +1567,8 @@ fn save_qs_window_bounds(window: &Window) {
 }
 
 fn main() {
+    // agentdesk://support/… : si ya hay un QuickSupport abierto, lo levanta él (buzón).
+    support_link::deliver_from_args();
     #[cfg(windows)]
     let _guard = match acquire_single_instance() {
         Ok(Some(h)) => h,
@@ -1393,7 +1577,15 @@ fn main() {
 
     let init_bounds = restore_qs_window_bounds();
 
-    application().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+    support_link::register_url_scheme();
+    let app = application().with_assets(gpui_kit::assets::AllAssets);
+    // macOS entrega los enlaces como evento, no por argumentos.
+    app.on_open_urls(|urls| {
+        for u in urls {
+            support_link::deliver(&u);
+        }
+    });
+    app.run(move |cx| {
         gpui_kit::init(cx);
         cx.text_system()
             .add_fonts(vec![Cow::Borrowed(

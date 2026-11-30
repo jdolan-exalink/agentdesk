@@ -136,6 +136,7 @@ pub enum HostEvent {
     IncomingRequest {
         caller_name: String,
         allow_control: bool,
+        allow_clipboard: bool,
         reply: tokio::sync::oneshot::Sender<bool>,
     },
     IncomingStarted {
@@ -355,6 +356,7 @@ pub fn start_embedded_host(
                                 session_id,
                                 technician_name,
                                 allow_control,
+                                allow_clipboard,
                                 relay_path,
                                 host_relay_token,
                                 ..
@@ -364,6 +366,7 @@ pub fn start_embedded_host(
                                 let _ = tx.send(HostEvent::IncomingRequest {
                                     caller_name: technician_name.clone(),
                                     allow_control,
+                                    allow_clipboard,
                                     reply: reply_tx,
                                 });
                                 let accepted = tokio::select! {

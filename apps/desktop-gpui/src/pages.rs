@@ -1634,7 +1634,8 @@ impl Client {
                                         action_button("Conectar", format!("tk-conn-{tid}"), p)
                                             .id(SharedString::from(format!("tk-conn-{tid}")))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.start_managed_session(did, Some(tid), true, c.clone(), cx);
+                                                // Ticket web: ID + contraseña del equipo y, además, Aceptar del usuario.
+                                                this.start_managed_session_opts(did, Some(tid), true, c.clone(), None, true, false, cx);
                                             })),
                                     )
                                 })
