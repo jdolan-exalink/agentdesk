@@ -14,3 +14,6 @@ agentdesk-desktop.json
 agentdesk-host.json
 .DS_Store
 Thumbs.db
+
+/dist/
+/logs-linux/

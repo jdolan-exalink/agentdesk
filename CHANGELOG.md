@@ -4,6 +4,11 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.10 — 2026-11-29
+- AgentDesk para Linux: un AppImage que anda en cualquier distro (Debian, Ubuntu, Fedora, Arch y derivadas) y trae su ffmpeg. Con --install queda el servicio de acceso desatendido, como en Windows.
+- Desde un AppImage, «Instalar en este equipo» copia el AppImage completo.
+- Agente para servidores Linux: se instala con un solo comando sin token y al terminar muestra el ID bien grande y la contraseña para agregarlo al cliente.
+
 ## 0.2.9 — 2026-11-29
 - El estado En línea / Desconectado de los equipos cambia al instante: el cliente escucha los avisos del servidor en vez de esperar el refresco cada 20 segundos.
 - Reconexión más rápida cuando un equipo vuelve (por ejemplo, después de actualizarse o de abrir la tapa): mientras espera, revisa el estado cada 3 segundos y reconecta apenas aparece en línea.

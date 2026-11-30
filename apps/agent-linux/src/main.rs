@@ -35,7 +35,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Da de alta este servidor con un token de AgentDesk.
+    /// Da de alta este servidor en AgentDesk (con token entra directo a un grupo).
     Enroll {
         #[arg(long)]
         server: String,
@@ -43,6 +43,9 @@ enum Cmd {
         token: Option<String>,
         #[arg(long)]
         token_file: Option<PathBuf>,
+        /// Sin token: lee la contraseña de acceso de stdin (vacía = se genera una).
+        #[arg(long)]
+        password_stdin: bool,
     },
     /// Corre el agente (lo usa el servicio systemd).
     Run,
@@ -228,7 +231,7 @@ fn rss_mb() -> f64 {
         .unwrap_or(0.0)
 }
 
-async fn enroll(dir: &Path, server: &str, token: String) -> anyhow::Result<()> {
+async fn enroll(dir: &Path, server: &str, token: Option<String>) -> anyhow::Result<()> {
     let server = normalize_server_url(server);
     let identity = DeviceIdentity::load_or_create(&dir.join("agent-identity.key"))?;
     restrict(&dir.join("agent-identity.key"));
@@ -236,7 +239,7 @@ async fn enroll(dir: &Path, server: &str, token: String) -> anyhow::Result<()> {
     let resp = reqwest::Client::new()
         .post(format!("{server}/api/v1/devices/enroll"))
         .json(&EnrollDeviceRequest {
-            enrollment_token: Some(token),
+            enrollment_token: token,
             support_code: None,
             ed25519_pubkey: identity.public_key_hex(),
             hostname: host_name(),
@@ -266,6 +269,80 @@ async fn enroll(dir: &Path, server: &str, token: String) -> anyhow::Result<()> {
     cfg.public_code = Some(r.public_code.clone());
     cfg.save(dir)?;
     println!("Alta correcta. ID de este servidor en AgentDesk: {}", r.public_code);
+    Ok(())
+}
+
+/// Contraseña de acceso legible (sin 0/O ni 1/l) para mostrar al instalar.
+fn random_password(len: usize) -> anyhow::Result<String> {
+    const ABC: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    let mut buf = vec![0u8; len];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut buf)?;
+    Ok(buf.iter().map(|b| ABC[*b as usize % ABC.len()] as char).collect())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Alta sin token (`curl … | sudo sh`): se registra como cualquier equipo, probando que
+/// tiene la clave privada, y queda sin grupo hasta que un técnico lo agrega por ID y
+/// contraseña. La contraseña de acceso es la fija del equipo; si no viene, se genera.
+async fn register_open(dir: &Path, server: &str, password: Option<String>) -> anyhow::Result<()> {
+    let server = normalize_server_url(server);
+    let password = match password {
+        Some(p) if p.chars().count() < 4 => bail!("la contraseña necesita al menos 4 caracteres"),
+        Some(p) => p,
+        None => random_password(8)?,
+    };
+    let identity = DeviceIdentity::load_or_create(&dir.join("agent-identity.key"))?;
+    restrict(&dir.join("agent-identity.key"));
+    let (mac_addresses, lan_ips) = lan_info();
+    let signed_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_default();
+    let signature = hex_lower(&identity.sign(
+        agentdesk_protocol::register_proof_message(&identity.public_key_hex(), signed_at_ms).as_bytes(),
+    ));
+    let resp = reqwest::Client::new()
+        .post(format!("{server}/api/v1/clients/register"))
+        .json(&agentdesk_protocol::QuickRegisterRequest {
+            ed25519_pubkey: identity.public_key_hex(),
+            hostname: host_name(),
+            os_name: os_pretty_name(),
+            os_arch: std::env::consts::ARCH.to_string(),
+            agent_version: env!("CARGO_PKG_VERSION").to_string(),
+            screen_width: 0,
+            screen_height: 0,
+            private_mem_mb: rss_mb(),
+            // La de un solo uso no se usa en servidores: se fija una larga que nadie ve.
+            access_password: random_password(24)?,
+            owner_email: None,
+            personal_password: Some(password.clone()),
+            mac_addresses,
+            lan_ips,
+            signed_at_ms,
+            signature,
+            client_kind: Some("server".into()),
+        })
+        .send()
+        .await
+        .context("no pude conectar con el servidor AgentDesk")?;
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        bail!("el servidor rechazó el alta ({code}): {body}");
+    }
+    let r: agentdesk_protocol::QuickRegisterResponse = resp.json().await?;
+    let mut cfg = AgentConfig::load(dir).unwrap_or_else(|_| AgentConfig { allow_ssh: true, ssh_port: 22, auto_update: true, ..Default::default() });
+    cfg.server_url = server;
+    cfg.device_id = Some(r.device_id);
+    cfg.device_token = Some(r.device_token);
+    cfg.public_code = Some(r.connection_id.clone());
+    cfg.has_password = true;
+    cfg.save(dir)?;
+    println!("ID={}", r.connection_id);
+    println!("PASSWORD={password}");
     Ok(())
 }
 
@@ -686,17 +763,27 @@ async fn main() -> anyhow::Result<()> {
         None => Cmd::Run,
     };
     match cmd {
-        Cmd::Enroll { server, token, token_file } => {
+        Cmd::Enroll { server, token, token_file, password_stdin } => {
+            // Sin token el servidor queda dado de alta sin grupo: se agrega al cliente
+            // por ID y contraseña, como cualquier equipo. Con token entra directo al grupo.
             let token = match (token, token_file) {
-                (Some(t), _) => t,
-                (None, Some(f)) => std::fs::read_to_string(&f).with_context(|| format!("leyendo {}", f.display()))?,
-                (None, None) => bail!("pasá --token o --token-file"),
-            };
-            let token = token.trim().to_string();
-            if token.is_empty() {
-                bail!("el token de alta está vacío");
+                (Some(t), _) => Some(t),
+                (None, Some(f)) => Some(std::fs::read_to_string(&f).with_context(|| format!("leyendo {}", f.display()))?),
+                (None, None) => None,
             }
-            enroll(&cli.dir, &server, token).await
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+            match token {
+                Some(t) => enroll(&cli.dir, &server, Some(t)).await,
+                None => {
+                    let mut pw = String::new();
+                    if password_stdin {
+                        std::io::stdin().read_line(&mut pw)?;
+                    }
+                    let pw = pw.trim_end_matches(['\r', '\n']).to_string();
+                    register_open(&cli.dir, &server, if pw.is_empty() { None } else { Some(pw) }).await
+                }
+            }
         }
         Cmd::Password { stdin, clear } => {
             if clear {
