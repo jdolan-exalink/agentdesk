@@ -47,7 +47,7 @@ pub enum PeerTrustError {
     ServerMismatch { expected: String, presented: String },
     #[error(
         "La identidad de este equipo cambió desde la última conexión (antes {pinned}, ahora {presented}). \
-         Se cortó la conexión por seguridad. Si el equipo se reinstaló, quitalo de la libreta y volvé a agregarlo."
+         Se cortó la conexión por seguridad. Un equipo reinstalado recibe un ID nuevo: si fue eso, conectate con el ID nuevo."
     )]
     PinMismatch { pinned: String, presented: String },
     #[error(
