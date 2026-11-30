@@ -46,8 +46,9 @@ pub enum OsFamily {
 
 pub fn os_family(os_name: &str) -> OsFamily {
     let o = os_name.to_ascii_lowercase();
-    const LINUX: [&str; 11] = [
+    const LINUX: [&str; 22] = [
         "linux", "ubuntu", "debian", "centos", "fedora", "rhel", "red hat", "alpine", "suse", "rocky", "alma",
+        "pop!_os", "zorin", "elementary", "cachyos", "manjaro", "arch", "mint", "kali", "nixos", "gentoo", "endeavouros",
     ];
     if o.contains("mac") || o.contains("darwin") || o.contains("os x") {
         OsFamily::MacOs

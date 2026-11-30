@@ -88,7 +88,13 @@ fn detect_os_name() -> String {
                 if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
                     let clean = val.trim().trim_matches('"').trim();
                     if !clean.is_empty() {
-                        return clean.to_string();
+                        // Distros como Pop!_OS o Zorin no dicen «Linux» en su nombre: se agrega
+                        // para que el servidor y la IA sepan qué sistema es.
+                        return if clean.to_ascii_lowercase().contains("linux") {
+                            clean.to_string()
+                        } else {
+                            format!("{clean} (Linux)")
+                        };
                     }
                 }
             }
