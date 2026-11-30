@@ -1566,6 +1566,7 @@ impl Client {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_ticket_id = Some(tid);
+                            this.load_ticket_detail(tid, cx);
                             cx.notify();
                         }))
                         .child(
@@ -1576,7 +1577,17 @@ impl Client {
                                 .child(div().text_xs().font_semibold().child(t.public_code))
                                 .child(div().text_xs().text_color(rgb(p.muted)).child(t.status)),
                         )
-                        .child(div().text_xs().child(t.requester_name)),
+                        .child(div().text_xs().child(t.requester_name))
+                        .when_some(crate::tickets_ui::meta(tid), |d, m| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .when_some(crate::tickets_ui::priority_pill(&m, p), |d, x| d.child(x))
+                                    .when_some(crate::tickets_ui::sla_pill(&m, p), |d, x| d.child(x)),
+                            )
+                        }),
                 );
             }
         }
@@ -1661,7 +1672,8 @@ impl Client {
                         .border_color(rgb(p.border))
                         .text_sm()
                         .child(t.description),
-                );
+                )
+                .child(self.render_ticket_extras(tid, t.status == "queued" || t.status == "assigned", cx));
         } else {
             right_detail = right_detail.child(
                 div().text_sm().text_color(rgb(p.muted)).child("Seleccioná un ticket para atenderlo."),
