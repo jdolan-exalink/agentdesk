@@ -1433,3 +1433,50 @@ mod session_e2e_probe {
         });
     }
 }
+
+#[cfg(test)]
+mod consent_tests {
+    use super::*;
+
+    fn req(n: u128) -> ConsentRequest {
+        ConsentRequest { session_id: Uuid::from_u128(n), caller_name: "Técnico".into(), allow_control: true }
+    }
+
+    // Los tres casos en un solo test: el pedido pendiente es global al proceso.
+    #[test]
+    fn local_consent_accept_reject_and_timeout() {
+        runtime().block_on(async {
+            let (tx, rx) = std::sync::mpsc::channel::<HostEvent>();
+            let (_stop_tx, mut stop_rx) = watch::channel(false);
+
+            // Acepta: la UI ve el pedido y contesta que sí.
+            let ask = ask_local_consent(req(1), &tx, &mut stop_rx, Duration::from_secs(5));
+            let answer = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(pending_consent(), Some(req(1)));
+                assert!(!answer_consent(Uuid::from_u128(99), true), "otra sesión no contesta este pedido");
+                assert!(answer_consent(Uuid::from_u128(1), true));
+            };
+            let (accepted, _) = tokio::join!(ask, answer);
+            assert!(accepted);
+            assert!(pending_consent().is_none());
+            assert!(matches!(rx.try_recv(), Ok(HostEvent::ConsentRequested(r)) if r == req(1)));
+            assert!(matches!(rx.try_recv(), Ok(HostEvent::ConsentClosed(id)) if id == Uuid::from_u128(1)));
+
+            // Rechaza.
+            let ask = ask_local_consent(req(2), &tx, &mut stop_rx, Duration::from_secs(5));
+            let answer = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(answer_consent(Uuid::from_u128(2), false));
+            };
+            let (accepted, _) = tokio::join!(ask, answer);
+            assert!(!accepted);
+
+            // Nadie contesta: se rechaza solo y el pedido deja de estar pendiente.
+            let accepted = ask_local_consent(req(3), &tx, &mut stop_rx, Duration::from_millis(100)).await;
+            assert!(!accepted);
+            assert!(pending_consent().is_none());
+            assert!(!answer_consent(Uuid::from_u128(3), true), "un pedido vencido no se puede aceptar");
+        });
+    }
+}

@@ -1804,3 +1804,48 @@ pub struct DailyBriefDto {
     #[serde(default)]
     pub ai_summary: String,
 }
+
+#[cfg(test)]
+mod consent_tests {
+    use super::*;
+
+    #[test]
+    fn incoming_session_without_consent_field_defaults_to_false() {
+        // Lo que manda un servidor anterior a 0.2.12.
+        let json = r#"{"type":"incoming_session","session_id":"00000000-0000-0000-0000-000000000001",
+            "technician_name":"T","allow_control":true,"allow_clipboard":true,"allow_files":false,
+            "relay_path":"/ws/relay/x","host_relay_token":"tok"}"#;
+        match serde_json::from_str::<ServerToAgentMessage>(json).unwrap() {
+            ServerToAgentMessage::IncomingSession { require_consent, .. } => assert!(!require_consent),
+            _ => panic!("tipo equivocado"),
+        }
+    }
+
+    #[test]
+    fn consent_flag_roundtrips_and_is_omitted_when_false() {
+        let mut req = DirectConnectRequest {
+            connection_id: "123456789".into(),
+            password: "x".into(),
+            reconnect_token: None,
+            caller_name: None,
+            allow_control: true,
+            allow_clipboard: true,
+            require_consent: false,
+        };
+        let plain = serde_json::to_string(&req).unwrap();
+        assert!(!plain.contains("require_consent"), "un servidor viejo no tiene por qué verlo");
+        req.require_consent = true;
+        let back: DirectConnectRequest = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert!(back.require_consent);
+
+        let caps = serde_json::to_string(&AgentToServerMessage::Capabilities {
+            features: vec![CAP_CONSENT.into()],
+        })
+        .unwrap();
+        assert!(caps.contains(r#""type":"capabilities""#));
+        match serde_json::from_str::<AgentToServerMessage>(&caps).unwrap() {
+            AgentToServerMessage::Capabilities { features } => assert_eq!(features, vec!["consent".to_string()]),
+            _ => panic!("tipo equivocado"),
+        }
+    }
+}
