@@ -407,11 +407,51 @@ pub fn render_services(v: &Value, filter: &str, sf: SvcFilter, p: Palette) -> (D
 }
 
 impl Client {
+    /// Aviso "esta terminal necesita la contraseña del equipo" con su campo, encima de la
+    /// línea de comandos (popup, cajón del equipo y Monitoreo).
+    pub fn render_term_unlock(&self, did: Uuid, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let (pdid, err) = self.term_pw_prompt.clone()?;
+        if pdid != did {
+            return None;
+        }
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .px(px(14.))
+                .py(px(10.))
+                .bg(rgb(p.raised))
+                .border_t_1()
+                .border_color(rgb(p.border))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(Icon::new(IconName::KeyRound).size(px(16.)).text_color(rgb(p.accent)))
+                        .child(div().text_sm().text_color(rgb(p.text)).child("Contraseña del equipo para usar la terminal")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(Input::new(&self.term_pw_in).flex_1())
+                        .child(
+                            icon_btn("term-unlock", IconName::CornerDownLeft, "Abrir terminal", false, p)
+                                .on_click(cx.listener(|this, _, window, cx| this.unlock_terminal(window, cx))),
+                        ),
+                )
+                .when_some(err, |d, e| d.child(div().text_xs().text_color(rgb(p.danger)).child(e))),
+        )
+    }
+
     pub fn open_terminal_popup(&mut self, did: Uuid, cx: &mut Context<Self>) {
         if let Some(idx) = self.devices.iter().position(|x| x.id == did) {
             self.rmm_device_idx = idx;
             let d = &self.devices[idx];
-            let linux = crate::is_linux_os(&d.os_name, &d.kind);
+            let linux = crate::uses_bash_shell(&d.os_name, &d.kind);
             if linux {
                 self.rmm_shell = "bash".into();
             } else if self.rmm_shell == "bash" {
@@ -445,6 +485,7 @@ impl Client {
             _ => "PS>".to_string(),
         };
         let (bg, fg, dim) = (0x0B0E14u32, 0xD4D8E0u32, 0x6B7385u32);
+        let unlock = self.render_term_unlock(did, p, cx);
         // Lista para escribir apenas se abre.
         if std::mem::take(&mut self.term_focus_pending) {
             self.rmm_command_in.update(cx, |st, cx| st.focus(window, cx));
@@ -580,6 +621,7 @@ impl Client {
                                 .text_xs()
                                 .child(log),
                         )
+                        .children(unlock)
                         .child(
                             div()
                                 .flex()

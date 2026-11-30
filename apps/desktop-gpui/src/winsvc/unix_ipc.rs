@@ -155,7 +155,9 @@ fn consume_host_events(rx: std::sync::mpsc::Receiver<HostEvent>) {
             HostEvent::IncomingChat { .. }
             | HostEvent::IncomingToast(_)
             | HostEvent::RemoteVoice(_)
-            | HostEvent::MacPermissionsNeeded => {}
+            | HostEvent::MacPermissionsNeeded
+            | HostEvent::ConsentRequested(_)
+            | HostEvent::ConsentClosed(_) => {}
         }
     }
 }
@@ -165,10 +167,17 @@ async fn handle_request(
     server: String,
     tx: std::sync::mpsc::Sender<HostEvent>,
 ) -> PipeStatus {
-    let snapshot = || with_state(|st| st.clone());
+    let snapshot = || PipeStatus { pending_consent: crate::host::pending_consent(), ..with_state(|st| st.clone()) };
     let reg = REG.lock().unwrap_or_else(|e| e.into_inner()).clone();
     match req {
         PipeRequest::Status => snapshot(),
+        PipeRequest::Consent { session_id, accept } => {
+            let ok = crate::host::answer_consent(session_id, accept);
+            PipeStatus {
+                error: (!ok).then(|| "El pedido de conexión ya no está pendiente".to_string()),
+                ..snapshot()
+            }
+        }
         PipeRequest::Rotate => {
             let Some((did, tok)) = reg else {
                 return PipeStatus {

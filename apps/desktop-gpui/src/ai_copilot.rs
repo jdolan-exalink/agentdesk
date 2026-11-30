@@ -376,6 +376,14 @@ impl Copilot {
         };
         let base = self.server_url.clone();
         let title = if act.title.is_empty() { act.command.clone() } else { act.title.clone() };
+        // Igual que la terminal: hace falta la contraseña del equipo (o la terminal abierta).
+        let saved = crate::config::DesktopConfig::load().0.device_password(device_id);
+        let Some(cred) = crate::term_auth::pick(device_id, None, saved) else {
+            self.msgs.push(Msg::Result { title, ok: false, output: "Abrí la Terminal remota de este equipo (clic derecho) con su contraseña y volvé a aprobar la acción.".into() });
+            cx.notify();
+            return;
+        };
+        let (device_password, terminal_token) = cred.split();
         self.busy = true;
         self.msgs.push(Msg::Note(format!("Ejecutando: {}", act.command)));
         cx.notify();
@@ -394,11 +402,19 @@ impl Copilot {
                             shell: act.shell.clone(),
                             command: act.command.clone(),
                             rationale: act.rationale.clone(),
+                            device_password,
+                            terminal_token,
                         })
                         .send()
                         .map_err(|e| e.to_string())?;
                     if !r.status().is_success() {
-                        return Err(r.text().unwrap_or_default());
+                        let st = r.status().as_u16();
+                        let body = r.text().unwrap_or_default();
+                        if crate::term_auth::needs_password(st, &body) {
+                            crate::term_auth::forget(device_id);
+                            return Err("Abrí la Terminal remota de este equipo (clic derecho) con su contraseña y volvé a aprobar la acción.".into());
+                        }
+                        return Err(body);
                     }
                     r.json::<RmmCommandDto>().map_err(|e| e.to_string())
                 })
@@ -407,6 +423,7 @@ impl Copilot {
                 this.busy = false;
                 match res {
                     Ok(r) => {
+                        crate::term_auth::remember(device_id, r.terminal_token.clone());
                         let out = if r.stderr.trim().is_empty() { r.stdout } else { format!("{}\n{}", r.stdout, r.stderr) };
                         this.msgs.push(Msg::Result { title, ok: r.exit_code == 0, output: out.trim().chars().take(4000).collect() });
                     }
@@ -877,6 +894,8 @@ pub fn open_copilot_window(
     let title = format!("Copiloto · {label} — AgentDesk");
     let _ = cx.open_window(
         WindowOptions {
+            icon: crate::ui::window_icon(),
+            app_id: crate::ui::window_app_id(),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1000.), px(760.)), cx))),
             titlebar: Some(TitlebarOptions { title: Some(title.clone().into()), ..Default::default() }),
             ..Default::default()
@@ -912,6 +931,8 @@ pub fn run_copilot_demo(linux: bool) {
     gpui_kit::platform::application().with_assets(crate::os_icons::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
         let opts = WindowOptions {
+            icon: crate::ui::window_icon(),
+            app_id: crate::ui::window_app_id(),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1000.), px(860.)), cx))),
             ..Default::default()
         };

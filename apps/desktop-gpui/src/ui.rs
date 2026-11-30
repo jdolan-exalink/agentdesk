@@ -421,3 +421,31 @@ pub fn check_row(id: impl Into<ElementId>, label: impl Into<SharedString>, on: b
         .aria_label(label.clone())
         .child(label)
 }
+
+/// Linux: icono de la ventana (_NET_WM_ICON) y app_id que coincide con `StartupWMClass` del
+/// `.desktop`. Sin esto el gestor de ventanas mostraba el icono genérico de X arriba a la
+/// izquierda. En Windows y Mac el icono sale del ejecutable / del bundle: ahí devuelve `None`.
+pub fn window_icon() -> Option<std::sync::Arc<image::RgbaImage>> {
+    #[cfg(target_os = "linux")]
+    {
+        static ICON: std::sync::OnceLock<Option<std::sync::Arc<image::RgbaImage>>> = std::sync::OnceLock::new();
+        ICON.get_or_init(|| {
+            image::load_from_memory(include_bytes!("../../../logos/agentdesk-icono.png"))
+                .ok()
+                .map(|img| {
+                    std::sync::Arc::new(
+                        img.resize(128, 128, image::imageops::FilterType::Lanczos3).to_rgba8(),
+                    )
+                })
+        })
+        .clone()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+pub fn window_app_id() -> Option<String> {
+    cfg!(target_os = "linux").then(|| "agentdesk".to_string())
+}

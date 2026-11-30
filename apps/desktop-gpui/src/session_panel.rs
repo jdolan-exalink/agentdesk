@@ -83,7 +83,14 @@ fn screen_bottom() -> i32 {
         .unwrap_or(720)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+fn screen_bottom() -> i32 {
+    agentdesk_capture::win::monitor_desktop_rect(0)
+        .map(|(_, y, _, h)| y + h)
+        .unwrap_or(720)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn screen_bottom() -> i32 {
     720
 }
@@ -132,7 +139,14 @@ fn work_area_rect() -> (i32, i32, i32, i32) {
     (x, y + 30, x + w, y + h - 4)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+/// Linux: el monitor principal (antes era un 1280×720 fijo y el panel quedaba en cualquier lado).
+#[cfg(target_os = "linux")]
+fn work_area_rect() -> (i32, i32, i32, i32) {
+    let (x, y, w, h) = agentdesk_capture::win::monitor_desktop_rect(0).unwrap_or((0, 0, 1280, 720));
+    (x, y, x + w, y + h)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn work_area_rect() -> (i32, i32, i32, i32) {
     (0, 0, 1280, 720)
 }
@@ -158,7 +172,19 @@ fn extract_hwnd(window: &mut Window) -> Option<isize> {
     Some(h.ns_view.as_ptr() as isize)
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+/// Linux (X11): el id de la ventana, para moverla, achicarla y darle el teclado.
+#[cfg(target_os = "linux")]
+fn extract_hwnd(window: &mut Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Xcb(h) => Some(h.window.get() as isize),
+        RawWindowHandle::Xlib(h) => Some(h.window as isize),
+        _ => None,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn extract_hwnd(_window: &mut Window) -> Option<isize> {
     None
 }
@@ -212,8 +238,46 @@ fn dock_hwnd_bottom_right(hwnd_val: Option<isize>, w: i32, h: i32, _flush_edge: 
     );
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+/// Linux (X11): igual que en Windows, en px físicos. Antes no hacía nada y el panel no se
+/// achicaba al plegarlo.
+#[cfg(target_os = "linux")]
+fn dock_hwnd_bottom_right(hwnd_val: Option<isize>, w: i32, h: i32, _flush_edge: bool, scale: f32) {
+    let Some(xid) = hwnd_val else {
+        return;
+    };
+    let scale = if scale > 0.5 { scale } else { 1.0 };
+    let (w, h) = ((w as f32 * scale).round() as i32, (h as f32 * scale).round() as i32);
+    let (_, _, right, _) = work_area_rect();
+    let (bottom, gap) = dock_bottom(scale);
+    let x = (right - w).max(0);
+    let y = (bottom - h - gap).max(0);
+    agentdesk_capture::win::x11_move_resize_window(xid as u32, x, y, w, h);
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn dock_hwnd_bottom_right(_hwnd: Option<isize>, _w: i32, _h: i32, _flush_edge: bool, _scale: f32) {}
+
+/// Mac y Linux: el panel es una ventana flotante que no toma el teclado sola (en Mac un
+/// panel que no activa la app; en X11 una ventana sin gestor). Al tocar el chat se le da el
+/// foco a mano; si no, no se podía escribir.
+fn take_keyboard_focus(hwnd: Option<isize>, window: &mut Window) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = hwnd;
+        window.activate_window();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(xid) = hwnd {
+            agentdesk_capture::win::x11_focus_window(xid as u32);
+        }
+        window.activate_window();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (hwnd, window);
+    }
+}
 
 #[derive(Clone)]
 struct ChatBubble {
@@ -761,10 +825,12 @@ impl Render for FloatingSessionPanel {
                                 .child(chat_badge.to_string()),
                         )
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         this.chat_open = !this.chat_open;
                         if this.chat_open {
                             this.unread = 0;
+                            take_keyboard_focus(this.hwnd, window);
+                            this.chat_input.update(cx, |st, cx| st.focus(window, cx));
                         }
                         this.sync_window_size(cx);
                         cx.notify();
@@ -934,7 +1000,19 @@ impl Render for FloatingSessionPanel {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(Input::new(&self.chat_input).flex_1())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        take_keyboard_focus(this.hwnd, window);
+                                        this.chat_input.update(cx, |st, cx| st.focus(window, cx));
+                                    }),
+                                )
+                                .child(Input::new(&self.chat_input)),
+                        )
                         .child(
                             div()
                                 .id("panel-send-chat")

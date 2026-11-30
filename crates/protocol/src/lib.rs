@@ -400,6 +400,11 @@ pub enum ServerToAgentMessage {
         allow_files: bool,
         relay_path: String,
         host_relay_token: String,
+        /// El técnico pidió que la persona frente al equipo acepte antes de entrar (además
+        /// de la contraseña). Un host que no sabe preguntar no lo anuncia en `Capabilities`
+        /// y el servidor no le manda estas sesiones.
+        #[serde(default)]
+        require_consent: bool,
     },
     TerminateSession {
         session_id: Uuid,
@@ -494,6 +499,13 @@ pub enum AgentToServerMessage {
         policy: String,
         #[serde(default)]
         signers: Vec<String>,
+    },
+    /// Lo que sabe hacer este host, al conectarse (0.2.12+). Hoy: "consent" = muestra al
+    /// usuario local el pedido de conexión y espera que acepte (`require_consent`).
+    /// Los servidores viejos ignoran mensajes desconocidos.
+    Capabilities {
+        #[serde(default)]
+        features: Vec<String>,
     },
     /// Connection-quality telemetry (host and viewer lines from this app), batched. Older
     /// servers ignore unknown messages.
@@ -627,6 +639,10 @@ pub struct QuickRegisterRequest {
     pub client_kind: Option<String>,
 }
 
+/// Capacidad que un host anuncia en `AgentToServerMessage::Capabilities` cuando puede
+/// pedirle al usuario local que acepte una conexión.
+pub const CAP_CONSENT: &str = "consent";
+
 /// Message a host signs to prove it owns `ed25519_pubkey` when it calls `/clients/register`.
 pub fn register_proof_message(ed25519_pubkey: &str, signed_at_ms: i64) -> String {
     format!("agentdesk-register-v1:{ed25519_pubkey}:{signed_at_ms}")
@@ -663,6 +679,9 @@ pub struct DirectConnectRequest {
     pub caller_name: Option<String>,
     pub allow_control: bool,
     pub allow_clipboard: bool,
+    /// Además de la contraseña, la persona frente al equipo tiene que aceptar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_consent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -844,6 +863,9 @@ pub struct CreateSessionRequest {
     /// Token de reconexión de 1 hora emitido tras ingresar la contraseña.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect_token: Option<String>,
+    /// Además de la contraseña, la persona frente al equipo tiene que aceptar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_consent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -925,6 +947,12 @@ pub struct RunCommandRequest {
     pub command: String,
     #[serde(default = "default_cmd_timeout")]
     pub timeout_secs: u64,
+    /// Contraseña del equipo para abrir la terminal (0.2.13+). La respuesta trae un
+    /// `terminal_token` para los comandos siguientes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_token: Option<String>,
 }
 
 fn default_cmd_timeout() -> u64 {
@@ -942,6 +970,9 @@ pub struct RmmCommandDto {
     pub stderr: String,
     pub duration_ms: i64,
     pub created_at: DateTime<Utc>,
+    /// Token de la terminal abierta con la contraseña (30 min desde el último comando).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_token: Option<String>,
 }
 
 fn default_reasoning_effort() -> String {
@@ -1053,6 +1084,11 @@ pub struct AiExecuteActionRequest {
     pub shell: String,
     pub command: String,
     pub rationale: String,
+    /// Igual que la terminal: contraseña del equipo o token de terminal abierta (0.2.13+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1781,4 +1817,49 @@ pub struct DailyBriefDto {
     /// Párrafo de la IA (vacío si no hay IA configurada).
     #[serde(default)]
     pub ai_summary: String,
+}
+
+#[cfg(test)]
+mod consent_tests {
+    use super::*;
+
+    #[test]
+    fn incoming_session_without_consent_field_defaults_to_false() {
+        // Lo que manda un servidor anterior a 0.2.12.
+        let json = r#"{"type":"incoming_session","session_id":"00000000-0000-0000-0000-000000000001",
+            "technician_name":"T","allow_control":true,"allow_clipboard":true,"allow_files":false,
+            "relay_path":"/ws/relay/x","host_relay_token":"tok"}"#;
+        match serde_json::from_str::<ServerToAgentMessage>(json).unwrap() {
+            ServerToAgentMessage::IncomingSession { require_consent, .. } => assert!(!require_consent),
+            _ => panic!("tipo equivocado"),
+        }
+    }
+
+    #[test]
+    fn consent_flag_roundtrips_and_is_omitted_when_false() {
+        let mut req = DirectConnectRequest {
+            connection_id: "123456789".into(),
+            password: "x".into(),
+            reconnect_token: None,
+            caller_name: None,
+            allow_control: true,
+            allow_clipboard: true,
+            require_consent: false,
+        };
+        let plain = serde_json::to_string(&req).unwrap();
+        assert!(!plain.contains("require_consent"), "un servidor viejo no tiene por qué verlo");
+        req.require_consent = true;
+        let back: DirectConnectRequest = serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert!(back.require_consent);
+
+        let caps = serde_json::to_string(&AgentToServerMessage::Capabilities {
+            features: vec![CAP_CONSENT.into()],
+        })
+        .unwrap();
+        assert!(caps.contains(r#""type":"capabilities""#));
+        match serde_json::from_str::<AgentToServerMessage>(&caps).unwrap() {
+            AgentToServerMessage::Capabilities { features } => assert_eq!(features, vec!["consent".to_string()]),
+            _ => panic!("tipo equivocado"),
+        }
+    }
 }

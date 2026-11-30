@@ -3392,7 +3392,7 @@ impl Client {
             .devices
             .iter()
             .find(|d| d.id == did)
-            .is_some_and(|d| crate::is_linux_os(&d.os_name, &d.kind));
+            .is_some_and(|d| crate::uses_bash_shell(&d.os_name, &d.kind));
         let shell_label = if target_linux {
             "bash"
         } else if self.rmm_shell == "bash" {
@@ -3400,9 +3400,11 @@ impl Client {
         } else {
             self.rmm_shell.as_str()
         };
+        let unlock = self.render_term_unlock(did, p, cx);
         // Terminal Remota
         root.child(
             workspace_panel("Terminal Remota Auditable", p)
+                .children(unlock)
                 .child(
                     div()
                         .flex()

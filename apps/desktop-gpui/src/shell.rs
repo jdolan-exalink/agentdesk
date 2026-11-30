@@ -2658,7 +2658,7 @@ impl Client {
                 }
             }
             "terminal" => {
-                let target_linux = crate::is_linux_os(&d.os_name, &d.kind);
+                let target_linux = crate::uses_bash_shell(&d.os_name, &d.kind);
                 let active_shell = if target_linux {
                     "bash"
                 } else if self.rmm_shell == "bash" {
@@ -2703,6 +2703,7 @@ impl Client {
                                     .on_click(cx.listener(move |this, _, _, cx| this.open_terminal_popup(did, cx))),
                             ),
                     )
+                    .children(self.render_term_unlock(did, p, cx))
                     .child(
                         div()
                             .flex()

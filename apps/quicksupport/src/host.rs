@@ -285,6 +285,10 @@ pub fn start_embedded_host(
             // Política de tareas automáticas (0.2.0+).
             let task_dir: Option<std::path::PathBuf> = None::<std::path::PathBuf>;
             let _ = ctrl_tx.send(agentdesk_rmm::tasks::policy_report(task_dir.as_deref()));
+            // QuickSupport siempre le pregunta al usuario local antes de dejar entrar a nadie.
+            let _ = ctrl_tx.send(AgentToServerMessage::Capabilities {
+                features: vec![agentdesk_protocol::CAP_CONSENT.to_string()],
+            });
 
             let writer = tokio::spawn(async move {
                 while let Some(msg) = ctrl_rx.recv().await {

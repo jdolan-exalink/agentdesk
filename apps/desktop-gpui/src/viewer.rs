@@ -41,11 +41,14 @@ pub enum ReconnectTarget {
         hostname: String,
         reconnect_token: Option<String>,
         allow_control: bool,
+        /// Se conectó pidiendo confirmación: al reconectar se vuelve a pedir.
+        consent: bool,
     },
     Managed {
         device_id: Uuid,
         label: String,
         allow_control: bool,
+        consent: bool,
     },
 }
 
@@ -3340,6 +3343,8 @@ impl RemoteSession {
         let title = format!("Archivos · {label} — AgentDesk");
         let handle = cx.open_window(
             WindowOptions {
+                icon: crate::ui::window_icon(),
+                app_id: crate::ui::window_app_id(),
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: point(px(160.), px(110.)),
                     size: size(px(1180.), px(720.)),

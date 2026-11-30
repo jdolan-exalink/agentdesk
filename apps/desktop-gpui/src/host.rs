@@ -149,6 +149,74 @@ pub enum HostEvent {
     /// macOS: alguien se conectó pero faltan Grabación de pantalla o Accesibilidad. La UI trae
     /// la ventana al frente con la guía de permisos para la persona frente al Mac.
     MacPermissionsNeeded,
+    /// Alguien entró con la contraseña y pidió confirmación: la UI le pregunta a la persona
+    /// frente al equipo y contesta con [`answer_consent`].
+    ConsentRequested(ConsentRequest),
+    /// El pedido se contestó o venció: la UI cierra su ventana de confirmación.
+    ConsentClosed(Uuid),
+}
+
+/// Pedido de conexión que espera que la persona frente al equipo acepte o rechace.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConsentRequest {
+    pub session_id: Uuid,
+    pub caller_name: String,
+    pub allow_control: bool,
+}
+
+/// Sin respuesta en este tiempo, la conexión se rechaza.
+pub const CONSENT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// El pedido vigente (como mucho uno: el host atiende las sesiones de a una). Vive en el
+/// proceso del host, así que lo contesta la UI del mismo proceso o, con el servicio
+/// instalado, la UI del usuario a través del pipe/socket del servicio.
+static PENDING_CONSENT: Mutex<Option<(ConsentRequest, tokio::sync::oneshot::Sender<bool>)>> = Mutex::new(None);
+
+/// El pedido de confirmación que está esperando respuesta, si hay uno.
+pub fn pending_consent() -> Option<ConsentRequest> {
+    PENDING_CONSENT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|(r, _)| r.clone())
+}
+
+/// Contesta el pedido de `session_id`. `false` si ya no estaba pendiente (venció o es de
+/// otra sesión).
+pub fn answer_consent(session_id: Uuid, accept: bool) -> bool {
+    let mut g = PENDING_CONSENT.lock().unwrap_or_else(|e| e.into_inner());
+    if g.as_ref().is_some_and(|(r, _)| r.session_id == session_id) {
+        if let Some((_, reply)) = g.take() {
+            return reply.send(accept).is_ok();
+        }
+    }
+    false
+}
+
+/// Le pregunta a la persona frente al equipo si acepta la conexión y espera hasta
+/// [`CONSENT_TIMEOUT`]. Rechaza si nadie contesta o si el host se detiene.
+pub(crate) async fn ask_local_consent(
+    req: ConsentRequest,
+    tx: &Sender<HostEvent>,
+    stop_rx: &mut watch::Receiver<bool>,
+    timeout: Duration,
+) -> bool {
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<bool>();
+    let sid = req.session_id;
+    *PENDING_CONSENT.lock().unwrap_or_else(|e| e.into_inner()) = Some((req.clone(), reply_tx));
+    let _ = tx.send(HostEvent::ConsentRequested(req));
+    let accepted = tokio::select! {
+        r = tokio::time::timeout(timeout, reply_rx) => matches!(r, Ok(Ok(true))),
+        _ = stop_rx.changed() => false,
+    };
+    {
+        let mut g = PENDING_CONSENT.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_ref().is_some_and(|(r, _)| r.session_id == sid) {
+            *g = None;
+        }
+    }
+    let _ = tx.send(HostEvent::ConsentClosed(sid));
+    accepted
 }
 
 pub fn start_embedded_host(
@@ -291,6 +359,10 @@ pub fn start_embedded_host(
             // Política de tareas automáticas (0.2.0+).
             let task_dir: Option<std::path::PathBuf> = crate::config::DesktopConfig::config_path().parent().map(|p| p.to_path_buf());
             let _ = ctrl_tx.send(agentdesk_rmm::tasks::policy_report(task_dir.as_deref()));
+            // Sabe pedir confirmación al usuario local (sesiones con `require_consent`).
+            let _ = ctrl_tx.send(AgentToServerMessage::Capabilities {
+                features: vec![agentdesk_protocol::CAP_CONSENT.to_string()],
+            });
 
             let writer = tokio::spawn(async move {
                 while let Some(msg) = ctrl_rx.recv().await {
@@ -352,8 +424,28 @@ pub fn start_embedded_host(
                                 allow_control,
                                 relay_path,
                                 host_relay_token,
+                                require_consent,
                                 ..
                             } => {
+                                if require_consent {
+                                    let req = ConsentRequest {
+                                        session_id,
+                                        caller_name: technician_name.clone(),
+                                        allow_control,
+                                    };
+                                    let accepted = ask_local_consent(req, &tx, &mut stop_rx, CONSENT_TIMEOUT).await;
+                                    if !accepted {
+                                        let _ = ctrl_tx.send(AgentToServerMessage::SessionConsentResult {
+                                            session_id,
+                                            accepted: false,
+                                            reason: Some("rechazada por el usuario del equipo".into()),
+                                        });
+                                        let _ = tx.send(HostEvent::Status(format!("Conexión de {technician_name} rechazada")));
+                                        // La contraseña de un solo uso ya se gastó en este intento.
+                                        rotate_access_password(&http, &server, reg.device_id, &reg.device_token, &tx).await;
+                                        continue;
+                                    }
+                                }
                                 let _ = ctrl_tx.send(AgentToServerMessage::SessionConsentResult {
                                     session_id,
                                     accepted: true,
@@ -1338,6 +1430,53 @@ mod session_e2e_probe {
             let res = tokio::time::timeout(Duration::from_secs(45), host).await;
             println!("host session ended after {:.1} s: {:?}", started.elapsed().as_secs_f32(), res.is_ok());
             assert!(res.is_ok(), "host session still running after 45 s with a silent viewer");
+        });
+    }
+}
+
+#[cfg(test)]
+mod consent_tests {
+    use super::*;
+
+    fn req(n: u128) -> ConsentRequest {
+        ConsentRequest { session_id: Uuid::from_u128(n), caller_name: "Técnico".into(), allow_control: true }
+    }
+
+    // Los tres casos en un solo test: el pedido pendiente es global al proceso.
+    #[test]
+    fn local_consent_accept_reject_and_timeout() {
+        runtime().block_on(async {
+            let (tx, rx) = std::sync::mpsc::channel::<HostEvent>();
+            let (_stop_tx, mut stop_rx) = watch::channel(false);
+
+            // Acepta: la UI ve el pedido y contesta que sí.
+            let ask = ask_local_consent(req(1), &tx, &mut stop_rx, Duration::from_secs(5));
+            let answer = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert_eq!(pending_consent(), Some(req(1)));
+                assert!(!answer_consent(Uuid::from_u128(99), true), "otra sesión no contesta este pedido");
+                assert!(answer_consent(Uuid::from_u128(1), true));
+            };
+            let (accepted, _) = tokio::join!(ask, answer);
+            assert!(accepted);
+            assert!(pending_consent().is_none());
+            assert!(matches!(rx.try_recv(), Ok(HostEvent::ConsentRequested(r)) if r == req(1)));
+            assert!(matches!(rx.try_recv(), Ok(HostEvent::ConsentClosed(id)) if id == Uuid::from_u128(1)));
+
+            // Rechaza.
+            let ask = ask_local_consent(req(2), &tx, &mut stop_rx, Duration::from_secs(5));
+            let answer = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                assert!(answer_consent(Uuid::from_u128(2), false));
+            };
+            let (accepted, _) = tokio::join!(ask, answer);
+            assert!(!accepted);
+
+            // Nadie contesta: se rechaza solo y el pedido deja de estar pendiente.
+            let accepted = ask_local_consent(req(3), &tx, &mut stop_rx, Duration::from_millis(100)).await;
+            assert!(!accepted);
+            assert!(pending_consent().is_none());
+            assert!(!answer_consent(Uuid::from_u128(3), true), "un pedido vencido no se puede aceptar");
         });
     }
 }

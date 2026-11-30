@@ -1405,6 +1405,8 @@ fn main() {
 
         open_window(
             WindowOptions {
+                icon: qs_window_icon(),
+                app_id: cfg!(target_os = "linux").then(|| "agentdesk-quicksupport".to_string()),
                 window_bounds: Some(init_bounds),
                 titlebar: Some(TitlebarOptions {
                     title: Some("AgentDesk QuickSupport".into()),
@@ -1431,4 +1433,18 @@ fn main() {
         )
         .expect("no se pudo abrir AgentDesk QuickSupport");
     });
+}
+
+/// Linux: icono de la ventana (si no, el gestor muestra el icono genérico de X).
+fn qs_window_icon() -> Option<Arc<image::RgbaImage>> {
+    #[cfg(target_os = "linux")]
+    {
+        image::load_from_memory(include_bytes!("../../../logos/agentdesk-icono.png"))
+            .ok()
+            .map(|img| Arc::new(img.resize(128, 128, image::imageops::FilterType::Lanczos3).to_rgba8()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }

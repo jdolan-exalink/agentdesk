@@ -1171,6 +1171,7 @@ impl AgentDeskApp {
                     caller_name,
                     allow_control,
                     allow_clipboard: true,
+                    require_consent: false,
                 })
                 .send()
                 .await;
@@ -1692,6 +1693,7 @@ impl AgentDeskApp {
                     allow_files: false,
                     device_password: None,
                     reconnect_token: None,
+                    require_consent: false,
                 })
                 .send()
                 .await;
