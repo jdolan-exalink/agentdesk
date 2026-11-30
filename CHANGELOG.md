@@ -4,6 +4,12 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.3.1 — 2026-11-30
+- Estreno del canal beta: la 0.3.1 sale a la vez como estable y como 0.3.1-beta.1, con el mismo código.
+- Ajustes › Versiones muestra siempre la versión instalada en este equipo y su canal, y con sesión, la estable y la beta publicadas por plataforma y qué versiones tienen los equipos.
+- Las betas se llaman X.Y.Z-beta.N. Al tildar «Recibir versiones beta» el equipo instala la beta de su versión; al destildarlo vuelve a la estable.
+- Si una versión vuelve atrás sola en algún equipo, el panel de Versiones lo muestra.
+
 ## 0.3.0 — 2026-11-30
 - Seguridad: el cliente verifica la identidad del equipo remoto en cada conexión cifrada y corta si no coincide con la que conoce (protege contra un servidor o relay en el medio).
 - Inicio de sesión con la cuenta de la empresa (Entra ID, Google, LDAP/AD) y MFA obligatorio cuando el administrador lo activa.

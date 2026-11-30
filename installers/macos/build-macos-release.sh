@@ -12,6 +12,8 @@ if [ -z "$VERSION" ]; then
     echo "ERROR: Could not read workspace version from Cargo.toml" >&2
     exit 1
 fi
+# Las betas se llaman X.Y.Z-beta.N; el Info.plist y el .pkg de macOS solo aceptan números.
+VERSION_CORE="${VERSION%%-*}"
 
 ARCH="$(uname -m)"
 if [ "$ARCH" = "arm64" ]; then
@@ -113,7 +115,7 @@ assemble_app() {
     chmod 755 "$app_dir/Contents/MacOS/$exe_name"
     cp "$ICNS_PATH" "$app_dir/Contents/Resources/AgentDesk.icns"
     printf 'APPL????' > "$app_dir/Contents/PkgInfo"
-    sed "s/__VERSION__/${VERSION}/g" "$plist_in" > "$app_dir/Contents/Info.plist"
+    sed "s/__VERSION__/${VERSION_CORE}/g" "$plist_in" > "$app_dir/Contents/Info.plist"
 
     local bundle_id
     bundle_id="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app_dir/Contents/Info.plist")"
@@ -185,7 +187,7 @@ if [ -n "${INSTALLER_SIGN_IDENTITY:-}" ]; then
         --root "$PKG_ROOT" \
         --scripts "$PKG_SCRIPTS" \
         --identifier "com.exalink.agentdesk" \
-        --version "$VERSION" \
+        --version "$VERSION_CORE" \
         --install-location "/" \
         --sign "$INSTALLER_SIGN_IDENTITY" \
         "$DIST_DIR/$DESKTOP_PKG"
@@ -194,7 +196,7 @@ else
         --root "$PKG_ROOT" \
         --scripts "$PKG_SCRIPTS" \
         --identifier "com.exalink.agentdesk" \
-        --version "$VERSION" \
+        --version "$VERSION_CORE" \
         --install-location "/" \
         "$DIST_DIR/$DESKTOP_PKG"
 fi

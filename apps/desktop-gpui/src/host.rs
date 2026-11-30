@@ -336,6 +336,7 @@ pub fn start_embedded_host(
             };
 
             crate::updater::set_device_id(reg.device_id);
+            crate::updater::report_rollback(&server, reg.device_id);
             let _ = tx.send(HostEvent::Registered {
                 device_id: reg.device_id,
                 connection_id: reg.connection_id.clone(),

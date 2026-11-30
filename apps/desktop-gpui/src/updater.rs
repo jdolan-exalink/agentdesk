@@ -204,6 +204,13 @@ fn fetch_update_with(base: &str, pubkey: &str, current: &str) -> Result<Option<U
     if !r.status().is_success() {
         return Err(format!("HTTP {}", r.status()));
     }
+    // El servidor dice qué canal sirvió (por el tilde, el equipo o su carpeta).
+    let served_beta = r
+        .headers()
+        .get("x-agentdesk-channel")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.eq_ignore_ascii_case("beta"))
+        .unwrap_or(false);
     let manifest: SignedUpdateManifest = r.json().map_err(|e| format!("manifiesto ilegible: {e}"))?;
     let info = manifest
         .verify(pubkey)
@@ -211,7 +218,7 @@ fn fetch_update_with(base: &str, pubkey: &str, current: &str) -> Result<Option<U
     if info.product != PRODUCT || info.size_bytes == 0 || info.size_bytes > MAX_SIZE {
         return Err("manifiesto rechazado: producto o tamaño inválido".into());
     }
-    Ok(is_newer(&info.version, current).then_some(info))
+    Ok(agentdesk_identity::release::should_install(&info.version, current, served_beta).then_some(info))
 }
 
 fn dir_writable(dir: &Path) -> bool {
@@ -244,7 +251,8 @@ fn old_exe_path(exe: &Path) -> PathBuf {
 pub fn download_verified(base: &str, info: &UpdateInfo, progress: &AtomicU64) -> Result<PathBuf, String> {
     let exe = install_target()?;
     let exe_dir = exe.parent().map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
-    let dir = if dir_writable(&exe_dir) { exe_dir } else { std::env::temp_dir() };
+    // En Mac el dmg no va adentro del .app (se copiaría con la versión vieja).
+    let dir = if cfg!(not(target_os = "macos")) && dir_writable(&exe_dir) { exe_dir } else { std::env::temp_dir() };
     download_verified_to(&dir, base, info, progress)
 }
 
@@ -332,7 +340,17 @@ pub fn install_and_relaunch(new_exe: &Path) -> Result<(), InstallError> {
             .and_then(|n| n.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        if lower.ends_with(".dmg") || lower.ends_with(".pkg") {
+        if lower.ends_with(".dmg") {
+            match install_mac_dmg(new_exe) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    agentdesk_protocol::telemetry::tlog("updater", format!("instalación automática en Mac: {e}; se abre el dmg"));
+                    let _ = std::process::Command::new("open").arg(new_exe).spawn();
+                    return Err(InstallError::NoPermission);
+                }
+            }
+        }
+        if lower.ends_with(".pkg") {
             let _ = std::process::Command::new("open").arg(new_exe).spawn();
             return Err(InstallError::NoPermission);
         }
@@ -356,6 +374,79 @@ pub fn install_and_relaunch(new_exe: &Path) -> Result<(), InstallError> {
         let _ = std::fs::remove_file(&exe);
         let _ = std::fs::rename(&old, &exe);
         return Err(InstallError::Other(format!("no pude iniciar la versión nueva: {e}")));
+    }
+    Ok(())
+}
+
+/// Mac: monta el dmg (verificado), copia la app nueva al lado de la instalada, cambia una por
+/// otra y la abre. La app vieja queda como `AgentDesk.app.old` hasta la próxima
+/// actualización. Si la carpeta no se puede escribir (usuario sin permisos de administrador),
+/// devuelve error y se abre el dmg como antes.
+#[cfg(target_os = "macos")]
+fn install_mac_dmg(dmg: &Path) -> Result<(), String> {
+    use std::process::Command;
+    let exe = current_exe()?;
+    let app = exe
+        .ancestors()
+        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("app"))
+        .ok_or("la app no corre desde un .app")?
+        .to_path_buf();
+    let parent = app.parent().ok_or("sin carpeta de la app")?.to_path_buf();
+    if !dir_writable(&parent) {
+        return Err(format!("sin permiso de escritura en {}", parent.display()));
+    }
+    let name = app.file_name().ok_or("nombre de la app")?.to_os_string();
+    let mnt = std::env::temp_dir().join(format!("agentdesk-update-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&mnt);
+    let st = Command::new("hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"])
+        .arg(&mnt)
+        .arg(dmg)
+        .status()
+        .map_err(|e| format!("hdiutil: {e}"))?;
+    if !st.success() {
+        return Err("no se pudo montar el dmg".into());
+    }
+    let detach = |m: &Path| {
+        let _ = Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(m).status();
+    };
+    let src = {
+        let same = mnt.join(&name);
+        if same.is_dir() {
+            Some(same)
+        } else {
+            std::fs::read_dir(&mnt)
+                .ok()
+                .and_then(|rd| rd.flatten().map(|e| e.path()).find(|p| p.extension().and_then(|e| e.to_str()) == Some("app")))
+        }
+    };
+    let Some(src) = src else {
+        detach(&mnt);
+        return Err("el dmg no trae la app".into());
+    };
+    let staging = parent.join(format!("{}.new", name.to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&staging);
+    let copied = Command::new("ditto").arg(&src).arg(&staging).status().map(|s| s.success()).unwrap_or(false);
+    detach(&mnt);
+    let _ = std::fs::remove_dir(&mnt);
+    if !copied {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err("no se pudo copiar la app nueva".into());
+    }
+    let old = parent.join(format!("{}.old", name.to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&old);
+    std::fs::rename(&app, &old).map_err(|e| format!("apartar la app vieja: {e}"))?;
+    if let Err(e) = std::fs::rename(&staging, &app) {
+        let _ = std::fs::rename(&old, &app);
+        return Err(format!("poner la app nueva: {e}"));
+    }
+    let _ = std::fs::remove_file(dmg);
+    let pid = std::process::id().to_string();
+    if let Err(e) = Command::new("open").arg("-n").arg(&app).args(["--args", "--after-update", &pid]).spawn() {
+        // Volver atrás: que el usuario no quede sin cliente.
+        let _ = std::fs::remove_dir_all(&app);
+        let _ = std::fs::rename(&old, &app);
+        return Err(format!("no pude abrir la versión nueva: {e}"));
     }
     Ok(())
 }
@@ -424,6 +515,36 @@ fn read_pending(exe: &Path) -> Option<PendingUpdate> {
 fn skipped_version() -> Option<String> {
     let exe = install_target().ok()?;
     std::fs::read_to_string(skip_path(&exe)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Si este equipo volvió solo a la versión anterior, se lo cuenta al servidor (una vez por
+/// versión fallida) para que el panel de Versiones lo muestre antes de promover una beta.
+pub fn report_rollback(base: &str, device: uuid::Uuid) {
+    let Some(bad) = skipped_version() else { return };
+    let Ok(exe) = install_target() else { return };
+    let sent = PathBuf::from(format!("{}.skip-reported", exe.display()));
+    if std::fs::read_to_string(&sent).map(|s| s.trim() == bad).unwrap_or(false) {
+        return;
+    }
+    let url = format!("{}/api/v1/updates/rollback", base.trim_end_matches('/'));
+    let body = serde_json::json!({
+        "device_id": device,
+        "product": PRODUCT,
+        "bad_version": bad,
+        "restored_version": CURRENT_VERSION,
+    });
+    std::thread::spawn(move || {
+        let ok = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .ok()
+            .and_then(|c| c.post(&url).json(&body).send().ok())
+            .map(|r| r.status().is_success())
+            .unwrap_or(false);
+        if ok {
+            let _ = std::fs::write(&sent, body["bad_version"].as_str().unwrap_or_default());
+        }
+    });
 }
 
 /// La versión en uso funciona: borra la anterior y la marca de prueba.
@@ -1075,47 +1196,53 @@ impl Client {
         .detach();
     }
 
-    /// Panel «Versiones» en Ajustes: canal de este equipo y, para administradores, estable/beta.
+    /// Panel «Versiones» en Ajustes: siempre muestra la versión instalada en este equipo y su
+    /// canal; con sesión, además la estable y la beta publicadas por plataforma, qué versiones
+    /// tienen instaladas los equipos y si alguno volvió atrás solo.
     pub fn render_releases_panel(&mut self, cx: &mut Context<Self>) -> Option<Div> {
-        self.auth.as_ref()?;
-        if self.updater.releases.is_none() {
+        let logged = self.auth.is_some();
+        if logged && self.updater.releases.is_none() {
             self.load_releases(cx);
         }
         let p = self.palette();
         let rel = self.updater.releases.clone().unwrap_or_default();
-        if rel.get("hidden").is_some() {
-            return None;
-        }
         let mut panel = crate::workspace_panel("Versiones y canal beta", p);
 
-        if let Some(me) = device_id() {
-            let on = self.device_in_beta(me);
-            panel = panel.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(Icon::new(IconName::FlaskConical).size(px(18.)).text_color(rgb(if on { p.accent } else { p.muted })))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(div().text_sm().font_medium().child("Recibir versiones beta en este equipo"))
-                            .child(div().text_xs().text_color(rgb(p.muted)).child(
-                                "Las versiones nuevas llegan primero a los equipos en beta. Si una no arranca, vuelve sola a la anterior.",
-                            )),
-                    )
-                    .child(
+        let me = device_id();
+        let me_beta = self.cfg.beta_updates || me.map(|d| self.device_in_beta(d)).unwrap_or(false);
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(Icon::new(if me_beta { IconName::FlaskConical } else { IconName::ShieldCheck }).size(px(18.)).text_color(rgb(if me_beta { p.accent } else { p.success })))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_sm().font_medium().child(format!(
+                            "Este equipo: v{CURRENT_VERSION} · canal {}",
+                            if me_beta { "beta" } else { "estable" }
+                        )))
+                        .child(div().text_xs().text_color(rgb(p.muted)).child(
+                            "Las versiones nuevas llegan primero a los equipos en beta. Si una no arranca, vuelve sola a la anterior.",
+                        )),
+                )
+                .when_some(me.filter(|_| logged), |d, me| {
+                    let on = self.device_in_beta(me);
+                    d.child(
                         crate::ui::toggle_chip("rel-me-beta", IconName::FlaskConical, Some(if on { "Beta" } else { "Estable" }), "Cambiar el canal de este equipo", on, p)
                             .on_click(cx.listener(move |this, _, _, cx| this.set_update_channel("devices", me, !on, cx))),
-                    ),
-            );
+                    )
+                }),
+        );
+        if !logged || rel.get("hidden").is_some() {
+            return Some(panel);
         }
 
         let products = rel.get("products").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-        let any_beta = products.iter().any(|x| !x["beta"].is_null());
         let label = |prod: &str| match prod {
             "desktop" => "Windows",
             "desktop-macos-arm64" => "macOS (Apple Silicon)",
@@ -1124,13 +1251,31 @@ impl Client {
             "desktop-linux-arm64" => "Linux ARM64",
             _ => "Otro",
         };
+        let installed = rel.get("installed").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let rollbacks = rel.get("rollbacks").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        panel = panel.child(
+            div()
+                .flex()
+                .gap_3()
+                .text_xs()
+                .text_color(rgb(p.muted))
+                .child(div().w(px(170.)).child("Plataforma"))
+                .child(div().w(px(110.)).child("Estable"))
+                .child(div().w(px(150.)).child("Beta"))
+                .child(div().flex_1().child("Instalado en los equipos")),
+        );
         for (i, x) in products.iter().enumerate() {
             let st = x["stable"]["version"].as_str().unwrap_or("");
             let be = x["beta"]["version"].as_str().unwrap_or("");
-            if st.is_empty() && be.is_empty() {
+            let prod = x["product"].as_str().unwrap_or("").to_string();
+            let mine: Vec<String> = installed
+                .iter()
+                .filter(|r| r["product"].as_str() == Some(prod.as_str()))
+                .map(|r| format!("v{} ×{}", r["version"].as_str().unwrap_or("?"), r["devices"].as_i64().unwrap_or(0)))
+                .collect();
+            if st.is_empty() && be.is_empty() && mine.is_empty() {
                 continue;
             }
-            let prod = x["product"].as_str().unwrap_or("").to_string();
             panel = panel.child(
                 div()
                     .id(("rel-row", i))
@@ -1139,43 +1284,57 @@ impl Client {
                     .gap_3()
                     .text_sm()
                     .child(div().w(px(170.)).text_color(rgb(p.muted)).child(label(&prod)))
-                    .child(div().flex().items_center().gap_1().child(Icon::new(IconName::ShieldCheck).size(px(14.)).text_color(rgb(p.success))).child(
+                    .child(div().w(px(110.)).flex().items_center().gap_1().child(Icon::new(IconName::ShieldCheck).size(px(14.)).text_color(rgb(p.success))).child(
                         if st.is_empty() { "—".to_string() } else { format!("v{st}") },
                     ))
-                    .when(!be.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .text_color(rgb(p.accent))
-                                .child(Icon::new(IconName::FlaskConical).size(px(14.)))
-                                .child(format!("beta v{be}")),
-                        )
-                    }),
+                    .child(div().w(px(150.)).flex().items_center().gap_1().text_color(rgb(if be.is_empty() { p.muted } else { p.accent })).child(Icon::new(IconName::FlaskConical).size(px(14.))).child(
+                        if be.is_empty() { "—".to_string() } else { format!("v{be}") },
+                    ))
+                    .child(div().flex_1().min_w_0().text_xs().text_color(rgb(p.muted)).child(if mine.is_empty() { "—".to_string() } else { mine.join(" · ") })),
+            );
+        }
+        for r in &rollbacks {
+            panel = panel.child(
+                div().flex().items_center().gap_1().text_xs().text_color(rgb(p.danger)).child(Icon::new(IconName::RotateCcw).size(px(14.))).child(format!(
+                    "v{} volvió atrás sola en {} equipo(s)",
+                    r["version"].as_str().unwrap_or("?"),
+                    r["devices"].as_i64().unwrap_or(0)
+                )),
             );
         }
         let nd = rel["beta_devices"].as_array().map(|a| a.len()).unwrap_or(0);
         let ng = rel["beta_groups"].as_array().map(|a| a.len()).unwrap_or(0);
         panel = panel.child(div().text_xs().text_color(rgb(p.muted)).child(format!(
-            "En beta: {nd} equipo(s) y {ng} grupo(s). Se marcan desde Informes (equipo) o con clic derecho en un grupo."
+            "En beta: {nd} equipo(s) y {ng} grupo(s). Se marcan desde Informes (equipo), con clic derecho en un grupo o con el tilde de Configuración."
         )));
 
+        let any_beta = products.iter().any(|x| !x["beta"].is_null());
+        let beta_is_pre = products
+            .iter()
+            .filter_map(|x| x["beta"]["version"].as_str())
+            .any(agentdesk_identity::release::is_prerelease);
         if rel["can_manage"].as_bool() == Some(true) && any_beta {
             panel = panel.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
-                        primary_btn("rel-promote", Some(IconName::Rocket), "Pasar la beta a estable", p)
-                            .on_click(cx.listener(|this, _, _, cx| this.release_action(true, cx))),
-                    )
+                    .when(!beta_is_pre, |d| {
+                        d.child(
+                            primary_btn("rel-promote", Some(IconName::Rocket), "Pasar la beta a estable", p)
+                                .on_click(cx.listener(|this, _, _, cx| this.release_action(true, cx))),
+                        )
+                    })
                     .child(
                         ghost_btn("rel-withdraw", Some(IconName::RotateCcw), "Retirar la beta", p)
                             .on_click(cx.listener(|this, _, _, cx| this.release_action(false, cx))),
                     ),
             );
+            if beta_is_pre {
+                panel = panel.child(div().text_xs().text_color(rgb(p.muted)).child(
+                    "Una beta «-beta.N» pasa a estable publicando la versión sin sufijo, compilada del mismo código.",
+                ));
+            }
         }
         if !self.updater.releases_msg.is_empty() {
             panel = panel.child(div().text_xs().text_color(rgb(p.accent)).child(self.updater.releases_msg.clone()));
