@@ -1969,6 +1969,8 @@ pub fn run_demo(theme: impl Fn(&mut App) + 'static) {
         });
         let opened = cx.open_window(
             WindowOptions {
+                icon: crate::ui::window_icon(),
+                app_id: crate::ui::window_app_id(),
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: point(px(120.), px(80.)),
                     size: size(px(1180.), px(720.)),

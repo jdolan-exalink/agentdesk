@@ -49,6 +49,8 @@ pub fn run() {
         let bounds = Bounds::centered(None, size, cx);
         let _ = open_window(
             WindowOptions {
+                icon: crate::ui::window_icon(),
+                app_id: crate::ui::window_app_id(),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions { title: Some("Instalar AgentDesk".into()), ..Default::default() }),
                 is_resizable: false,

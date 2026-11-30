@@ -877,6 +877,8 @@ pub fn open_copilot_window(
     let title = format!("Copiloto · {label} — AgentDesk");
     let _ = cx.open_window(
         WindowOptions {
+            icon: crate::ui::window_icon(),
+            app_id: crate::ui::window_app_id(),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1000.), px(760.)), cx))),
             titlebar: Some(TitlebarOptions { title: Some(title.clone().into()), ..Default::default() }),
             ..Default::default()
@@ -912,6 +914,8 @@ pub fn run_copilot_demo(linux: bool) {
     gpui_kit::platform::application().with_assets(crate::os_icons::AppAssets).run(move |cx| {
         gpui_kit::init(cx);
         let opts = WindowOptions {
+            icon: crate::ui::window_icon(),
+            app_id: crate::ui::window_app_id(),
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1000.), px(860.)), cx))),
             ..Default::default()
         };
