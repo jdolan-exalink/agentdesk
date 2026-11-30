@@ -85,7 +85,7 @@ mod imp {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::OverlayMouse;
-    use x11rb::connection::Connection;
+    use x11rb::connection::{Connection, RequestConnection};
     use x11rb::protocol::shape::{self, ConnectionExt as _};
     use x11rb::protocol::xproto::{
         ColormapAlloc, ConfigureWindowAux, ConnectionExt as _, CreateGCAux, CreateWindowAux, EventMask,

@@ -10,6 +10,7 @@ viñetas pensando en el técnico que las va a leer, no en el código.
 - macOS: las versiones nuevas se firman siempre con el mismo certificado, así los permisos ya no se pierden en cada actualización.
 - AgentDesk QuickSupport para Mac muestra los mismos pasos de permisos.
 - El técnico ve en la sesión qué permiso falta en el Mac y que la persona del otro lado está recibiendo la guía.
+- Pizarra y puntero del técnico en Mac y Linux: lo que dibuja el técnico (y el puntero para señalar) ahora aparece en la pantalla del equipo, como en Windows. En Linux hace falta sesión X11.
 - Se quitó el circulito azul que aparecía junto al puntero del mouse en la sesión remota.
 - macOS: ya no aparece el aviso «macOS está bloqueando el mouse y el teclado» cuando el control funciona bien.
 - Imagen corregida en pantallas de 1080 píxeles de alto (como 1920×1080): los colores salían corridos unas líneas hacia abajo y dejaban manchas bajo los iconos y el texto.
