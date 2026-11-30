@@ -318,6 +318,7 @@ struct IncomingSession {
 struct PendingRequest {
     caller: String,
     allow_control: bool,
+    recording: bool,
     reply: Option<tokio::sync::oneshot::Sender<bool>>,
 }
 
@@ -522,11 +523,13 @@ impl QuickSupportApp {
                 HostEvent::IncomingRequest {
                     caller_name,
                     allow_control,
+                    recording,
                     reply,
                 } => {
                     self.pending_request = Some(PendingRequest {
                         caller: caller_name,
                         allow_control,
+                        recording,
                         reply: Some(reply),
                     });
                     #[cfg(windows)]
@@ -585,6 +588,11 @@ impl QuickSupportApp {
                 HostEvent::RemoteVoice(on) => {
                     if let Some(ptx) = &self.incoming_panel_tx {
                         let _ = ptx.send(PanelEvent::RemoteVoice(on));
+                    }
+                }
+                HostEvent::Recording(on) => {
+                    if let Some(ptx) = &self.incoming_panel_tx {
+                        let _ = ptx.send(PanelEvent::Recording(on));
                     }
                 }
                 HostEvent::IncomingToast(msg) => {
@@ -673,14 +681,18 @@ impl QuickSupportApp {
                                 .text_xs()
                                 .text_color(rgb(p.muted))
                                 .child(
-                                    Icon::new(if req.allow_control {
+                                    Icon::new(if req.recording {
+                                        IconName::Video
+                                    } else if req.allow_control {
                                         IconName::MousePointer
                                     } else {
                                         IconName::Eye
                                     })
                                     .size(px(14.)),
                                 )
-                                .child(if req.allow_control {
+                                .child(if req.recording {
+                                    "quiere grabar esta sesión (video de tu pantalla)"
+                                } else if req.allow_control {
                                     "quiere ver y controlar este equipo"
                                 } else {
                                     "quiere ver este equipo"

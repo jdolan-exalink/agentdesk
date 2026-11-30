@@ -61,6 +61,7 @@ pub fn run() {
                     HostEvent::IncomingChat { sender, text } => PanelEvent::Chat { sender, text },
                     HostEvent::IncomingToast(t) => PanelEvent::Toast(t),
                     HostEvent::RemoteVoice(on) => PanelEvent::RemoteVoice(on),
+                    HostEvent::Recording(on) => PanelEvent::Recording(on),
                     HostEvent::IncomingEnded => PanelEvent::Close,
                     _ => continue,
                 };

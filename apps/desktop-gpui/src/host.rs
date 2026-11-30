@@ -154,6 +154,8 @@ pub enum HostEvent {
     ConsentRequested(ConsentRequest),
     /// El pedido se contestó o venció: la UI cierra su ventana de confirmación.
     ConsentClosed(Uuid),
+    /// El técnico está grabando la sesión (true) o dejó de hacerlo: el panel lo muestra.
+    Recording(bool),
 }
 
 /// Pedido de conexión que espera que la persona frente al equipo acepte o rechace.
@@ -162,6 +164,9 @@ pub struct ConsentRequest {
     pub session_id: Uuid,
     pub caller_name: String,
     pub allow_control: bool,
+    /// Pedido para grabar una sesión ya abierta (no para entrar).
+    #[serde(default)]
+    pub recording: bool,
 }
 
 /// Sin respuesta en este tiempo, la conexión se rechaza.
@@ -432,6 +437,7 @@ pub fn start_embedded_host(
                                         session_id,
                                         caller_name: technician_name.clone(),
                                         allow_control,
+                                        recording: false,
                                     };
                                     let accepted = ask_local_consent(req, &tx, &mut stop_rx, CONSENT_TIMEOUT).await;
                                     if !accepted {
@@ -708,6 +714,10 @@ fn run_local_diagnostic(
     }
 }
 
+fn session_action(action: &str) -> DataPacket {
+    DataPacket::Control(ControlMessage::SessionAction { action: action.into(), target_user: None, delay_secs: None })
+}
+
 struct PendingHostUpload {
     filename: String,
     expected_sha256: String,
@@ -811,6 +821,9 @@ pub(crate) async fn run_incoming_host_session(
     // Explorador de archivos v2: solo se activa si el visor saluda con "fs2".
     let (mut fs, mut fs_out, mut fs_ev) =
         agentdesk_transport::fs::FsEngine::new(agentdesk_transport::fs::FsRole::Host { allow: allow_control });
+    // Grabación: solo con el sí de la persona frente al equipo, que puede retirarlo.
+    let mut recording = false;
+    let mut rec_consent: Option<tokio::sync::oneshot::Receiver<bool>> = None;
 
     loop {
         tokio::select! {
@@ -856,6 +869,14 @@ pub(crate) async fn run_incoming_host_session(
                             remote_pointer.hide();
                         }
                     }
+                    PanelCommand::StopRecording => {
+                        if recording {
+                            recording = false;
+                            let _ = tunnel.send_packet(&session_action(agentdesk_protocol::RECORD_REVOKE_ACTION)).await;
+                            let _ = host_ev_tx.send(HostEvent::Recording(false));
+                            agentdesk_protocol::telemetry::tlog("host", "recording permission revoked by the local user");
+                        }
+                    }
                     PanelCommand::PauseControl(paused) => {
                         control_paused = paused;
                         let _ = tunnel.send_packet(&notice(if paused {
@@ -886,6 +907,21 @@ pub(crate) async fn run_incoming_host_session(
                             let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::ClipboardText { text: txt })).await;
                         }
                     }
+                }
+            }
+            rec_res = async {
+                match rec_consent.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                rec_consent = None;
+                recording = matches!(rec_res, Ok(true));
+                let action = if recording { agentdesk_protocol::RECORD_ALLOW_ACTION } else { agentdesk_protocol::RECORD_DENY_ACTION };
+                let _ = tunnel.send_packet(&session_action(action)).await;
+                agentdesk_protocol::telemetry::tlog("host", format!("recording request answered: {}", if recording { "allowed" } else { "denied" }));
+                if recording {
+                    let _ = host_ev_tx.send(HostEvent::Recording(true));
                 }
             }
             p2p_res = async {
@@ -1100,6 +1136,32 @@ pub(crate) async fn run_incoming_host_session(
                     }
                     Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == "voice_on" || action == "voice_off" => {
                         let _ = host_ev_tx.send(HostEvent::RemoteVoice(action == "voice_on"));
+                    }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::RECORD_REQUEST_ACTION => {
+                        if recording {
+                            let _ = tunnel.send_packet(&session_action(agentdesk_protocol::RECORD_ALLOW_ACTION)).await;
+                        } else if rec_consent.is_none() {
+                            // La pregunta corre aparte: el bucle sigue con video y entrada.
+                            let (otx, orx) = tokio::sync::oneshot::channel();
+                            rec_consent = Some(orx);
+                            let (ev, mut st) = (host_ev_tx.clone(), stop_rx.clone());
+                            let req = ConsentRequest {
+                                session_id: Uuid::new_v4(),
+                                caller_name: "El técnico".into(),
+                                allow_control,
+                                recording: true,
+                            };
+                            tokio::spawn(async move {
+                                let ok = ask_local_consent(req, &ev, &mut st, CONSENT_TIMEOUT).await;
+                                let _ = otx.send(ok);
+                            });
+                        }
+                    }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::RECORD_STOP_ACTION => {
+                        if recording {
+                            recording = false;
+                            let _ = host_ev_tx.send(HostEvent::Recording(false));
+                        }
                     }
                     Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::AUDIO_OPUS_ACTION => {
                         audio_codec.set_opus(true);
@@ -1450,7 +1512,7 @@ mod consent_tests {
     use super::*;
 
     fn req(n: u128) -> ConsentRequest {
-        ConsentRequest { session_id: Uuid::from_u128(n), caller_name: "Técnico".into(), allow_control: true }
+        ConsentRequest { session_id: Uuid::from_u128(n), caller_name: "Técnico".into(), allow_control: true, recording: false }
     }
 
     // Los tres casos en un solo test: el pedido pendiente es global al proceso.

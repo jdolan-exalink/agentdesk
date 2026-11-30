@@ -1257,6 +1257,14 @@ async fn run_host_session(
                             });
                         }
                     }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::RECORD_REQUEST_ACTION => {
+                        // Agente desatendido: no hay nadie frente al equipo para dar permiso.
+                        let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::SessionAction {
+                            action: agentdesk_protocol::RECORD_DENY_ACTION.into(),
+                            target_user: None,
+                            delay_secs: None,
+                        })).await;
+                    }
                     Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::AUDIO_OPUS_ACTION => {
                         audio_codec.set_opus(true);
                     }

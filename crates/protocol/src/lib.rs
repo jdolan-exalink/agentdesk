@@ -39,6 +39,18 @@ pub enum AudioCodec {
 /// ignora acciones desconocidas).
 pub const AUDIO_OPUS_ACTION: &str = "audio-opus";
 
+// Grabación consentida (todas viajan como `SessionAction`, que un par viejo ignora):
+/// Visor → host: el técnico quiere grabar. El host le pregunta a la persona frente al equipo.
+pub const RECORD_REQUEST_ACTION: &str = "record-request";
+/// Host → visor: la persona aceptó; recién ahí el visor empieza a escribir el archivo.
+pub const RECORD_ALLOW_ACTION: &str = "record-allow";
+/// Host → visor: rechazó, no contestó a tiempo o no hay nadie para preguntarle.
+pub const RECORD_DENY_ACTION: &str = "record-deny";
+/// Host → visor: la persona retiró el permiso durante la grabación (el visor corta ya).
+pub const RECORD_REVOKE_ACTION: &str = "record-revoke";
+/// Visor → host: el técnico terminó de grabar.
+pub const RECORD_STOP_ACTION: &str = "record-stop";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioPacket {
     pub seq: u64,
