@@ -104,7 +104,7 @@ impl Page {
     pub fn rail_page(self) -> Page {
         match self {
             Page::Agenda => Page::Devices,
-            Page::Sessions => Page::Support,
+            Page::Sessions | Page::Calendar => Page::Support,
             // "IA y automatización" reemplazó a Monitoreo (0.2.8): ahí viven los scripts,
             // las automatizaciones, la configuración de IA, las alertas y la terminal.
             Page::Monitoring | Page::Ai => Page::Automation,
@@ -158,6 +158,7 @@ impl Client {
             }
             Page::UsersMfa if self.auth.is_some() => self.load_users(cx),
             Page::Agenda if self.auth.is_some() => self.load_agenda_groups(cx),
+            Page::Calendar if self.auth.is_some() => self.open_calendar(cx),
             _ => {}
         }
         cx.notify();
@@ -322,9 +323,10 @@ impl Client {
             Page::Support => vec![
                 (Page::Support, "", IconName::Inbox, "Tickets y chat"),
                 (Page::Sessions, "", IconName::RotateCcwClock, "Historial de sesiones"),
+                (Page::Calendar, "", IconName::CalendarDays, "Calendario de técnicos"),
             ],
             Page::Automation => vec![
-                (Page::Automation, "", IconName::Workflow, "Scripts, automatizaciones y calendario"),
+                (Page::Automation, "", IconName::Workflow, "Scripts y automatizaciones"),
                 (Page::Ai, "", IconName::Sparkles, "Configuración de IA"),
                 (Page::Monitoring, "alerts", IconName::Bell, "Alertas y umbrales"),
                 (Page::Monitoring, "terminal", IconName::SquareTerminal, "Terminal remota"),
@@ -571,6 +573,41 @@ impl Client {
                                     this.create_enrollment(cx);
                                     this.go(Page::Devices, cx);
                                 }
+                            },
+                        )))
+                        .child(item("plus-event", IconName::CalendarPlus, "Nueva cita en el calendario").on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.plus_menu_open = false;
+                                if this.auth.is_none() {
+                                    this.login_open = true;
+                                    cx.notify();
+                                } else {
+                                    this.go(Page::Calendar, cx);
+                                    this.open_cal_editor(None, None, window, cx);
+                                }
+                            },
+                        )))
+                        .child(menu_head("Libreta", p))
+                        .child(item("plus-csv-in", IconName::Upload, "Importar libreta (CSV)").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.plus_menu_open = false;
+                                if this.auth.is_none() {
+                                    this.login_open = true;
+                                } else {
+                                    this.pick_agenda_csv(cx);
+                                }
+                                cx.notify();
+                            },
+                        )))
+                        .child(item("plus-csv-out", IconName::Download, "Exportar libreta (CSV)").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.plus_menu_open = false;
+                                if this.auth.is_none() {
+                                    this.login_open = true;
+                                } else {
+                                    this.export_agenda_csv(cx);
+                                }
+                                cx.notify();
                             },
                         )))
                         .child(item("plus-ticket", IconName::Ticket, "Tickets de soporte").on_click(cx.listener(
@@ -2502,7 +2539,7 @@ impl Client {
         let tab = self.drawer_tab;
         let rmm_is_this = self.devices.get(self.rmm_device_idx).map(|x| x.id) == Some(did);
 
-        let tabs: [(&'static str, IconName, &'static str); 8] = [
+        let tabs: [(&'static str, IconName, &'static str); 9] = [
             ("general", IconName::Info, "General"),
             ("hardware", IconName::Cpu, "Hardware"),
             ("metrics", IconName::Activity, "Rendimiento"),
@@ -2510,6 +2547,7 @@ impl Client {
             ("services", IconName::Cog, "Servicios"),
             ("terminal", IconName::SquareTerminal, "Terminal"),
             ("history", IconName::RotateCcwClock, "Historial y eventos"),
+            ("notes", IconName::StickyNote, "Notas"),
             ("ai", IconName::Sparkles, "Diagnóstico IA"),
         ];
 
@@ -2757,6 +2795,9 @@ impl Client {
                                 .child(self.rmm_cmd_output.clone()),
                         )
                     });
+            }
+            "notes" => {
+                body = body.child(self.render_device_notes(did, cx));
             }
             "history" => {
                 let norm = normalize_conn_code(&d.public_code);
@@ -3027,6 +3068,9 @@ impl Client {
             .filter(|a| a.token != "demo")
             .map(|a| (self.base_url(cx), a.token.clone()));
         self.dev_events.set_creds(creds);
+        for (kind, res, summary) in self.dev_events.take_calendar() {
+            self.on_calendar_event(&kind, &res, &summary, cx);
+        }
         if self.dev_refresh_inflight || self.auth.as_ref().is_none_or(|a| a.token == "demo") {
             return;
         }
@@ -4190,6 +4234,8 @@ pub fn fmt_idle(secs: u64) -> String {
 pub struct DeviceEvents {
     creds: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
     dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Eventos del calendario (tipo, recurso, resumen) para la interfaz.
+    calendar: std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
     started: bool,
 }
 
@@ -4204,9 +4250,10 @@ impl DeviceEvents {
             self.started = true;
             let creds = self.creds.clone();
             let dirty = self.dirty.clone();
+            let calendar = self.calendar.clone();
             std::thread::Builder::new()
                 .name("agentdesk-events".into())
-                .spawn(move || device_events_loop(creds, dirty))
+                .spawn(move || device_events_loop(creds, dirty, calendar))
                 .ok();
         }
     }
@@ -4214,11 +4261,16 @@ impl DeviceEvents {
     pub fn take_dirty(&self) -> bool {
         self.dirty.swap(false, std::sync::atomic::Ordering::AcqRel)
     }
+
+    pub fn take_calendar(&self) -> Vec<(String, String, String)> {
+        self.calendar.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+    }
 }
 
 fn device_events_loop(
     creds: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
     dirty: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    calendar: std::sync::Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
 ) {
     use std::io::BufRead;
     loop {
@@ -4238,12 +4290,27 @@ fn device_events_loop(
         if let Some(resp) = resp {
             // Al (re)conectar puede haberse perdido algo: refrescar una vez.
             dirty.store(true, std::sync::atomic::Ordering::Release);
+            let mut cur_event = String::new();
             for line in std::io::BufReader::new(resp).lines() {
                 let Ok(line) = line else { break };
                 if let Some(ev) = line.strip_prefix("event:") {
+                    cur_event = ev.trim().to_string();
                     if matches!(ev.trim(), "device.online" | "device.offline" | "device.enrolled") {
                         dirty.store(true, std::sync::atomic::Ordering::Release);
                     }
+                } else if let Some(data) = line.strip_prefix("data:") {
+                    if cur_event.starts_with("calendar.") {
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(data.trim()) {
+                            let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            if let Ok(mut q) = calendar.lock() {
+                                if q.len() < 50 {
+                                    q.push((cur_event.clone(), s("resource_id"), s("summary")));
+                                }
+                            }
+                        }
+                    }
+                } else if line.is_empty() {
+                    cur_event.clear();
                 }
                 // Cambió la cuenta o el servidor: volver a conectar con lo nuevo.
                 if creds.lock().ok().and_then(|c| c.clone()) != Some((base.clone(), tok.clone())) {

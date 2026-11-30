@@ -76,6 +76,14 @@ fn clean_prompt(p: &str) -> String {
     p.lines().filter(|l| !l.trim_start().starts_with("(Equipo:")).collect::<Vec<_>>().join("\n").trim().to_string()
 }
 
+/// ¿La pregunta habla de lo que se ve? Entonces vale la pena mandar la captura.
+fn mentions_screen(p: &str) -> bool {
+    let l = p.to_lowercase();
+    ["pantalla", "ventana", "se ve", "ves ", "aparece", "mensaje de error", "captura", "screen"]
+        .iter()
+        .any(|k| l.contains(k))
+}
+
 /// Quita el bloque JSON de acciones del texto visible.
 fn visible_reply(r: &str) -> String {
     match r.find("```agentdesk-actions") {
@@ -120,8 +128,10 @@ impl Copilot {
             minimized: false,
             windowed: false,
             busy: false,
-            // En Windows mirar la pantalla ayuda mucho; en SSH no hay pantalla.
-            with_screen: !linux && !general,
+            // La captura se manda solo cuando hace falta (botón del ojo, «¿Qué hay en
+            // pantalla?» o una pregunta que habla de la pantalla): cada una es una ejecución
+            // en el equipo y muchos tokens.
+            with_screen: false,
             chat_session_id: None,
             msgs: vec![intro(linux, general)],
             history: Vec::new(),
@@ -281,7 +291,10 @@ impl Copilot {
             return;
         }
         self.input.update(cx, |st, cx| st.set_value("", window, cx));
-        let kind = if self.general() { None } else { Some("health") };
+        // "context": el servidor usa el diagnóstico reciente de este equipo (5 min) y solo lo
+        // vuelve a tomar si no hay; además responde en modo chat (corto). Los botones
+        // rápidos piden "health"/"logs" frescos y el informe completo.
+        let kind = if self.general() { None } else { Some("context") };
         self.ask(text, kind, cx);
     }
 
@@ -299,17 +312,13 @@ impl Copilot {
         let base = self.server_url.clone();
         let target = self.target.clone();
         let known = self.device_id;
-        let with_screen = self.with_screen && !self.linux;
+        let with_screen = !self.linux && (self.with_screen || mentions_screen(&prompt));
         let session = self.chat_session_id;
         let general = self.general();
-        let hint = if general {
-            ""
-        } else if self.linux {
-            "(Equipo: servidor Linux conectado por SSH; proponé comandos con shell \"bash\".)\n"
-        } else {
-            "(Equipo: Windows en sesión remota; proponé comandos con shell \"powershell\".)\n"
-        };
-        let full_prompt = format!("{hint}{prompt}");
+        // El sistema y el shell los pone el servidor según el equipo registrado
+        // (Windows, macOS o Linux); acá no se adivina.
+        let _ = general;
+        let full_prompt = prompt.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -428,6 +437,51 @@ impl Copilot {
                         this.msgs.push(Msg::Result { title, ok: r.exit_code == 0, output: out.trim().chars().take(4000).collect() });
                     }
                     Err(e) => this.msgs.push(Msg::Result { title, ok: false, output: e }),
+                }
+                this.scroll.scroll_to_bottom();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Resumen de la conversación (Problema / Causa / Solución / Pendiente) para registrar el caso.
+    fn summarize(&mut self, cx: &mut Context<Self>) {
+        let (Some(token), Some(sid)) = (self.token.clone(), self.chat_session_id) else { return };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.msgs.push(Msg::Note("Resumiendo la conversación…".into()));
+        cx.notify();
+        let base = self.server_url.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = reqwest::blocking::Client::builder()
+                        .timeout(Duration::from_secs(150))
+                        .build()
+                        .map_err(|e| e.to_string())?
+                        .post(format!("{base}/api/v1/ai/sessions/{sid}/summary"))
+                        .bearer_auth(&token)
+                        .send()
+                        .map_err(|e| e.to_string())?;
+                    let ok = r.status().is_success();
+                    let v: Value = r.json().unwrap_or_default();
+                    if ok {
+                        Ok(v.get("summary").and_then(|s| s.as_str()).unwrap_or_default().to_string())
+                    } else {
+                        Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("el servidor no respondió").to_string())
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.busy = false;
+                match res {
+                    Ok(t) => this.msgs.push(Msg::Ai { text: t, actions: Vec::new(), health: None }),
+                    Err(e) => this.msgs.push(Msg::Note(format!("No pude resumir: {e}"))),
                 }
                 this.scroll.scroll_to_bottom();
                 cx.notify();
@@ -677,6 +731,12 @@ impl Copilot {
                         this.with_screen = !this.with_screen;
                         cx.notify();
                     })),
+                )
+            })
+            .when(self.chat_session_id.is_some() && self.msgs.len() > 2, |d| {
+                d.child(
+                    icon_btn_sm("cop-sum", IconName::NotebookPen, "Resumir la conversación (problema, causa y solución)", false, p)
+                        .on_click(cx.listener(|this, _, _, cx| this.summarize(cx))),
                 )
             })
             .when(!self.windowed, |d| {

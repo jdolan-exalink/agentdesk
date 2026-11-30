@@ -31,6 +31,12 @@ pub fn svc_log(msg: &str) {
 /// Punto de entrada de `--service`. Devuelve cuando el servicio se detiene.
 pub fn dispatch() {
     super::set_service_mode();
+    // Una versión nueva que no arranca: se vuelve a la anterior y el administrador de
+    // servicios la levanta de nuevo (reinicio en fallo).
+    if crate::updater::update_guard(false) {
+        svc_log("actualización fallida: se restauró la versión anterior");
+        std::process::exit(1);
+    }
     if let Err(e) = service_dispatcher::start(SERVICE_NAME, ffi_service_main) {
         svc_log(&format!("service_dispatcher::start: {e} (¿se ejecutó fuera del administrador de servicios?)"));
     }
@@ -171,6 +177,7 @@ fn consume_host_events(rx: std::sync::mpsc::Receiver<HostEvent>) {
             HostEvent::IncomingChat { .. }
             | HostEvent::IncomingToast(_)
             | HostEvent::RemoteVoice(_)
+            | HostEvent::Recording(_)
             | HostEvent::MacPermissionsNeeded
             | HostEvent::ConsentRequested(_)
             | HostEvent::ConsentClosed(_) => {}

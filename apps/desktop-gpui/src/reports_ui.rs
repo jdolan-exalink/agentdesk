@@ -1064,6 +1064,9 @@ impl Client {
                 .items_center()
                 .gap_2()
                 .child(div().flex_1().child(section_head(IconName::ScrollText, "Auditoría reciente", p)))
+                .child(icon_btn_sm("export-support-pdf", IconName::ScrollText, "Informe de soporte (PDF, últimos 30 días)", false, p).on_click(
+                    cx.listener(|this, _, _, cx| this.download_support_pdf(cx)),
+                ))
                 .child(icon_btn_sm("export-csv", IconName::Download, "Descargar sesiones.csv", false, p).on_click(
                     cx.listener(|this, _, _, cx| this.export_sessions_csv(cx)),
                 )),
@@ -1160,6 +1163,17 @@ impl Client {
                     icon_btn("rp-force-update", IconName::ArrowDownToLine, format!("Actualizar este equipo a la {target} ahora"), false, p)
                         .on_click(cx.listener(move |this, _, _, cx| this.force_update_devices(vec![did], cx))),
                 )
+            })
+            .child({
+                let beta = self.device_in_beta(did);
+                icon_btn(
+                    "rp-beta",
+                    IconName::FlaskConical,
+                    if beta { "En canal beta: tocá para volver a estable" } else { "Pasar este equipo al canal beta" },
+                    beta,
+                    p,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.set_update_channel("devices", did, !beta, cx)))
             })
             .child(icon_btn("rp-refresh", IconName::RefreshCw, "Actualizar informe", false, p).on_click(cx.listener(|this, _, _, cx| {
                 this.load_device_report(cx);

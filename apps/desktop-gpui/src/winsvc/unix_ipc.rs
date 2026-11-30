@@ -155,6 +155,7 @@ fn consume_host_events(rx: std::sync::mpsc::Receiver<HostEvent>) {
             HostEvent::IncomingChat { .. }
             | HostEvent::IncomingToast(_)
             | HostEvent::RemoteVoice(_)
+            | HostEvent::Recording(_)
             | HostEvent::MacPermissionsNeeded
             | HostEvent::ConsentRequested(_)
             | HostEvent::ConsentClosed(_) => {}
@@ -283,6 +284,11 @@ async fn ipc_server(sock_path: PathBuf, server: String, tx: std::sync::mpsc::Sen
 
 pub fn run_service() {
     super::set_service_mode();
+    // Versión nueva que no arranca: se restaura la anterior y systemd/launchd la reinician.
+    if crate::updater::update_guard(false) {
+        svc_log("actualización fallida: se restauró la versión anterior");
+        std::process::exit(1);
+    }
     svc_log(&format!("unix service start v{}", env!("CARGO_PKG_VERSION")));
 
     let svc_cfg = ServiceConfig::load().unwrap_or_else(|| {

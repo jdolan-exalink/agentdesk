@@ -1566,6 +1566,7 @@ impl Client {
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.selected_ticket_id = Some(tid);
+                            this.load_ticket_detail(tid, cx);
                             cx.notify();
                         }))
                         .child(
@@ -1576,7 +1577,17 @@ impl Client {
                                 .child(div().text_xs().font_semibold().child(t.public_code))
                                 .child(div().text_xs().text_color(rgb(p.muted)).child(t.status)),
                         )
-                        .child(div().text_xs().child(t.requester_name)),
+                        .child(div().text_xs().child(t.requester_name))
+                        .when_some(crate::tickets_ui::meta(tid), |d, m| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .when_some(crate::tickets_ui::priority_pill(&m, p), |d, x| d.child(x))
+                                    .when_some(crate::tickets_ui::sla_pill(&m, p), |d, x| d.child(x)),
+                            )
+                        }),
                 );
             }
         }
@@ -1634,7 +1645,8 @@ impl Client {
                                         action_button("Conectar", format!("tk-conn-{tid}"), p)
                                             .id(SharedString::from(format!("tk-conn-{tid}")))
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.start_managed_session(did, Some(tid), true, c.clone(), cx);
+                                                // Ticket web: ID + contraseña del equipo y, además, Aceptar del usuario.
+                                                this.start_managed_session_opts(did, Some(tid), true, c.clone(), None, true, false, cx);
                                             })),
                                     )
                                 })
@@ -1660,7 +1672,8 @@ impl Client {
                         .border_color(rgb(p.border))
                         .text_sm()
                         .child(t.description),
-                );
+                )
+                .child(self.render_ticket_extras(tid, t.status == "queued" || t.status == "assigned", cx));
         } else {
             right_detail = right_detail.child(
                 div().text_sm().text_color(rgb(p.muted)).child("Seleccioná un ticket para atenderlo."),
@@ -3463,47 +3476,19 @@ impl Client {
             return root.child(self.auth_required_panel("Calendario", p, cx));
         }
         let root = root.child(self.render_scripts_section(cx));
-        let mut cal_panel = workspace_panel("Calendario de mantenimientos", p)
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(Input::new(&self.cal_title_in).flex_1())
-                    .child(Input::new(&self.cal_client_in).flex_1())
-                    .child(
-                        action_button("+ Programar (+2h)", "cal-create", p)
-                            .id("cal-create")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.create_calendar_event(window, cx);
-                            })),
-                    ),
-            );
-        for ev in self.calendar.clone() {
-            let eid = ev.id;
-            cal_panel = cal_panel.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(rgb(p.border))
-                    .text_xs()
-                    .child(format!(
-                        "{} — {} ({})",
-                        ev.title,
-                        ev.client_name,
-                        ev.starts_at.format("%Y-%m-%d %H:%M")
-                    ))
-                    .child(
-                        subtle_button("Eliminar", format!("cal-del-{eid}"), p)
-                            .id(SharedString::from(format!("cal-del-{eid}")))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.delete_calendar_event(eid, cx);
-                            })),
-                    ),
-            );
-        }
+        let cal_panel = workspace_panel("Calendario de técnicos", p).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().text_xs().text_color(rgb(p.muted)).child(
+                    "Citas, turnos y mantenimientos por técnico, con avisos y sincronización con Google, Microsoft 365 o CalDAV.",
+                ))
+                .child(
+                    crate::ui::primary_btn("auto-open-cal", Some(IconName::CalendarDays), "Abrir calendario", p)
+                        .on_click(cx.listener(|this, _, _, cx| this.go(crate::Page::Calendar, cx))),
+                ),
+        );
         let mut doc_panel = workspace_panel("Documentación técnica", p);
         for d in &self.docs {
             doc_panel = doc_panel.child(
@@ -3726,7 +3711,8 @@ impl Client {
                     "Identificador para recibir soporte.",
                     div().child(div().text_sm().font_semibold().child(self.local_connection_id.clone())),
                 )))
-                .child(self.render_update_panel(cx)),
+                .child(self.render_update_panel(cx))
+                .children(self.render_releases_panel(cx)),
             "auth" => {
                 let mut mfa_panel = workspace_panel("Autenticación y MFA TOTP", p)
                     .child(
@@ -3831,6 +3817,29 @@ impl Client {
                                 }
                                 cx.notify();
                             })))
+                    },
+                ))
+                .child(row_item(
+                    IconName::FlaskConical,
+                    "Recibir versiones beta",
+                    "Para probar antes que el resto. Destildado: solo versiones estables.",
+                    {
+                        let on = self.cfg.beta_updates;
+                        div().child(div()
+                            .id("toggle-beta-updates")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(30.))
+                            .rounded(px(8.))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(rgb(if on { p.accent } else { p.line2 }))
+                            .bg(rgb(if on { p.accent } else { p.raised }))
+                            .text_color(rgb(0xFFFFFF))
+                            .when(on, |d| d.child(Icon::new(IconName::Check).size(px(18.))))
+                            .tooltip(crate::ui::tip(if on { "Canal beta" } else { "Canal estable" }))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_beta_updates(cx))))
                     },
                 ))
                 .when(crate::winsvc::installer_enabled(), |d| {

@@ -4,10 +4,10 @@ use agentdesk_capture::win::{
     write_clipboard_text, WallpaperBlackoutGuard, WindowsCapturer,
 };
 use agentdesk_capture::{
-    encode_frame, enumerate_printers, print_file_to_printer, spawn_audio_capture_worker,
+    encode_frame, enumerate_printers, print_file_to_printer,
     spawn_capture_worker, AbrController, ScreenCapturer, WhiteboardOverlay,
 };
-use agentdesk_capture::{is_voice_packet, spawn_voice_capture_worker, AudioPlayer};
+use agentdesk_capture::{is_voice_packet, AudioPlayer};
 use crate::session_panel::PanelCommand;
 use agentdesk_identity::DeviceIdentity;
 use agentdesk_protocol::{
@@ -88,7 +88,13 @@ fn detect_os_name() -> String {
                 if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
                     let clean = val.trim().trim_matches('"').trim();
                     if !clean.is_empty() {
-                        return clean.to_string();
+                        // Distros como Pop!_OS o Zorin no dicen «Linux» en su nombre: se agrega
+                        // para que el servidor y la IA sepan qué sistema es.
+                        return if clean.to_ascii_lowercase().contains("linux") {
+                            clean.to_string()
+                        } else {
+                            format!("{clean} (Linux)")
+                        };
                     }
                 }
             }
@@ -154,6 +160,8 @@ pub enum HostEvent {
     ConsentRequested(ConsentRequest),
     /// El pedido se contestó o venció: la UI cierra su ventana de confirmación.
     ConsentClosed(Uuid),
+    /// El técnico está grabando la sesión (true) o dejó de hacerlo: el panel lo muestra.
+    Recording(bool),
 }
 
 /// Pedido de conexión que espera que la persona frente al equipo acepte o rechace.
@@ -162,6 +170,9 @@ pub struct ConsentRequest {
     pub session_id: Uuid,
     pub caller_name: String,
     pub allow_control: bool,
+    /// Pedido para grabar una sesión ya abierta (no para entrar).
+    #[serde(default)]
+    pub recording: bool,
 }
 
 /// Sin respuesta en este tiempo, la conexión se rechaza.
@@ -239,6 +250,8 @@ pub fn start_embedded_host(
                 return;
             }
         };
+        // SEC-01: cada túnel E2EE firma su clave Noise con esta identidad.
+        agentdesk_transport::set_local_identity(identity.clone());
 
         let host_name = hostname::get()
             .ok()
@@ -322,6 +335,7 @@ pub fn start_embedded_host(
                 }
             };
 
+            crate::updater::set_device_id(reg.device_id);
             let _ = tx.send(HostEvent::Registered {
                 device_id: reg.device_id,
                 connection_id: reg.connection_id.clone(),
@@ -432,6 +446,7 @@ pub fn start_embedded_host(
                                         session_id,
                                         caller_name: technician_name.clone(),
                                         allow_control,
+                                        recording: false,
                                     };
                                     let accepted = ask_local_consent(req, &tx, &mut stop_rx, CONSENT_TIMEOUT).await;
                                     if !accepted {
@@ -708,6 +723,10 @@ fn run_local_diagnostic(
     }
 }
 
+fn session_action(action: &str) -> DataPacket {
+    DataPacket::Control(ControlMessage::SessionAction { action: action.into(), target_user: None, delay_secs: None })
+}
+
 struct PendingHostUpload {
     filename: String,
     expected_sha256: String,
@@ -733,6 +752,13 @@ pub(crate) async fn run_incoming_host_session(
         }
     };
     agentdesk_protocol::telemetry::tlog("host", format!("relay + Noise E2EE ready in {} ms", t_sess.elapsed().as_millis()));
+    agentdesk_protocol::telemetry::tlog(
+        "host",
+        match tunnel.peer_identity() {
+            Some(pk) => format!("viewer identity {}", agentdesk_identity::identity_fingerprint(pk)),
+            None => "viewer sent no identity (old version)".into(),
+        },
+    );
     let mut net_send = agentdesk_protocol::telemetry::Stat::default();
     let mut net_report = std::time::Instant::now();
     let mut net_udp_frames = 0u32;
@@ -766,8 +792,10 @@ pub(crate) async fn run_incoming_host_session(
     );
     // Voz: el micrófono local lo abre el panel; la voz del técnico va a su propio reproductor.
     let mic_enabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    spawn_voice_capture_worker(stop_rx.clone(), mic_enabled.clone(), audio_tx.clone());
-    spawn_audio_capture_worker(stop_rx.clone(), audio_enabled.clone(), audio_tx);
+    // Opus cuando el visor lo anuncia ("audio-opus"); hasta entonces IMA-ADPCM.
+    let audio_codec = agentdesk_capture::AudioCodecSel::new();
+    agentdesk_capture::spawn_voice_capture_worker_with(stop_rx.clone(), mic_enabled.clone(), audio_codec.clone(), audio_tx.clone());
+    agentdesk_capture::spawn_audio_capture_worker_with(stop_rx.clone(), audio_enabled.clone(), audio_codec.clone(), audio_tx);
     let mut voice_player: Option<AudioPlayer> = None;
     let mut last_voice_rx: Option<std::time::Instant> = None;
     // Audio del equipo pedido por el visor; se silencia mientras hay voz para no hacer eco.
@@ -809,6 +837,9 @@ pub(crate) async fn run_incoming_host_session(
     // Explorador de archivos v2: solo se activa si el visor saluda con "fs2".
     let (mut fs, mut fs_out, mut fs_ev) =
         agentdesk_transport::fs::FsEngine::new(agentdesk_transport::fs::FsRole::Host { allow: allow_control });
+    // Grabación: solo con el sí de la persona frente al equipo, que puede retirarlo.
+    let mut recording = false;
+    let mut rec_consent: Option<tokio::sync::oneshot::Receiver<bool>> = None;
 
     loop {
         tokio::select! {
@@ -854,6 +885,14 @@ pub(crate) async fn run_incoming_host_session(
                             remote_pointer.hide();
                         }
                     }
+                    PanelCommand::StopRecording => {
+                        if recording {
+                            recording = false;
+                            let _ = tunnel.send_packet(&session_action(agentdesk_protocol::RECORD_REVOKE_ACTION)).await;
+                            let _ = host_ev_tx.send(HostEvent::Recording(false));
+                            agentdesk_protocol::telemetry::tlog("host", "recording permission revoked by the local user");
+                        }
+                    }
                     PanelCommand::PauseControl(paused) => {
                         control_paused = paused;
                         let _ = tunnel.send_packet(&notice(if paused {
@@ -884,6 +923,21 @@ pub(crate) async fn run_incoming_host_session(
                             let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::ClipboardText { text: txt })).await;
                         }
                     }
+                }
+            }
+            rec_res = async {
+                match rec_consent.as_mut() {
+                    Some(rx) => rx.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                rec_consent = None;
+                recording = matches!(rec_res, Ok(true));
+                let action = if recording { agentdesk_protocol::RECORD_ALLOW_ACTION } else { agentdesk_protocol::RECORD_DENY_ACTION };
+                let _ = tunnel.send_packet(&session_action(action)).await;
+                agentdesk_protocol::telemetry::tlog("host", format!("recording request answered: {}", if recording { "allowed" } else { "denied" }));
+                if recording {
+                    let _ = host_ev_tx.send(HostEvent::Recording(true));
                 }
             }
             p2p_res = async {
@@ -1098,6 +1152,41 @@ pub(crate) async fn run_incoming_host_session(
                     }
                     Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == "voice_on" || action == "voice_off" => {
                         let _ = host_ev_tx.send(HostEvent::RemoteVoice(action == "voice_on"));
+                    }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::RECORD_REQUEST_ACTION => {
+                        if recording {
+                            let _ = tunnel.send_packet(&session_action(agentdesk_protocol::RECORD_ALLOW_ACTION)).await;
+                        } else if rec_consent.is_none() {
+                            // La pregunta corre aparte: el bucle sigue con video y entrada.
+                            let (otx, orx) = tokio::sync::oneshot::channel();
+                            rec_consent = Some(orx);
+                            let (ev, mut st) = (host_ev_tx.clone(), stop_rx.clone());
+                            let req = ConsentRequest {
+                                session_id: Uuid::new_v4(),
+                                caller_name: "El técnico".into(),
+                                allow_control,
+                                recording: true,
+                            };
+                            tokio::spawn(async move {
+                                let ok = ask_local_consent(req, &ev, &mut st, CONSENT_TIMEOUT).await;
+                                let _ = otx.send(ok);
+                            });
+                        }
+                    }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::RECORD_STOP_ACTION => {
+                        if recording {
+                            recording = false;
+                            let _ = host_ev_tx.send(HostEvent::Recording(false));
+                        }
+                    }
+                    Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == agentdesk_protocol::AUDIO_OPUS_ACTION => {
+                        audio_codec.set_opus(true);
+                        // Este host también reproduce Opus (la voz del técnico).
+                        let _ = tunnel.send_packet(&DataPacket::Control(ControlMessage::SessionAction {
+                            action: agentdesk_protocol::AUDIO_OPUS_ACTION.into(),
+                            target_user: None,
+                            delay_secs: None,
+                        })).await;
                     }
                     Ok(DataPacket::Control(ControlMessage::SessionAction { action, .. })) if action == "fs2" => {
                         fs.accept_hello();
@@ -1439,7 +1528,7 @@ mod consent_tests {
     use super::*;
 
     fn req(n: u128) -> ConsentRequest {
-        ConsentRequest { session_id: Uuid::from_u128(n), caller_name: "Técnico".into(), allow_control: true }
+        ConsentRequest { session_id: Uuid::from_u128(n), caller_name: "Técnico".into(), allow_control: true, recording: false }
     }
 
     // Los tres casos en un solo test: el pedido pendiente es global al proceso.

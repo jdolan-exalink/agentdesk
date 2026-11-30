@@ -10,12 +10,19 @@
 # sección en CHANGELOG.md):
 #   powershell -ExecutionPolicy Bypass -File installers\release\make-release.ps1
 #   powershell -ExecutionPolicy Bypass -File installers\release\make-release.ps1 -SkipLinux
+#   powershell -ExecutionPolicy Bypass -File installers\release\make-release.ps1 -Beta
+#
+# Con -Beta la versión se publica en el canal beta: solo la reciben los equipos (o
+# grupos) marcados en beta y los clientes con «Recibir versiones beta». La estable y la
+# página de descargas no cambian. Cuando la beta anda bien, el administrador de la
+# instancia la promueve a estable desde Ajustes › Versiones (o la retira).
 #
 # La firma usa la clave de %LOCALAPPDATA%\AgentDesk\release-signing.key (DPAPI de
 # este usuario de Windows). Sin esa clave los clientes no aceptan la actualización.
 param(
     [switch]$SkipBuild,
     [switch]$SkipLinux,
+    [switch]$Beta,
     [string]$Server = 'root@192.168.99.8'
 )
 $ErrorActionPreference = 'Stop'
@@ -29,7 +36,8 @@ if (-not (Select-String -Path CHANGELOG.md -Pattern "^## $([regex]::Escape($V))\
 }
 $Out = Join-Path $Root "target\release-$V"
 New-Item -ItemType Directory -Force $Out | Out-Null
-Write-Host "== AgentDesk cliente $V -> $Out"
+$Chan = if ($Beta) { 'beta' } else { 'estable' }
+Write-Host "== AgentDesk cliente $V ($Chan) -> $Out"
 
 if (-not $SkipBuild) {
     cargo build --release -p agentdesk-desktop-gpui -p agentdesk-host -p agentdesk-quicksupport -p agentdesk-identity --bin agentdesk-desktop-gpui --bin agentdesk-host --bin agentdesk-quicksupport --bin agentdesk-release-sign
@@ -90,21 +98,24 @@ $remote = @'
 # AgentDesk cliente __V__ deploy (corre en el servidor). Staging: /root/agentdesk-client-__V__-staging
 set -euo pipefail
 V=__V__
+BETA=__BETA__
+# Canal beta: los manifiestos van a *-update-beta.json y no se toca lo estable.
+SUF=""; [ "$BETA" = 1 ] && SUF="-beta"
 STG=/root/agentdesk-client-$V-staging
 ART=/opt/agentdesk/artifacts
 BK=/root/agentdesk-backups/$(date +%Y%m%d-%H%M%S)-pre-client-$V
 
 echo "== Respaldo en $BK"
 mkdir -p "$BK"
-for f in agentdesk-desktop.exe agentdesk-host.exe agentdesk-quicksupport.exe agentdesk-desktop-update.json client-version; do
+for f in agentdesk-desktop.exe agentdesk-host.exe agentdesk-quicksupport.exe agentdesk-desktop-update.json agentdesk-desktop-update-beta.json client-version; do
   [ -f "$ART/$f" ] && cp -a "$ART/$f" "$BK/" || true
 done
 ls -la "$BK"
 
-echo "== Publicando cliente $V"
+echo "== Publicando cliente $V (canal ${SUF:-estable})"
 for c in desktop host quicksupport setup; do
   install -m 0644 "$STG/agentdesk-$c-v$V-x64.exe" "$ART/agentdesk-$c-v$V-x64.exe"
-  install -m 0644 "$STG/agentdesk-$c-v$V-x64.exe" "$ART/agentdesk-$c.exe"
+  [ "$BETA" = 1 ] || install -m 0644 "$STG/agentdesk-$c-v$V-x64.exe" "$ART/agentdesk-$c.exe"
 done
 # Agente para servidores Linux (lo descarga install-agent.sh).
 [ -f "$STG/agentdesk-agent-v$V-linux-x64" ] && install -m 0644 "$STG/agentdesk-agent-v$V-linux-x64" "$ART/agentdesk-agent-v$V-linux-x64"
@@ -114,22 +125,30 @@ for f in "$STG"/*.dmg "$STG"/*.AppImage; do
   install -m 0644 "$f" "$ART/$(basename "$f")"
 done
 # El servidor arma los nombres de las descargas con esta versión (no hace falta reiniciarlo).
-echo "$V" > "$ART/client-version"
+[ "$BETA" = 1 ] || echo "$V" > "$ART/client-version"
 # El manifiesto va al final: los clientes solo ven la versión nueva cuando el
 # servidor ya sirve el exe que anuncia.
-install -m 0644 "$STG/agentdesk-desktop-update.json" "$ART/agentdesk-desktop-update.json"
+install -m 0644 "$STG/agentdesk-desktop-update.json" "$ART/agentdesk-desktop-update$SUF.json"
 # Manifiestos de macOS y Linux (desktop-macos-arm64, desktop-linux-x64).
 for m in "$STG"/agentdesk-desktop-*-update.json; do
   [ -f "$m" ] || continue
-  [ -f "$ART/$(basename "$m")" ] && cp -a "$ART/$(basename "$m")" "$BK/" || true
-  install -m 0644 "$m" "$ART/$(basename "$m")"
+  dst="$(basename "$m" .json)$SUF.json"
+  [ -f "$ART/$dst" ] && cp -a "$ART/$dst" "$BK/" || true
+  install -m 0644 "$m" "$ART/$dst"
 done
+if [ "$BETA" = 1 ]; then
+  echo "== Beta publicada: la estable sigue igual. Promovela o retirala desde Ajustes > Versiones."
+  echo "== Listo. Volver atras: rm $ART/agentdesk-desktop*-update-beta.json"
+  exit 0
+fi
+# Una estable nueva reemplaza cualquier beta anterior.
+rm -f "$ART"/agentdesk-desktop*-update-beta.json
 
 echo "== Verificacion"
 for c in desktop host quicksupport; do
   echo "$c $(sha256sum "$ART/agentdesk-$c-v$V-x64.exe" | cut -c1-16)"
 done
-echo "manifiesto $(sha256sum "$ART/agentdesk-desktop-update.json" | cut -c1-16)"
+echo "manifiesto $(sha256sum "$ART/agentdesk-desktop-update$SUF.json" | cut -c1-16)"
 
 echo "== Borrando versiones viejas del cliente"
 find "$ART" -maxdepth 1 -name 'agentdesk-*-v*-x64.exe' ! -name "*-v$V-x64.exe" -print -delete
@@ -140,7 +159,7 @@ find /root -maxdepth 1 -type d -name 'agentdesk-client-*-staging' ! -name "agent
 
 echo "== Listo. Volver atras: cp -a $BK/* $ART/"
 '@
-$remote = $remote.Replace('__V__', $V)
+$remote = $remote.Replace('__V__', $V).Replace('__BETA__', $(if ($Beta) { '1' } else { '0' }))
 [IO.File]::WriteAllText("$Out\deploy-remote.sh", ($remote -replace "`r`n", "`n"))
 
 Get-ChildItem $Out | Format-Table Name, Length

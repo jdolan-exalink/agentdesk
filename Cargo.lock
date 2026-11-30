@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-agent"
-version = "0.2.15"
+version = "0.3.0"
 dependencies = [
  "agentdesk-identity",
  "agentdesk-protocol",
@@ -300,9 +300,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentdesk-capture"
-version = "0.2.15"
+name = "agentdesk-bench"
+version = "0.3.0"
 dependencies = [
+ "agentdesk-capture",
+ "agentdesk-protocol",
+ "agentdesk-transport",
+ "anyhow",
+ "futures-util",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "agentdesk-capture"
+version = "0.3.0"
+dependencies = [
+ "agentdesk-opus",
  "agentdesk-protocol",
  "cc",
  "chrono",
@@ -325,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-desktop"
-version = "0.2.15"
+version = "0.3.0"
 dependencies = [
  "agentdesk-capture",
  "agentdesk-identity",
@@ -358,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-desktop-gpui"
-version = "0.2.15"
+version = "0.3.0"
 dependencies = [
  "agentdesk-capture",
  "agentdesk-identity",
@@ -394,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-host"
-version = "0.2.15"
+version = "0.3.0"
 dependencies = [
  "agentdesk-capture",
  "agentdesk-identity",
@@ -422,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-identity"
-version = "0.2.15"
+version = "0.3.0"
 dependencies = [
  "argon2 0.5.3",
  "base64 0.22.1",
@@ -440,8 +455,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentdesk-opus"
+version = "0.3.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "agentdesk-protocol"
-version = "0.2.15"
+version = "0.3.0"
 dependencies = [
  "bincode",
  "chrono",
@@ -453,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-quicksupport"
-version = "0.2.15"
+version = "0.3.0"
 dependencies = [
  "agentdesk-capture",
  "agentdesk-identity",
@@ -484,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-rmm"
-version = "0.2.15"
+version = "0.3.0"
 dependencies = [
  "agentdesk-protocol",
  "anyhow",
@@ -500,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-transport"
-version = "0.2.15"
+version = "0.3.0"
 dependencies = [
  "agentdesk-identity",
  "agentdesk-protocol",
@@ -509,6 +531,8 @@ dependencies = [
  "libc",
  "rand 0.8.8",
  "rustls",
+ "serde",
+ "serde_json",
  "sha2 0.10.9",
  "socket2",
  "thiserror 2.0.21",

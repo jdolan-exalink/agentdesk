@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod recording;
 pub mod h264;
 pub mod hostdiag;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -8,7 +9,10 @@ pub mod remote_pointer;
 pub mod stream;
 pub mod whiteboard;
 
-pub use audio::{is_voice_packet, spawn_audio_capture_worker, spawn_voice_capture_worker, AudioPlayer, VOICE_SEQ_FLAG};
+pub use audio::{
+    is_voice_packet, spawn_audio_capture_worker, spawn_audio_capture_worker_with, spawn_voice_capture_worker,
+    spawn_voice_capture_worker_with, AudioCodecSel, AudioPlayer, VOICE_SEQ_FLAG,
+};
 pub use h264::{supports_h264_decode, MfH264Decoder, MfH264Encoder};
 pub use printing::{enumerate_printers, print_file_to_printer};
 pub use stream::{
