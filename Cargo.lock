@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-agent"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agentdesk-identity",
  "agentdesk-protocol",
@@ -301,7 +301,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-bench"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agentdesk-capture",
  "agentdesk-protocol",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-capture"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agentdesk-opus",
  "agentdesk-protocol",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-desktop"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agentdesk-capture",
  "agentdesk-identity",
@@ -373,7 +373,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-desktop-gpui"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agentdesk-capture",
  "agentdesk-identity",
@@ -409,7 +409,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-host"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agentdesk-capture",
  "agentdesk-identity",
@@ -437,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-identity"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "argon2 0.5.3",
  "base64 0.22.1",
@@ -456,14 +456,14 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-opus"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "agentdesk-protocol"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "bincode",
  "chrono",
@@ -475,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-quicksupport"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agentdesk-capture",
  "agentdesk-identity",
@@ -506,7 +506,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-rmm"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agentdesk-protocol",
  "anyhow",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "agentdesk-transport"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "agentdesk-identity",
  "agentdesk-protocol",
