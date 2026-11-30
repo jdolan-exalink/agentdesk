@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod recording;
 pub mod h264;
 pub mod hostdiag;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
