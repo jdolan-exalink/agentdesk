@@ -20,6 +20,21 @@ pub struct AiContexts {
     pub windows_default: String,
     #[serde(default)]
     pub linux_default: String,
+    /// macOS (servidores 0.3.0+; los viejos lo ignoran).
+    #[serde(default)]
+    pub macos: String,
+    #[serde(default, skip_serializing)]
+    pub macos_default: String,
+}
+
+impl AiContexts {
+    fn slot(&mut self, fam: &str) -> (&mut String, String) {
+        match fam {
+            "linux" => (&mut self.linux, self.linux_default.clone()),
+            "macos" => (&mut self.macos, self.macos_default.clone()),
+            _ => (&mut self.windows, self.windows_default.clone()),
+        }
+    }
 }
 
 impl Client {
@@ -59,14 +74,9 @@ impl Client {
     }
 
     fn fill_ctx_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let c = &self.ai_ctx;
-        let text = if self.ai_ctx_family == "linux" {
-            if c.linux.trim().is_empty() { c.linux_default.clone() } else { c.linux.clone() }
-        } else if c.windows.trim().is_empty() {
-            c.windows_default.clone()
-        } else {
-            c.windows.clone()
-        };
+        let fam = self.ai_ctx_family;
+        let (cur, def) = self.ai_ctx.slot(fam);
+        let text = if cur.trim().is_empty() { def } else { cur.clone() };
         if let Some(inp) = &self.ai_ctx_input {
             inp.update(cx, |st, cx| st.set_value(text, window, cx));
         }
@@ -75,11 +85,8 @@ impl Client {
     fn store_ctx_input(&mut self, cx: &mut Context<Self>) {
         let Some(inp) = &self.ai_ctx_input else { return };
         let v = inp.read(cx).value().to_string();
-        let (cur, def) = if self.ai_ctx_family == "linux" {
-            (&mut self.ai_ctx.linux, self.ai_ctx.linux_default.clone())
-        } else {
-            (&mut self.ai_ctx.windows, self.ai_ctx.windows_default.clone())
-        };
+        let fam = self.ai_ctx_family;
+        let (cur, def) = self.ai_ctx.slot(fam);
         // Igual al predeterminado = sin personalizar.
         *cur = if v.trim() == def.trim() { String::new() } else { v };
     }
@@ -174,7 +181,15 @@ impl Client {
                         this.ai_ctx_family = "linux";
                         this.fill_ctx_input(window, cx);
                         cx.notify();
-                    }))),
+                    })))
+                    .when(!self.ai_ctx.macos_default.is_empty(), |d| {
+                        d.child(seg_btn2("aictx-mac", "macOS", fam == "macos", p).on_click(cx.listener(|this, _, window, cx| {
+                            this.store_ctx_input(cx);
+                            this.ai_ctx_family = "macos";
+                            this.fill_ctx_input(window, cx);
+                            cx.notify();
+                        })))
+                    }),
             )
             .when_some(self.ai_ctx_input.clone(), |d, inp| d.child(Textarea::new(&inp).h(px(140.))))
             .child(
@@ -183,11 +198,8 @@ impl Client {
                     .gap_2()
                     .child(ghost_btn("aictx-reset", Some(IconName::RotateCcw), "Predeterminado", p).on_click(cx.listener(
                         |this, _, window, cx| {
-                            if this.ai_ctx_family == "linux" {
-                                this.ai_ctx.linux.clear();
-                            } else {
-                                this.ai_ctx.windows.clear();
-                            }
+                            let fam = this.ai_ctx_family;
+                            this.ai_ctx.slot(fam).0.clear();
                             this.fill_ctx_input(window, cx);
                             cx.notify();
                         },

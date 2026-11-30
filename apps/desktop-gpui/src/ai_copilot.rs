@@ -76,6 +76,14 @@ fn clean_prompt(p: &str) -> String {
     p.lines().filter(|l| !l.trim_start().starts_with("(Equipo:")).collect::<Vec<_>>().join("\n").trim().to_string()
 }
 
+/// ¿La pregunta habla de lo que se ve? Entonces vale la pena mandar la captura.
+fn mentions_screen(p: &str) -> bool {
+    let l = p.to_lowercase();
+    ["pantalla", "ventana", "se ve", "ves ", "aparece", "mensaje de error", "captura", "screen"]
+        .iter()
+        .any(|k| l.contains(k))
+}
+
 /// Quita el bloque JSON de acciones del texto visible.
 fn visible_reply(r: &str) -> String {
     match r.find("```agentdesk-actions") {
@@ -120,8 +128,10 @@ impl Copilot {
             minimized: false,
             windowed: false,
             busy: false,
-            // En Windows mirar la pantalla ayuda mucho; en SSH no hay pantalla.
-            with_screen: !linux && !general,
+            // La captura se manda solo cuando hace falta (botón del ojo, «¿Qué hay en
+            // pantalla?» o una pregunta que habla de la pantalla): cada una es una ejecución
+            // en el equipo y muchos tokens.
+            with_screen: false,
             chat_session_id: None,
             msgs: vec![intro(linux, general)],
             history: Vec::new(),
@@ -281,7 +291,10 @@ impl Copilot {
             return;
         }
         self.input.update(cx, |st, cx| st.set_value("", window, cx));
-        let kind = if self.general() { None } else { Some("health") };
+        // "context": el servidor usa el diagnóstico reciente de este equipo (5 min) y solo lo
+        // vuelve a tomar si no hay; además responde en modo chat (corto). Los botones
+        // rápidos piden "health"/"logs" frescos y el informe completo.
+        let kind = if self.general() { None } else { Some("context") };
         self.ask(text, kind, cx);
     }
 
@@ -299,17 +312,13 @@ impl Copilot {
         let base = self.server_url.clone();
         let target = self.target.clone();
         let known = self.device_id;
-        let with_screen = self.with_screen && !self.linux;
+        let with_screen = !self.linux && (self.with_screen || mentions_screen(&prompt));
         let session = self.chat_session_id;
         let general = self.general();
-        let hint = if general {
-            ""
-        } else if self.linux {
-            "(Equipo: servidor Linux conectado por SSH; proponé comandos con shell \"bash\".)\n"
-        } else {
-            "(Equipo: Windows en sesión remota; proponé comandos con shell \"powershell\".)\n"
-        };
-        let full_prompt = format!("{hint}{prompt}");
+        // El sistema y el shell los pone el servidor según el equipo registrado
+        // (Windows, macOS o Linux); acá no se adivina.
+        let _ = general;
+        let full_prompt = prompt.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
