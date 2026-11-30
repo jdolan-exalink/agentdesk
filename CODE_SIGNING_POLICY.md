@@ -18,10 +18,10 @@ projects.
 
 ## Team roles
 
-- **Committers and reviewers:** [members of jdolan-exalink](https://github.com/jdolan-exalink).
-  Changes from anyone else arrive as pull requests and are reviewed by a
+- **Committers and reviewers:** the repository owner,
+  [jdolan-exalink](https://github.com/jdolan-exalink). Changes from anyone else arrive as pull requests and are reviewed by a
   committer before they are merged.
-- **Approvers:** the repository owner, [Juan Dolan](https://github.com/dolanss666).
+- **Approvers:** Juan ([jdolan-exalink](https://github.com/jdolan-exalink)).
   Every signing request is approved manually in SignPath, one release at a time.
 
 All team members use multi-factor authentication on GitHub and SignPath.
