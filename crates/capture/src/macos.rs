@@ -34,6 +34,7 @@ impl Default for ADMacDisplayInfo {
 }
 
 extern "C" {
+    fn ad_mac_set_view_window_frame(ns_view: *mut c_void, x: f64, y: f64, w: f64, h: f64);
     fn ad_mac_enumerate_displays(out_list: *mut ADMacDisplayInfo, max_count: usize) -> usize;
     fn ad_mac_capturer_create(display_id: u32) -> *mut c_void;
     fn ad_mac_capturer_wait_frame(
@@ -491,6 +492,13 @@ pub fn inject_input_event_checked(ev: &InputEvent) -> Option<(i32, i32)> {
 }
 
 pub fn cursor_is_at(target: (i32, i32)) -> bool {
+    // CGEventPost is asynchronous: reading the cursor right after posting usually still sees
+    // the previous position, which raised a false "macOS is blocking the mouse" warning while
+    // control worked fine. On macOS the only thing that drops our events is a missing
+    // Accessibility grant, so that is the check.
+    if has_accessibility() {
+        return true;
+    }
     let mut x = 0.0f64;
     let mut y = 0.0f64;
     if !unsafe { ad_mac_cursor_pos(&mut x, &mut y) } {
@@ -598,6 +606,12 @@ impl WallpaperBlackoutGuard {
 
 pub fn current_process_private_mb() -> f64 {
     unsafe { ad_mac_process_rss_mb() }
+}
+
+/// Moves and resizes the window that hosts `ns_view` (an AppKit `NSView*`). Global top-left
+/// coordinates in points.
+pub fn set_view_window_frame(ns_view: *mut c_void, x: f64, y: f64, w: f64, h: f64) {
+    unsafe { ad_mac_set_view_window_frame(ns_view, x, y, w, h) }
 }
 
 pub(crate) fn has_screen_recording() -> bool {

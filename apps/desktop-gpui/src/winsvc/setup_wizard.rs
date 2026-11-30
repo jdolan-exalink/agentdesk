@@ -43,7 +43,7 @@ pub fn run() {
         gpui_kit::init(cx);
         let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(
             include_bytes!("../../../desktop/assets/fonts/Inter.ttf").as_slice(),
-        )]);
+        ), std::borrow::Cow::Borrowed(crate::ui::MONO_FONT_BYTES)]);
         crate::apply_theme(cx, gpui_kit::component::ThemeMode::Light);
         let size = size(px(620.), px(450.));
         let bounds = Bounds::centered(None, size, cx);

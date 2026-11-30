@@ -26,6 +26,7 @@ mod updater;
 mod viewer;
 mod winsvc;
 mod tray_cleanup;
+mod mac_perms_ui;
 #[cfg(unix)]
 mod unix_instance;
 #[cfg(any(windows, target_os = "linux"))]
@@ -575,6 +576,7 @@ pub struct Client {
     pub local_access_status: String,
     pub show_local_password: bool,
     pub incoming_control: Option<IncomingControl>,
+    pub mac_perms: mac_perms_ui::MacPermsState,
     pub partner_allow_control: bool,
 
     // Auto-reconnect & Viewer lifecycle
@@ -886,6 +888,7 @@ impl Client {
             local_access_status: "Registrando este equipo…".into(),
             show_local_password: true,
             incoming_control: None,
+            mac_perms: mac_perms_ui::MacPermsState::initial(),
             partner_allow_control: true,
             viewer_end_rx,
             viewer_end_tx,
@@ -1254,6 +1257,7 @@ impl Client {
     fn poll_background(&mut self, cx: &mut Context<Self>) {
         let mut dirty = false;
         self.tick_device_status(cx);
+        dirty |= self.tick_mac_perms();
         while let Ok(ev) = self.host_rx.try_recv() {
             dirty = true;
             match ev {
@@ -1340,6 +1344,7 @@ impl Client {
                         let _ = ptx.send(PanelEvent::Toast(msg));
                     }
                 }
+                HostEvent::MacPermissionsNeeded => self.show_mac_perms(),
                 HostEvent::IncomingEnded => {
                     self.incoming_control = None;
                     if let Some(ptx) = self.incoming_panel_tx.take() {
@@ -2310,11 +2315,24 @@ impl Client {
     ) {
         self.active_viewer_count += 1;
         let label_title = label.clone();
+        let os_name = match &target {
+            Some(ReconnectTarget::Managed { device_id, .. }) => {
+                self.devices.iter().find(|d| d.id == *device_id).map(|d| d.os_name.clone())
+            }
+            Some(ReconnectTarget::Direct { connection_id, .. }) => self
+                .devices
+                .iter()
+                .find(|d| d.public_code.eq_ignore_ascii_case(connection_id))
+                .map(|d| d.os_name.clone()),
+            None => None,
+        }
+        .unwrap_or_default();
         let launch = ViewerLaunch {
             session_id,
             ws_url,
             allow_control,
             label,
+            os_name,
             target,
             server_url: self.base_url(cx),
             auth_token: self.auth.as_ref().map(|a| a.token.clone()),
@@ -5498,6 +5516,7 @@ impl Render for Client {
         let plus_pop = self.render_plus_menu(p, cx);
         let palette_pop = self.render_command_palette(p, cx);
         let incoming_pop = self.render_incoming_banner(p, cx);
+        let mac_perms_pop = self.render_mac_perms_modal(p, cx);
         let update_pop = self.render_update_popup(cx);
         let ai_cfg_pop = self.render_ai_config_popup(p, cx);
         let ssh_pop = self.render_ssh_popup(p, cx);
@@ -5558,6 +5577,7 @@ impl Render for Client {
                     ),
             )
             .when_some(incoming_pop, |this, pop| this.child(pop))
+            .when_some(mac_perms_pop, |this, pop| this.child(pop))
             .when_some(search_pop, |this, pop| this.child(pop))
             .when_some(plus_pop, |this, pop| this.child(pop))
             .when_some(acct_pop, |this, pop| this.child(pop))
@@ -7396,7 +7416,7 @@ fn main() {
             cx.text_system()
                 .add_fonts(vec![Cow::Borrowed(
                     include_bytes!("../../desktop/assets/fonts/Inter.ttf").as_slice(),
-                )])
+                ), Cow::Borrowed(crate::ui::MONO_FONT_BYTES)])
                 .expect("no se pudo cargar la fuente Inter");
             apply_theme(cx, if init_cfg.is_dark() { ThemeMode::Dark } else { ThemeMode::Light });
             cx.bind_keys([
@@ -7666,7 +7686,7 @@ fn run_panel_demo(light: bool) {
         gpui_kit::init(cx);
         let _ = cx.text_system().add_fonts(vec![Cow::Borrowed(
             include_bytes!("../../desktop/assets/fonts/Inter.ttf").as_slice(),
-        )]);
+        ), Cow::Borrowed(crate::ui::MONO_FONT_BYTES)]);
         apply_theme(cx, if light { ThemeMode::Light } else { ThemeMode::Dark });
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<PanelCommand>();

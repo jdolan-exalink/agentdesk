@@ -70,6 +70,8 @@ pub struct ViewerLaunch {
     pub ws_url: String,
     pub allow_control: bool,
     pub label: String,
+    /// Sistema operativo del equipo (de la lista de equipos), para el icono de la pestaña.
+    pub os_name: String,
     pub target: Option<ReconnectTarget>,
     pub server_url: String,
     pub auth_token: Option<String>,
@@ -125,6 +127,7 @@ pub struct RemoteSession {
     closed: bool,
     session_id: Uuid,
     label: SharedString,
+    os_name: String,
     allow_control: bool,
     server_url: String,
     auth_token: Option<String>,
@@ -154,6 +157,9 @@ pub struct RemoteSession {
     quality_preset: u8,
     transport_p2p: bool,
     transport_label: String,
+    /// Última posición/forma del cursor remoto. Ya no se dibuja ningún marcador encima del
+    /// video (el anillo azul molestaba): el puntero local alcanza.
+    #[allow(dead_code)]
     remote_cursor: Option<(f32, f32, bool, CursorShape)>,
     last_mouse_sent: Instant,
     monitors: Vec<MonitorInfo>,
@@ -803,6 +809,7 @@ impl RemoteSession {
             session_id: launch.session_id,
             closed: false,
             label: launch.label.into(),
+            os_name: launch.os_name,
             allow_control: launch.allow_control,
             server_url: launch.server_url,
             auth_token: launch.auth_token,
@@ -1183,6 +1190,10 @@ impl RemoteSession {
         self.label.clone()
     }
 
+    pub fn os_name(&self) -> &str {
+        &self.os_name
+    }
+
     /// Con imagen y sin cortarse.
     pub fn is_live(&self) -> bool {
         self.current_frame.is_some() && !self.notified_end
@@ -1311,26 +1322,6 @@ impl RemoteSession {
             ((px - ox) / dw).clamp(0.0, 1.0),
             ((py - oy) / dh).clamp(0.0, 1.0),
         )
-    }
-
-    fn norm_to_local_viewport(&self, x_norm: f32, y_norm: f32) -> Option<(f32, f32)> {
-        let bounds = self.viewport_bounds.get();
-        let bw: f32 = bounds.size.width.into();
-        let bh: f32 = bounds.size.height.into();
-        if bw <= 1.0 || bh <= 1.0 {
-            return None;
-        }
-        let fw = self.frame_dims.0.max(1) as f32;
-        let fh = self.frame_dims.1.max(1) as f32;
-        let scale = (bw / fw).min(bh / fh);
-        let dw = fw * scale;
-        let dh = fh * scale;
-        let ox = (bw - dw) * 0.5;
-        let oy = (bh - dh) * 0.5;
-        Some((
-            ox + x_norm.clamp(0.0, 1.0) * dw,
-            oy + y_norm.clamp(0.0, 1.0) * dh,
-        ))
     }
 
     fn send_dropped_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
@@ -1945,26 +1936,6 @@ impl Render for RemoteSession {
                                 )
                             })
                             .when_some(lag_overlay, |this, o| this.child(o))
-                            .when_some(self.remote_cursor, |this, (cx_n, cy_n, visible, _shape)| {
-                                if !visible {
-                                    return this;
-                                }
-                                if let Some((lx, ly)) = self.norm_to_local_viewport(cx_n, cy_n) {
-                                    this.child(
-                                        div()
-                                            .absolute()
-                                            .left(px((lx - 5.0).max(0.0)))
-                                            .top(px((ly - 5.0).max(0.0)))
-                                            .size(px(10.0))
-                                            .rounded_full()
-                                            .border_2()
-                                            .border_color(rgb(0x38BDF8))
-                                            .bg(rgb(0x0F172A)),
-                                    )
-                                } else {
-                                    this
-                                }
-                            })
                     )
             )
             .when(self.side_panel != SidePanel::None, |this| {

@@ -154,7 +154,8 @@ fn consume_host_events(rx: std::sync::mpsc::Receiver<HostEvent>) {
             }),
             HostEvent::IncomingChat { .. }
             | HostEvent::IncomingToast(_)
-            | HostEvent::RemoteVoice(_) => {}
+            | HostEvent::RemoteVoice(_)
+            | HostEvent::MacPermissionsNeeded => {}
         }
     }
 }

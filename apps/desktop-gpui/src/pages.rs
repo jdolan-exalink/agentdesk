@@ -234,104 +234,58 @@ impl Client {
             );
         }
 
-        // Banner de permisos TCC en macOS (Grabación de pantalla y Accesibilidad)
-        if cfg!(target_os = "macos") {
-            let perms = agentdesk_capture::check_platform_permissions();
-            if !perms.screen_recording || !perms.accessibility {
-                root = root.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .p_3()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(rgb(p.warning))
-                        .bg(rgb(p.panel))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_semibold()
-                                        .text_color(rgb(p.warning))
-                                        .child("Permisos de macOS requeridos para recibir control remoto"),
-                                )
-                                .child(
-                                    subtle_button("Volver a comprobar", "recheck-tcc", p)
-                                        .id("recheck-tcc")
-                                        .on_click(cx.listener(|_, _, _, cx| {
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(if perms.screen_recording { p.success } else { p.text }))
-                                                .child(if perms.screen_recording {
-                                                    "Grabación de pantalla: OK"
-                                                } else {
-                                                    "Grabación de pantalla: Pendiente"
-                                                }),
-                                        )
-                                        .when(!perms.screen_recording, |d| {
-                                            d.child(
-                                                subtle_button("Solicitar / Abrir Ajustes", "tcc-screen-btn", p)
-                                                    .id("tcc-screen-btn")
-                                                    .on_click(cx.listener(|_, _, _, cx| {
-                                                        agentdesk_capture::request_screen_recording_permission();
-                                                        agentdesk_capture::open_privacy_settings("screen");
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgb(if perms.accessibility { p.success } else { p.text }))
-                                                .child(if perms.accessibility {
-                                                    "Accesibilidad (mouse/teclado): OK"
-                                                } else {
-                                                    "Accesibilidad (mouse/teclado): Pendiente"
-                                                }),
-                                        )
-                                        .when(!perms.accessibility, |d| {
-                                            d.child(
-                                                subtle_button("Solicitar / Abrir Ajustes", "tcc-ax-btn", p)
-                                                    .id("tcc-ax-btn")
-                                                    .on_click(cx.listener(|_, _, _, cx| {
-                                                        agentdesk_capture::request_accessibility_permission();
-                                                        agentdesk_capture::open_privacy_settings("accessibility");
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                        }),
-                                ),
-                        ),
-                );
+        // Banner de permisos TCC en macOS (Grabación de pantalla y Accesibilidad): abre la guía.
+        if self.mac_perms_missing() {
+            let perms = self.mac_perms.perms.unwrap_or(agentdesk_capture::PlatformPermissions {
+                screen_recording: false,
+                accessibility: false,
+            });
+            let mut missing = Vec::new();
+            if !perms.screen_recording {
+                missing.push("Grabación de pantalla");
             }
+            if !perms.accessibility {
+                missing.push("Accesibilidad");
+            }
+            root = root.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .p_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(p.warning))
+                    .bg(rgb(p.panel))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(rgb(p.warning))
+                                    .child("Faltan permisos de macOS para recibir soporte remoto"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.muted))
+                                    .child(format!("Pendiente: {}.", missing.join(" y "))),
+                            ),
+                    )
+                    .child(
+                        action_button("Configurar permisos", "tcc-open-guide", p)
+                            .id("tcc-open-guide")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mac_perms.open = true;
+                                cx.notify();
+                            })),
+                    ),
+            );
         }
 
         if tab_sessions {

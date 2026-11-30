@@ -1929,7 +1929,7 @@ pub fn run_demo(theme: impl Fn(&mut App) + 'static) {
         gpui_kit::init(cx);
         let _ = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(
             include_bytes!("../../desktop/assets/fonts/Inter.ttf").as_slice(),
-        )]);
+        ), std::borrow::Cow::Borrowed(crate::ui::MONO_FONT_BYTES)]);
         theme(cx);
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<FsCmd>();
         let (ev_tx, ev_rx) = std::sync::mpsc::channel::<FsEvent>();

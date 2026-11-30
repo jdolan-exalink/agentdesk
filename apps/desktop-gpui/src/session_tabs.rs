@@ -60,11 +60,58 @@ impl Tab {
     fn is_ssh(&self) -> bool {
         matches!(self, Tab::Ssh(_))
     }
+    /// Sistema operativo del equipo; las terminales SSH son siempre servidores Linux.
+    fn os_name(&self, cx: &App) -> String {
+        match self {
+            Tab::Remote(t) => t.read(cx).os_name().to_string(),
+            Tab::Ssh(_) => "Linux".into(),
+        }
+    }
     fn element(&self) -> AnyElement {
         match self {
             Tab::Remote(t) => t.clone().into_any_element(),
             Tab::Ssh(t) => t.clone().into_any_element(),
         }
+    }
+}
+
+/// Índice de la pestaña activa después de mover `from` a `to`.
+fn active_after_move(active: usize, from: usize, to: usize) -> usize {
+    if active == from {
+        to
+    } else if from < active && to >= active {
+        active - 1
+    } else if from > active && to <= active {
+        active + 1
+    } else {
+        active
+    }
+}
+
+/// Pestaña que se está arrastrando para cambiarla de lugar.
+#[derive(Clone)]
+struct TabDrag {
+    strip: EntityId,
+    from: usize,
+    label: String,
+}
+
+struct TabDragGhost {
+    label: String,
+}
+
+impl Render for TabDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(7.))
+            .bg(rgb(0x151A24))
+            .border_1()
+            .border_color(rgb(0x3B82F6))
+            .text_xs()
+            .text_color(rgb(0xE9ECF2))
+            .child(self.label.clone())
     }
 }
 
@@ -162,6 +209,17 @@ impl SessionTabs {
                 }
             }
         }
+    }
+
+    /// Mueve la pestaña `from` al lugar `to`; la activa sigue siendo la misma conexión.
+    fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+            return;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = active_after_move(self.active, from, to);
+        cx.notify();
     }
 
     pub fn select(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -281,6 +339,7 @@ impl Render for SessionTabs {
         };
         let p = active.palette(cx);
         let multi = self.tabs.len() > 1;
+        let strip_id = cx.entity_id();
         let mut strip = div()
             .id("session-tab-strip")
             .flex()
@@ -297,6 +356,8 @@ impl Render for SessionTabs {
             let on = i == self.active;
             let label = t.label(cx);
             let (live, unread, ssh) = (t.is_live(cx), t.unread(cx), t.is_ssh());
+            let os_name = t.os_name(cx);
+            let drag = TabDrag { strip: strip_id, from: i, label: label.clone() };
             strip = strip.child(
                 div()
                     .id(SharedString::from(format!("stab-{i}")))
@@ -319,7 +380,30 @@ impl Render for SessionTabs {
                         this.active = i;
                         cx.notify();
                     }))
+                    // Arrastrar una pestaña sobre otra la cambia de lugar.
+                    .on_drag(drag, |d, _, _, cx| cx.new(|_| TabDragGhost { label: d.label.clone() }))
+                    .drag_over::<TabDrag>(move |s, d, _, _| {
+                        if d.strip == strip_id && d.from != i {
+                            s.bg(rgb(0x1C2433)).border_color(rgb(p.accent))
+                        } else {
+                            s
+                        }
+                    })
+                    .on_drop(cx.listener(move |this, d: &TabDrag, _, cx| {
+                        if d.strip == strip_id {
+                            this.move_tab(d.from, i, cx);
+                        }
+                    }))
                     .child(div().flex_none().size(px(7.)).rounded_full().bg(rgb(if live { p.success } else { p.warning })))
+                    .when(!os_name.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("stab-os-{i}")))
+                                .flex_none()
+                                .tooltip(tip(crate::os_icons::os_label_short(&os_name)))
+                                .child(crate::os_icons::os_logo(&os_name).size(px(13.))),
+                        )
+                    })
                     .when(ssh, |d| d.child(Icon::new(IconName::SquareTerminal).size(px(12.))))
                     .child(div().min_w_0().truncate().child(label))
                     .when(unread > 0, |d| {
@@ -374,5 +458,20 @@ impl Render for SessionTabs {
             .bg(rgb(0x090B0E))
             .when(multi, |d| d.child(strip))
             .child(div().flex_1().min_h_0().child(active.element()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::active_after_move;
+
+    #[::core::prelude::v1::test]
+    fn active_tab_follows_reorder() {
+        // [A B C], activa B (1)
+        assert_eq!(active_after_move(1, 1, 2), 2); // muevo la activa
+        assert_eq!(active_after_move(1, 0, 2), 0); // A al final: [B C A]
+        assert_eq!(active_after_move(1, 2, 0), 2); // C al principio: [C A B]
+        assert_eq!(active_after_move(1, 2, 1), 2); // C antes de B: [A C B]
+        assert_eq!(active_after_move(0, 1, 2), 0); // no toca a la activa
     }
 }

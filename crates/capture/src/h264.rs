@@ -51,7 +51,7 @@ pub fn bgra_to_nv12(bgra: &[u8], w: u32, h: u32, out: &mut Vec<u8>) {
     }
 }
 
-/// Integer BT.601 NV12 -> BGRA conversion.
+/// Integer BT.601 NV12 -> BGRA conversion (chroma plane right after `h` luma rows).
 pub fn nv12_to_bgra(
     nv12: &[u8],
     w: u32,
@@ -60,13 +60,43 @@ pub fn nv12_to_bgra(
     stride_uv: usize,
     out: &mut Vec<u8>,
 ) {
+    nv12_to_bgra_at(nv12, w, h, stride_y, stride_uv, stride_y * h as usize, out)
+}
+
+/// Where the chroma plane starts in a decoder's NV12 surface. Decoders pad the luma plane to
+/// whole 16-row macroblocks (1080 -> 1088), so the chroma plane is *not* right after the
+/// visible rows: reading it there shifts the colour 8 rows and smears it under every edge.
+/// The surface height comes from the buffer size (`stride * rows * 3 / 2`).
+pub fn nv12_uv_offset(len: usize, stride: usize, visible_h: u32) -> usize {
+    let visible_h = visible_h as usize;
+    if stride == 0 {
+        return 0;
+    }
+    let rows = len * 2 / (3 * stride);
+    let rows = if rows >= visible_h && rows <= visible_h + 64 { rows & !1 } else { visible_h };
+    stride * rows
+}
+
+/// Integer BT.601 NV12 -> BGRA conversion with an explicit chroma plane offset.
+pub fn nv12_to_bgra_at(
+    nv12: &[u8],
+    w: u32,
+    h: u32,
+    stride_y: usize,
+    stride_uv: usize,
+    uv_base: usize,
+    out: &mut Vec<u8>,
+) {
     let w = w as usize;
     let h = h as usize;
-    if w == 0 || h == 0 || nv12.len() < stride_y * h + stride_uv * (h / 2) {
+    if w == 0
+        || h == 0
+        || uv_base < stride_y * h
+        || nv12.len() < uv_base + stride_uv * (h / 2).saturating_sub(1) + w
+    {
         out.clear();
         return;
     }
-    let uv_base = stride_y * h;
     out.resize(w * h * 4, 255);
     for row in 0..h {
         let y_row = &nv12[row * stride_y..row * stride_y + w];
@@ -908,7 +938,8 @@ mod win_mf {
                                     let sl = std::slice::from_raw_parts(p, len as usize);
                                     let draw_w = hint_w.min(w).max(2);
                                     let draw_h = hint_h.min(h).max(2);
-                                    nv12_to_bgra(sl, draw_w, draw_h, stride, stride, &mut self.bgra_out);
+                                    let uv_base = nv12_uv_offset(sl.len(), stride, draw_h.max(h));
+                                    nv12_to_bgra_at(sl, draw_w, draw_h, stride, stride, uv_base, &mut self.bgra_out);
                                     if !self.bgra_out.is_empty() {
                                         last_frame = Some((draw_w, draw_h, self.bgra_out.clone()));
                                     }
@@ -1563,6 +1594,38 @@ mod tests {
         assert!(decoded_ok >= 3, "decoded only {decoded_ok} frames");
     }
 
+    /// 1080 rows are not a whole number of macroblocks: the decoder pads its surface to 1088,
+    /// and the colour must still line up with the edges (it used to slide 8 rows down).
+    #[test]
+    fn h264_1080p_colour_stays_on_its_rows() {
+        let (w, h) = (1920u32, 1080u32);
+        let mut enc = MfH264Encoder::try_new(w, h, 30, 8_000_000).expect("H.264 encoder");
+        let mut dec = MfH264Decoder::try_new().expect("H.264 decoder");
+        // Top half green, bottom half magenta (BGRA).
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            let px = if y < h / 2 { [40u8, 200, 40, 255] } else { [200u8, 40, 200, 255] };
+            for _ in 0..w {
+                bgra.extend_from_slice(&px);
+            }
+        }
+        let mut checked = 0;
+        for i in 0..8 {
+            let Some(nal) = enc.encode_bgra(&bgra, w, h, i == 0).expect("encode") else { continue };
+            if let Some((dw, dh, out)) = dec.decode_to_bgra(&nal, w, h).expect("decode") {
+                assert_eq!((dw, dh), (w, h));
+                // Rows just below the edge must be magenta (high red and blue, low green).
+                for row in [h / 2 + 2, h / 2 + 6] {
+                    let i = ((row * w + 960) * 4) as usize;
+                    let (b, g, r) = (out[i] as i32, out[i + 1] as i32, out[i + 2] as i32);
+                    assert!(r > 140 && b > 140 && g < 100, "row {row}: bgr=({b},{g},{r})");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 2, "decoded only {checked} frames");
+    }
+
     #[test]
     fn bgra_nv12_roundtrip_preserves_colors() {
         let w = 16u32;
@@ -1586,5 +1649,20 @@ mod tests {
 
         let center = ((8 * w + 8) * 4) as usize;
         assert!((dst[center + 2] as i32 - src[center + 2] as i32).abs() < 12);
+    }
+}
+
+#[cfg(test)]
+mod nv12_offset_tests {
+    use super::nv12_uv_offset;
+
+    #[test]
+    fn padded_surface_uses_aligned_height() {
+        // 1920x1080 decoded into a 1920x1088 surface.
+        assert_eq!(nv12_uv_offset(1920 * 1088 * 3 / 2, 1920, 1080), 1920 * 1088);
+        // Unpadded surface.
+        assert_eq!(nv12_uv_offset(1920 * 1080 * 3 / 2, 1920, 1080), 1920 * 1080);
+        // Nonsense length falls back to the visible height.
+        assert_eq!(nv12_uv_offset(10, 1920, 1080), 1920 * 1080);
     }
 }
