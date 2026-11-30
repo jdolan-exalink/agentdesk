@@ -4,6 +4,20 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.3.0 — 2026-11-30
+- Seguridad: el cliente verifica la identidad del equipo remoto en cada conexión cifrada y corta si no coincide con la que conoce (protege contra un servidor o relay en el medio).
+- Inicio de sesión con la cuenta de la empresa (Entra ID, Google, LDAP/AD) y MFA obligatorio cuando el administrador lo activa.
+- IA: detecta bien el sistema (Windows, macOS o Linux) y propone comandos de su shell; respuestas cortas en el chat, máximo dos comandos por respuesta y sin repetir, y ya no corre un diagnóstico completo ni saca captura en cada mensaje.
+- IA: botón para resumir la conversación y dejarla registrada.
+- Actualizaciones: canal beta por equipo o carpeta, y tilde «Recibir versiones beta» en Configuración. Si una versión nueva no arranca 3 veces seguidas, vuelve sola a la anterior.
+- Copias de archivos reanudables: «Reanudar» sigue desde donde se cortó y cada archivo se verifica con SHA-256 al llegar.
+- Audio de la sesión y voz con Opus: mejor sonido con un tercio del ancho de banda.
+- Grabar la sesión: la persona del equipo tiene que aceptar y puede detenerla con REC en su panel. Se guarda en Videos/AgentDesk.
+- Soporte: cada ticket muestra prioridad y plazo del SLA; ficha del ticket con notas internas, respuestas, tiempo trabajado y artículos sugeridos; informe de soporte en PDF.
+- Calendario de técnicos en Soporte (día, semana y mes) con Google, Microsoft 365 o CalDAV, avisos de citas y detección de choques.
+- Libreta: importar y exportar en CSV (con vista previa) y notas por equipo.
+- QuickSupport se une a un ticket web con un enlace o un código de 8 dígitos; conectar desde un ticket pide ID, contraseña y que la persona acepte.
+
 ## 0.2.15 — 2026-11-30
 - Mac y Linux reciben las actualizaciones: el aviso «Actualización disponible» ahora aparece también ahí (antes solo en Windows).
 - Linux: la actualización reemplaza el AppImage completo y AgentDesk se vuelve a abrir solo.
