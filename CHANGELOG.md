@@ -9,6 +9,8 @@ viñetas pensando en el técnico que las va a leer, no en el código.
 - Ajustes › Versiones muestra siempre la versión instalada en este equipo y su canal, y con sesión, la estable y la beta publicadas por plataforma y qué versiones tienen los equipos.
 - Las betas se llaman X.Y.Z-beta.N. Al tildar «Recibir versiones beta» el equipo instala la beta de su versión; al destildarlo vuelve a la estable.
 - Si una versión vuelve atrás sola en algún equipo, el panel de Versiones lo muestra.
+- macOS: la actualización se instala sola (reemplaza la app y la reabre) en vez de solo abrir el .dmg.
+- Linux: el AppImage ya no se cierra al abrir en distros nuevas (CachyOS, Arch, Fedora): usa el libxkbcommon/libxcb del sistema.
 
 ## 0.3.0 — 2026-11-30
 - Seguridad: el cliente verifica la identidad del equipo remoto en cada conexión cifrada y corta si no coincide con la que conoce (protege contra un servidor o relay en el medio).
