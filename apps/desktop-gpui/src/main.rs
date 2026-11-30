@@ -20,6 +20,7 @@ mod shell;
 mod ssh;
 mod ssh_term;
 mod theme;
+mod tickets_ui;
 mod os_icons;
 mod quick_menu;
 mod reports_ui;
@@ -537,6 +538,8 @@ pub struct Client {
     pub resolving_ticket: Option<(Uuid, String)>,
     pub resolve_outcome: String,
     pub resolve_summary_input: Entity<InputState>,
+    /// Respuesta o nota interna en la ficha del ticket.
+    pub ticket_comment_in: Entity<InputState>,
     pub rmm_device_idx: usize,
     pub rmm_dev_menu_open: bool,
     pub rmm_dev_picker_hover: bool,
@@ -880,6 +883,7 @@ impl Client {
             resolving_ticket: None,
             resolve_outcome: "resolved".into(),
             resolve_summary_input: mk(window, cx, "Resumen de resolución del incidente…", "", false),
+            ticket_comment_in: mk(window, cx, "Escribí una respuesta o una nota interna…", "", false),
             rmm_device_idx: 0,
             rmm_dev_menu_open: false,
             rmm_dev_picker_hover: false,
@@ -3802,13 +3806,18 @@ impl Client {
                         .bearer_auth(tok)
                         .send()
                         .ok()?
-                        .json::<Vec<SupportTicketDto>>()
+                        .json::<Vec<serde_json::Value>>()
                         .ok()
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if let Some(t) = res {
-                    this.tickets = t;
+                if let Some(values) = res {
+                    // Desde 0.3.0 cada ticket trae además SLA, prioridad y tiempo.
+                    tickets_ui::store_meta(&values);
+                    this.tickets = values
+                        .into_iter()
+                        .filter_map(|v| serde_json::from_value::<SupportTicketDto>(v).ok())
+                        .collect();
                 }
                 cx.notify();
             })

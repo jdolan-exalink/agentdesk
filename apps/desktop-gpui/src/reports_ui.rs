@@ -1064,6 +1064,9 @@ impl Client {
                 .items_center()
                 .gap_2()
                 .child(div().flex_1().child(section_head(IconName::ScrollText, "Auditoría reciente", p)))
+                .child(icon_btn_sm("export-support-pdf", IconName::ScrollText, "Informe de soporte (PDF, últimos 30 días)", false, p).on_click(
+                    cx.listener(|this, _, _, cx| this.download_support_pdf(cx)),
+                ))
                 .child(icon_btn_sm("export-csv", IconName::Download, "Descargar sesiones.csv", false, p).on_click(
                     cx.listener(|this, _, _, cx| this.export_sessions_csv(cx)),
                 )),
