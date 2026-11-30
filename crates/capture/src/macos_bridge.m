@@ -759,3 +759,25 @@ double ad_mac_process_rss_mb(void) {
     }
     return 0.0;
 }
+
+// ---------------------------------------------------------------------------
+// Window placement (floating session panel)
+// ---------------------------------------------------------------------------
+
+// Moves/resizes the NSWindow that hosts `ns_view`. x/y are global top-left coordinates in
+// points (like CGDisplayBounds); Cocoa frames are bottom-left based on the primary screen.
+void ad_mac_set_view_window_frame(void *ns_view, double x, double y, double w, double h) {
+    if (!ns_view) {
+        return;
+    }
+    NSView *view = (__bridge NSView *)ns_view;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSWindow *win = [view window];
+        NSScreen *primary = [[NSScreen screens] firstObject];
+        if (!win || !primary) {
+            return;
+        }
+        double cocoa_y = primary.frame.size.height - (y + h);
+        [win setFrame:NSMakeRect(x, cocoa_y, w, h) display:YES animate:NO];
+    });
+}

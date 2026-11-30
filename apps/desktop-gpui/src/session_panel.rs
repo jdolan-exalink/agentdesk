@@ -142,7 +142,18 @@ fn extract_hwnd(window: &mut Window) -> Option<isize> {
     Some(h.hwnd.get() as isize)
 }
 
-#[cfg(not(windows))]
+/// macOS: el `NSView*` de la ventana (para moverla y achicarla con `dock_hwnd_bottom_right`).
+#[cfg(target_os = "macos")]
+fn extract_hwnd(window: &mut Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else {
+        return None;
+    };
+    Some(h.ns_view.as_ptr() as isize)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn extract_hwnd(_window: &mut Window) -> Option<isize> {
     None
 }
@@ -176,7 +187,27 @@ fn dock_hwnd_bottom_right(hwnd_val: Option<isize>, w: i32, h: i32, flush_edge: b
     }
 }
 
-#[cfg(not(windows))]
+/// macOS: antes no hacía nada y el panel quedaba con su tamaño completo al plegarlo (un
+/// cuadro azul grande con la pestaña chiquita adentro). Coordenadas en puntos.
+#[cfg(target_os = "macos")]
+fn dock_hwnd_bottom_right(hwnd_val: Option<isize>, w: i32, h: i32, _flush_edge: bool, _scale: f32) {
+    let Some(view) = hwnd_val else {
+        return;
+    };
+    let (_, _, right, _) = work_area_rect();
+    let (bottom, gap) = dock_bottom(1.0);
+    let x = (right - w).max(0);
+    let y = (bottom - h - gap).max(0);
+    agentdesk_capture::win::set_view_window_frame(
+        view as *mut std::ffi::c_void,
+        x as f64,
+        y as f64,
+        w as f64,
+        h as f64,
+    );
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 fn dock_hwnd_bottom_right(_hwnd: Option<isize>, _w: i32, _h: i32, _flush_edge: bool, _scale: f32) {}
 
 #[derive(Clone)]
