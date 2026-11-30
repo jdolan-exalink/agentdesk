@@ -1,8 +1,10 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod agenda_ui;
 mod ai_config;
 mod ai_context_ui;
 mod ai_copilot;
+mod calendar_ui;
 mod config;
 mod consent_ui;
 mod direct_ssh;
@@ -17,6 +19,7 @@ mod session_panel;
 mod session_tabs;
 mod scripts_ui;
 mod shell;
+mod sso_ui;
 mod ssh;
 mod ssh_term;
 mod theme;
@@ -42,8 +45,8 @@ mod linux_tray;
 use agentdesk_protocol::{
     AddressBookEntryDto, AiChatMessageDto, AiChatRequest, AiChatResponse,
     AiChatSessionSummaryDto, AiExecuteActionRequest, AiProposedActionDto, AiSettingsDto,
-    AuditEventDto, AuthResponse, AuthUserInfo, CalendarEventDto, ChangePasswordRequest,
-    ClientLookupResponse, CreateCalendarEventRequest, CreateEnrollmentResponse,
+    AuditEventDto, AuthResponse, AuthUserInfo, ChangePasswordRequest,
+    ClientLookupResponse, CreateEnrollmentResponse,
     CreateSessionRequest, CreateSessionResponse, CreateUserRequest, DeviceDto, DeviceGroupDto,
     DirectConnectRequest, DirectConnectResponse, DocPageDto, LoginRequest, MfaSetupResponse,
     MfaVerifyRequest, ResolveTicketRequest, RmmCommandDto, RunCommandRequest, RunDiagnosticRequest,
@@ -339,6 +342,7 @@ pub enum Page {
     Support,
     Sessions,
     Agenda,
+    Calendar,
     Monitoring,
     Automation,
     Ai,
@@ -355,6 +359,7 @@ impl Page {
             Self::Support => "Soporte",
             Self::Sessions => "Historial de sesiones",
             Self::Agenda => "Ordenadores y contactos",
+            Self::Calendar => "Calendario",
             Self::Monitoring => "Alertas y terminal",
             Self::Automation => "Automatización",
             Self::Ai => "AgentDesk AI",
@@ -580,8 +585,6 @@ pub struct Client {
     pub live_error: String,
     pub live_running: Option<Uuid>,
     pub live_gen: u64,
-    pub cal_title_in: Entity<InputState>,
-    pub cal_client_in: Entity<InputState>,
     pub new_user_email_in: Entity<InputState>,
     pub new_user_name_in: Entity<InputState>,
     pub new_user_pw_in: Entity<InputState>,
@@ -730,7 +733,9 @@ pub struct Client {
     pub groups: Vec<DeviceGroupDto>,
     pub tickets: Vec<SupportTicketDto>,
     pub sessions: Vec<SessionDto>,
-    pub calendar: Vec<CalendarEventDto>,
+    pub cal: calendar_ui::CalState,
+    pub agenda_x: agenda_ui::AgendaExtra,
+    pub sso: sso_ui::SsoState,
     pub docs: Vec<DocPageDto>,
     pub audit: Vec<AuditEventDto>,
     pub users: Vec<UserDto>,
@@ -851,7 +856,7 @@ impl Client {
             owner_email_input: mk(window, cx, "Email propietario (ej: tecnico@empresa.com)", &owner_val, false),
             server_url: mk(window, cx, "https://agentdesk.dolan.com.ar", &server_val, false),
             service_enroll_token_in: mk(window, cx, "Token enrolamiento para AgentDeskHost", "", false),
-            login_email: mk(window, cx, "Correo electrónico", &last_email, false),
+            login_email: mk(window, cx, "Correo o usuario de la empresa", &last_email, false),
             login_password: mk(window, cx, "Contraseña", "", true),
             login_mfa: mk(window, cx, "Código MFA 6 dígitos", "", false),
             cur_pw_in: mk(window, cx, "Contraseña actual", "", true),
@@ -916,8 +921,6 @@ impl Client {
             live_error: String::new(),
             live_running: None,
             live_gen: 0,
-            cal_title_in: mk(window, cx, "Título mantenimiento", "", false),
-            cal_client_in: mk(window, cx, "Cliente", "", false),
             new_user_email_in: mk(window, cx, "nuevo@empresa.com", "", false),
             new_user_name_in: mk(window, cx, "Nombre visible", "", false),
             new_user_pw_in: mk(window, cx, "Contraseña inicial", "", true),
@@ -1041,7 +1044,9 @@ impl Client {
             groups: Vec::new(),
             tickets: Vec::new(),
             sessions: Vec::new(),
-            calendar: Vec::new(),
+            cal: Default::default(),
+            agenda_x: Default::default(),
+            sso: Default::default(),
             docs: Vec::new(),
             audit: Vec::new(),
             users: Vec::new(),
@@ -1117,6 +1122,8 @@ impl Client {
             if let Ok(pg) = std::env::var("AGENTDESK_DEMO_PAGE") {
                 if pg.starts_with("reports") || pg == "notif" {
                     cx.defer_in(window, move |this, _, cx| this.demo_reports(&pg, cx));
+                } else if pg.starts_with("cal") || pg == "notes" || pg == "csvimport" || pg == "sso" {
+                    cx.defer_in(window, move |this, window, cx| this.demo_calendar(&pg, window, cx));
                 }
             }
             if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "tabs") {
@@ -2704,25 +2711,7 @@ impl Client {
                 .await;
             this.update(cx, |this, cx| {
                 match res {
-                    Ok((auth, mfa_enroll)) => {
-                        this.cfg.last_email = auth.user.email.clone();
-                        this.cfg
-                            .set_saved_auth(auth.token.clone(), this.base_url(cx));
-                        let _ = this.cfg.save(&this.config_path);
-                        this.server_status = format!("Conectado como {}", auth.user.display_name);
-                        this.auth = Some(auth);
-                        this.login_open = false;
-                        this.login_error.clear();
-                        this.mfa_required = false;
-                        this.account_menu_open = false;
-                        if mfa_enroll {
-                            this.page = Page::UsersMfa;
-                            this.server_status =
-                                "Tu organización exige MFA: generá el secreto TOTP y activalo para seguir.".into();
-                        } else {
-                            this.refresh_all(cx);
-                        }
-                    }
+                    Ok((auth, mfa_enroll)) => this.finish_login(auth, mfa_enroll, cx),
                     Err(e) if e == "mfa_code_required" => {
                         this.mfa_required = true;
                         this.login_error = "Ingresá el código TOTP de 6 dígitos.".into();
@@ -2736,6 +2725,27 @@ impl Client {
             .ok();
         })
         .detach();
+    }
+
+    /// Deja la sesión iniciada (login con contraseña o con el proveedor de la empresa).
+    pub fn finish_login(&mut self, auth: AuthResponse, mfa_enroll: bool, cx: &mut Context<Self>) {
+        self.cfg.last_email = auth.user.email.clone();
+        self.cfg
+            .set_saved_auth(auth.token.clone(), self.base_url(cx));
+        let _ = self.cfg.save(&self.config_path);
+        self.server_status = format!("Conectado como {}", auth.user.display_name);
+        self.auth = Some(auth);
+        self.login_open = false;
+        self.login_error.clear();
+        self.mfa_required = false;
+        self.account_menu_open = false;
+        if mfa_enroll {
+            self.page = Page::UsersMfa;
+            self.server_status =
+                "Tu organización exige MFA: generá el secreto TOTP y activalo para seguir.".into();
+        } else {
+            self.refresh_all(cx);
+        }
     }
 
     fn bind_change_password_enter(
@@ -4198,83 +4208,23 @@ impl Client {
         .detach();
     }
 
+    /// Documentación técnica (el calendario tiene su propia página desde 0.3.0).
     pub fn load_calendar_docs(&mut self, cx: &mut Context<Self>) {
-        let Some(auth) = &self.auth else { return };
         let base = self.base_url(cx);
-        let tok = auth.token.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let c = reqwest::blocking::Client::new();
-                    let cal = c.get(format!("{base}/api/v1/calendar")).bearer_auth(&tok).send().ok()?.json::<Vec<CalendarEventDto>>().ok()?;
-                    let docs = c.get(format!("{base}/api/v1/docs")).send().ok()?.json::<Vec<DocPageDto>>().ok()?;
-                    Some((cal, docs))
+                    reqwest::blocking::Client::new().get(format!("{base}/api/v1/docs")).send().ok()?.json::<Vec<DocPageDto>>().ok()
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if let Some((cal, docs)) = res {
-                    this.calendar = cal;
+                if let Some(docs) = res {
                     this.docs = docs;
                 }
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
-    }
-
-    pub fn create_calendar_event(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(auth) = &self.auth else { return };
-        let title = self.cal_title_in.read(cx).value().trim().to_string();
-        if title.is_empty() {
-            return;
-        }
-        let client_name = self.cal_client_in.read(cx).value().trim().to_string();
-        self.cal_title_in = cx.new(|cx| InputState::new(window, cx).placeholder("Título mantenimiento"));
-        self.cal_client_in = cx.new(|cx| InputState::new(window, cx).placeholder("Cliente"));
-        let start = chrono::Utc::now() + chrono::Duration::hours(2);
-        let end = start + chrono::Duration::minutes(60);
-        let base = self.base_url(cx);
-        let tok = auth.token.clone();
-        cx.spawn(async move |this, cx| {
-            let _ = cx
-                .background_executor()
-                .spawn(async move {
-                    let _ = reqwest::blocking::Client::new()
-                        .post(format!("{base}/api/v1/calendar"))
-                        .bearer_auth(tok)
-                        .json(&CreateCalendarEventRequest {
-                            device_id: None,
-                            title,
-                            client_name,
-                            starts_at: start,
-                            ends_at: end,
-                            notes: String::new(),
-                        })
-                        .send();
-                })
-                .await;
-            this.update(cx, |this, cx| this.load_calendar_docs(cx)).ok();
-        })
-        .detach();
-    }
-
-    pub fn delete_calendar_event(&mut self, eid: Uuid, cx: &mut Context<Self>) {
-        let Some(auth) = &self.auth else { return };
-        let base = self.base_url(cx);
-        let tok = auth.token.clone();
-        cx.spawn(async move |this, cx| {
-            let _ = cx
-                .background_executor()
-                .spawn(async move {
-                    let _ = reqwest::blocking::Client::new()
-                        .delete(format!("{base}/api/v1/calendar/{eid}"))
-                        .bearer_auth(tok)
-                        .send();
-                })
-                .await;
-            this.update(cx, |this, cx| this.load_calendar_docs(cx)).ok();
         })
         .detach();
     }
@@ -5188,6 +5138,7 @@ impl Client {
             Page::Sessions => self.render_sessions(cx),
             Page::Monitoring => self.render_monitoring(cx),
             Page::Automation => self.render_automation(cx),
+            Page::Calendar => self.render_calendar_page(cx),
             Page::Reports => self.render_reports(cx),
             Page::Ai => self.render_ai_page(cx),
             Page::UsersMfa => {
@@ -5638,6 +5589,8 @@ impl Client {
     }
 
     fn render_login_dialog(&mut self, p: Palette, cx: &mut Context<Self>) -> Div {
+        self.load_sso_providers(cx);
+        let sso = self.render_sso_buttons(p, cx);
         div()
             .absolute()
             .inset_0()
@@ -5673,6 +5626,7 @@ impl Client {
                                     .id("cancel-login")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.login_open = false;
+                                        this.sso.waiting = None;
                                         cx.notify();
                                     })),
                             )
@@ -5681,7 +5635,8 @@ impl Client {
                                     .id("submit-login")
                                     .on_click(cx.listener(|this, _, _, cx| this.login(cx))),
                             ),
-                    ),
+                    )
+                    .children(sso),
             )
     }
 
@@ -5810,7 +5765,7 @@ impl Render for Client {
         let p = self.palette();
         let show_ai = self.show_ai;
         let show_notif = self.show_notifications;
-        let full_bleed = matches!(self.page.rail_page(), Page::Devices | Page::Reports);
+        let full_bleed = matches!(self.page.rail_page(), Page::Devices | Page::Reports) || self.page == Page::Calendar;
         let search_pop = self.render_search_dropdown(p, cx);
         let acct_pop = self.render_account_menu_overlay(p, cx);
         let reconn_pop = self.render_reconnect_dialog(p, cx);
@@ -5836,6 +5791,9 @@ impl Render for Client {
         let ssh_pop = self.render_ssh_popup(p, cx);
         let agent_pop = self.render_agent_install_popup(p, cx);
         let dssh_pop = self.render_direct_ssh_dialog(p, cx);
+        let cal_editor_pop = self.render_cal_editor(p, cx);
+        let csv_import_pop = self.render_agenda_import_dialog(p, cx);
+        let reminders_pop = self.render_cal_reminders(p, cx);
         let rail = self.render_rail(cx);
         let topbar = self.render_topbar(cx);
         let page = self.render_page(cx);
@@ -5933,6 +5891,9 @@ impl Render for Client {
             .when_some(ssh_pop, |this, pop| this.child(pop))
             .when_some(agent_pop, |this, pop| this.child(pop))
             .when_some(dssh_pop, |this, pop| this.child(pop))
+            .when_some(cal_editor_pop, |this, pop| this.child(pop))
+            .when_some(csv_import_pop, |this, pop| this.child(pop))
+            .when_some(reminders_pop, |this, pop| this.child(pop))
             // Versión instalada, discreta abajo a la derecha.
             .child(
                 div()
