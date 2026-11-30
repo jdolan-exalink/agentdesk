@@ -11,6 +11,7 @@ viñetas pensando en el técnico que las va a leer, no en el código.
 - AgentDesk QuickSupport para Mac muestra los mismos pasos de permisos.
 - El técnico ve en la sesión qué permiso falta en el Mac y que la persona del otro lado está recibiendo la guía.
 - Se quitó el circulito azul que aparecía junto al puntero del mouse en la sesión remota.
+- Imagen corregida en pantallas de 1080 píxeles de alto (como 1920×1080): los colores salían corridos unas líneas hacia abajo y dejaban manchas bajo los iconos y el texto.
 - En la ventana de conexiones, las pestañas se pueden cambiar de lugar arrastrándolas.
 - Cada pestaña muestra el icono del sistema del equipo (Windows, macOS o Linux).
 
