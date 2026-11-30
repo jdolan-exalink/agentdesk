@@ -7690,6 +7690,8 @@ fn main() {
 
             let main_handle = open_window(
                 WindowOptions {
+                    icon: crate::ui::window_icon(),
+                    app_id: crate::ui::window_app_id(),
                     window_bounds: Some(init_bounds),
                     titlebar: Some(TitlebarOptions {
                         title: Some("AgentDesk".into()),

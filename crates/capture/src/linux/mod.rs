@@ -213,3 +213,33 @@ mod live_tests {
         println!("private_mb={}", current_process_private_mb());
     }
 }
+
+/// X11: da el foco del teclado a una ventana nuestra. El panel flotante de la sesión es una
+/// ventana "override-redirect" (sin gestor de ventanas), que nunca recibe el teclado sola: sin
+/// esto no se podía escribir en el chat.
+pub fn x11_focus_window(xid: u32) {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt as _, InputFocus};
+    if let Ok((conn, _)) = x11rb::rust_connection::RustConnection::connect(None) {
+        let _ = conn.set_input_focus(InputFocus::PARENT, xid, x11rb::CURRENT_TIME);
+        let _ = conn.flush();
+    }
+}
+
+/// X11: mueve y redimensiona una ventana nuestra (px físicos, origen arriba-izquierda).
+pub fn x11_move_resize_window(xid: u32, x: i32, y: i32, w: i32, h: i32) {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _, StackMode};
+    if let Ok((conn, _)) = x11rb::rust_connection::RustConnection::connect(None) {
+        let _ = conn.configure_window(
+            xid,
+            &ConfigureWindowAux::new()
+                .x(x)
+                .y(y)
+                .width(w.max(1) as u32)
+                .height(h.max(1) as u32)
+                .stack_mode(StackMode::ABOVE),
+        );
+        let _ = conn.flush();
+    }
+}

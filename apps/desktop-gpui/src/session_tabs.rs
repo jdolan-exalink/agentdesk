@@ -308,6 +308,8 @@ pub fn open_session_window(
     let mut make = Some(make);
     cx.open_window(
         WindowOptions {
+            icon: crate::ui::window_icon(),
+            app_id: crate::ui::window_app_id(),
             window_bounds: Some(WindowBounds::Windowed(bounds.unwrap_or(Bounds {
                 origin: point(px(100.), px(70.)),
                 size: size(px(1340.), px(840.)),
