@@ -3400,9 +3400,11 @@ impl Client {
         } else {
             self.rmm_shell.as_str()
         };
+        let unlock = self.render_term_unlock(did, p, cx);
         // Terminal Remota
         root.child(
             workspace_panel("Terminal Remota Auditable", p)
+                .children(unlock)
                 .child(
                     div()
                         .flex()

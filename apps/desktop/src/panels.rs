@@ -534,6 +534,8 @@ impl AgentDeskApp {
                                     shell: act.shell.clone(),
                                     command: act.command.clone(),
                                     rationale: act.rationale.clone(),
+                                    device_password: None,
+                                    terminal_token: None,
                                 };
                                 self.rt.spawn(async move {
                                     match http
@@ -785,6 +787,8 @@ impl AgentDeskApp {
                                 shell,
                                 command: cmd_str,
                                 timeout_secs: 20,
+                                device_password: None,
+                                terminal_token: None,
                             })
                             .send()
                             .await

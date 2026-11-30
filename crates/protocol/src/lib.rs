@@ -947,6 +947,12 @@ pub struct RunCommandRequest {
     pub command: String,
     #[serde(default = "default_cmd_timeout")]
     pub timeout_secs: u64,
+    /// Contraseña del equipo para abrir la terminal (0.2.13+). La respuesta trae un
+    /// `terminal_token` para los comandos siguientes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_token: Option<String>,
 }
 
 fn default_cmd_timeout() -> u64 {
@@ -964,6 +970,9 @@ pub struct RmmCommandDto {
     pub stderr: String,
     pub duration_ms: i64,
     pub created_at: DateTime<Utc>,
+    /// Token de la terminal abierta con la contraseña (30 min desde el último comando).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_token: Option<String>,
 }
 
 fn default_reasoning_effort() -> String {
@@ -1075,6 +1084,11 @@ pub struct AiExecuteActionRequest {
     pub shell: String,
     pub command: String,
     pub rationale: String,
+    /// Igual que la terminal: contraseña del equipo o token de terminal abierta (0.2.13+).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

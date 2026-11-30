@@ -5,6 +5,7 @@ mod ai_context_ui;
 mod ai_copilot;
 mod config;
 mod consent_ui;
+mod term_auth;
 mod file_browser;
 mod host;
 mod health_view;
@@ -540,6 +541,13 @@ pub struct Client {
     pub rmm_dev_picker_hover: bool,
     pub rmm_shell: String,
     pub rmm_command_in: Entity<InputState>,
+    /// La terminal de este equipo necesita su contraseña (equipo, error a mostrar).
+    pub term_pw_prompt: Option<(Uuid, Option<String>)>,
+    pub term_pw_in: Entity<InputState>,
+    /// Contraseña recién escrita, para el próximo comando a ese equipo.
+    pub term_pw_once: Option<(Uuid, String)>,
+    /// Comando que quedó esperando la contraseña.
+    pub term_retry_cmd: Option<String>,
     pub rmm_hw_snapshot: Option<serde_json::Value>,
     pub rmm_diag_output: String,
     pub rmm_cmd_output: String,
@@ -859,6 +867,10 @@ impl Client {
             rmm_dev_picker_hover: false,
             rmm_shell: "powershell".into(),
             rmm_command_in: mk(window, cx, "Get-Service AgentDesk* | Format-Table -AutoSize", "", false),
+            term_pw_prompt: None,
+            term_pw_in: mk(window, cx, "Contraseña del equipo", "", true),
+            term_pw_once: None,
+            term_retry_cmd: None,
             rmm_hw_snapshot: None,
             rmm_diag_output: String::new(),
             rmm_cmd_output: String::new(),
@@ -1121,6 +1133,12 @@ impl Client {
         cx.subscribe_in(&client.rmm_command_in, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 this.submit_terminal(window, cx);
+            }
+        })
+        .detach();
+        cx.subscribe_in(&client.term_pw_in, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.unlock_terminal(window, cx);
             }
         })
         .detach();
@@ -3894,11 +3912,47 @@ impl Client {
     }
 
     pub fn run_rmm_command(&mut self, did: Uuid, cx: &mut Context<Self>) {
-        let Some(auth) = &self.auth else { return };
         let cmd = self.rmm_command_in.read(cx).value().trim().to_string();
+        self.run_rmm_command_text(did, cmd, cx);
+    }
+
+    /// Contraseña escrita en el aviso de la terminal: abre la terminal y corre el comando que
+    /// había quedado esperando.
+    pub fn unlock_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((did, _)) = self.term_pw_prompt.clone() else { return };
+        let pw = self.term_pw_in.read(cx).value().trim().to_string();
+        if pw.is_empty() {
+            self.term_pw_prompt = Some((did, Some("Ingresá la contraseña del equipo.".into())));
+            cx.notify();
+            return;
+        }
+        self.term_pw_in.update(cx, |st, cx| st.set_value("", window, cx));
+        self.term_pw_once = Some((did, pw));
+        self.term_pw_prompt = None;
+        if let Some(cmd) = self.term_retry_cmd.take() {
+            self.run_rmm_command_text(did, cmd, cx);
+        }
+        cx.notify();
+    }
+
+    /// Corre un comando en el equipo. Siempre con la contraseña del equipo (escrita, guardada
+    /// en Propiedades o el token de la terminal ya abierta); si no hay, la pide.
+    pub fn run_rmm_command_text(&mut self, did: Uuid, cmd: String, cx: &mut Context<Self>) {
+        let Some(auth) = &self.auth else { return };
+        let cmd = cmd.trim().to_string();
         if cmd.is_empty() {
             return;
         }
+        let typed = self.term_pw_once.take().filter(|(d, _)| *d == did).map(|(_, p)| p);
+        let used_typed = typed.is_some();
+        let Some(cred) = term_auth::pick(did, typed, self.cfg.device_password(did)) else {
+            self.term_retry_cmd = Some(cmd);
+            self.term_pw_prompt = Some((did, None));
+            cx.notify();
+            return;
+        };
+        let (device_password, terminal_token) = cred.split();
+        let retry_cmd = cmd.clone();
         let target_linux = self
             .devices
             .iter()
@@ -3931,23 +3985,59 @@ impl Client {
                     reqwest::blocking::Client::builder()
                         .timeout(Duration::from_secs(25))
                         .build()
-                        .map_err(|e| e.to_string())?
+                        .map_err(|e| (0u16, e.to_string()))?
                         .post(format!("{base}/api/v1/devices/{did}/command"))
                         .bearer_auth(tok)
                         .json(&RunCommandRequest {
                             shell,
                             command: cmd,
                             timeout_secs: 20,
+                            device_password,
+                            terminal_token,
                         })
                         .send()
-                        .map_err(|e| e.to_string())?
-                        .json::<RmmCommandDto>()
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| (0u16, e.to_string()))
+                        .and_then(|r| {
+                            let st = r.status().as_u16();
+                            if r.status().is_success() {
+                                r.json::<RmmCommandDto>().map_err(|e| (0, e.to_string()))
+                            } else {
+                                let body = r.text().unwrap_or_default();
+                                let msg = serde_json::from_str::<serde_json::Value>(&body)
+                                    .ok()
+                                    .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
+                                    .unwrap_or(body);
+                                Err((st, msg))
+                            }
+                        })
                 })
                 .await;
             this.update(cx, |this, cx| {
                 match res {
+                    Err((st, ref msg)) if term_auth::needs_password(st, msg) => {
+                        term_auth::forget(did);
+                        this.term_retry_cmd = Some(retry_cmd.clone());
+                        let err = if used_typed || msg != "device_password_required" {
+                            Some(if msg == "device_password_required" { "Contraseña incorrecta.".to_string() } else { msg.clone() })
+                        } else {
+                            None
+                        };
+                        this.term_pw_prompt = Some((did, err));
+                        if let Some(t) = this.term_log.get_mut(log_idx) {
+                            t.out = "Hace falta la contraseña del equipo para usar la terminal.".into();
+                            t.exit = Some(-1);
+                        }
+                    }
+                    Err((_, e)) => {
+                        if let Some(t) = this.term_log.get_mut(log_idx) {
+                            t.out = format!("Error: {e}");
+                            t.exit = Some(-1);
+                        }
+                        this.rmm_cmd_output = format!("Error: {e}");
+                    }
                     Ok(c) => {
+                        term_auth::remember(did, c.terminal_token.clone());
+                        this.term_pw_prompt = None;
                         if let Some(e) = this.term_log.get_mut(log_idx) {
                             let mut out = c.stdout.trim_end().to_string();
                             if !c.stderr.trim().is_empty() {
@@ -3973,13 +4063,6 @@ impl Client {
                                 format!("\n[stderr]\n{}", c.stderr)
                             }
                         );
-                    }
-                    Err(e) => {
-                        if let Some(t) = this.term_log.get_mut(log_idx) {
-                            t.out = format!("Error: {e}");
-                            t.exit = Some(-1);
-                        }
-                        this.rmm_cmd_output = format!("Error: {e}");
                     }
                 }
                 cx.notify();
@@ -4925,6 +5008,12 @@ impl Client {
         let Some(auth) = &self.auth else { return };
         let base = self.base_url(cx);
         let tok = auth.token.clone();
+        let Some(cred) = term_auth::pick(device_id, None, self.cfg.device_password(device_id)) else {
+            self.ai_reply.push_str("\n\n[No ejecutado] Abrí la Terminal remota de este equipo (clic derecho) con su contraseña y volvé a aprobar la acción.");
+            cx.notify();
+            return;
+        };
+        let (device_password, terminal_token) = cred.split();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -4937,6 +5026,8 @@ impl Client {
                             shell,
                             command,
                             rationale,
+                            device_password,
+                            terminal_token,
                         })
                         .send()
                         .ok()?
@@ -4946,7 +5037,11 @@ impl Client {
                 .await;
             this.update(cx, |this, cx| {
                 if let Some(c) = res {
+                    term_auth::remember(device_id, c.terminal_token.clone());
                     this.ai_reply.push_str(&format!("\n\n[Ejecutado exit={}]\n{}", c.exit_code, c.stdout));
+                } else {
+                    term_auth::forget(device_id);
+                    this.ai_reply.push_str("\n\n[No ejecutado] Abrí la Terminal remota de este equipo (clic derecho) con su contraseña y volvé a aprobar la acción.");
                 }
                 cx.notify();
             })

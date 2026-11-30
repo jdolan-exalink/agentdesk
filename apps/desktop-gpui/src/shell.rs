@@ -2703,6 +2703,7 @@ impl Client {
                                     .on_click(cx.listener(move |this, _, _, cx| this.open_terminal_popup(did, cx))),
                             ),
                     )
+                    .children(self.render_term_unlock(did, p, cx))
                     .child(
                         div()
                             .flex()
