@@ -668,7 +668,10 @@ impl FileBrowser {
 
     pub fn on_fs_event(&mut self, ev: &FsEvent, cx: &mut Context<Self>) {
         match ev {
-            FsEvent::Hello(_) => self.set_remote_ready(cx),
+            FsEvent::Hello(_) => {
+                self.book.apply(ev);
+                self.set_remote_ready(cx)
+            }
             FsEvent::Reply { result, .. } => {
                 let pane = self.pane_mut(Side::Remote);
                 match result {
