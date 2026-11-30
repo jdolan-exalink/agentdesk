@@ -4,6 +4,11 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.2.12 — 2026-11-30
+- Mac y Linux: ya se puede escribir en el chat del panel de la sesión (antes el panel no tomaba el teclado).
+- Linux: la ventana de AgentDesk muestra su icono arriba a la izquierda y en la barra de tareas.
+- Linux: el panel de la sesión se achica al plegarlo y se ubica abajo a la derecha del monitor.
+
 ## 0.2.11 — 2026-11-29
 - macOS: la primera vez que se abre AgentDesk (y cada vez que alguien se conecta sin permisos) aparece una guía para activar Grabación de pantalla y Accesibilidad, con un botón que abre el panel justo de Ajustes del Sistema. Se da cuenta sola cuando quedan activados y ofrece reabrir AgentDesk cuando macOS lo pide.
 - macOS: si AgentDesk figura activado pero igual dice que falta el permiso (pasaba después de actualizar), «Restablecer» limpia el permiso viejo para volver a activarlo.
