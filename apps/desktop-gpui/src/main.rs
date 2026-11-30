@@ -4,6 +4,7 @@ mod ai_config;
 mod ai_context_ui;
 mod ai_copilot;
 mod config;
+mod consent_ui;
 mod file_browser;
 mod host;
 mod health_view;
@@ -404,6 +405,8 @@ pub struct ConnectAuthPopup {
     /// Conexión a un equipo gestionado (agenda / lista de equipos): la contraseña se envía
     /// con la sesión gestionada en vez de la conexión por ID.
     pub managed: Option<ManagedConnect>,
+    /// Además de la contraseña, la persona frente al equipo tiene que aceptar.
+    pub consent: bool,
 }
 
 #[derive(Clone)]
@@ -412,6 +415,8 @@ pub struct ManagedConnect {
     pub ticket_id: Option<Uuid>,
     pub label: String,
     pub panel: Option<&'static str>,
+    /// Además de la contraseña, la persona frente al equipo tiene que aceptar.
+    pub consent: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -427,6 +432,8 @@ pub struct Client {
     pub config_path: std::path::PathBuf,
     pub main_hwnd: Option<isize>,
     pub incoming_panel_tx: Option<Sender<PanelEvent>>,
+    /// Ventanas "¿Aceptás la conexión?" abiertas (sesión → bandera para cerrarla).
+    pub consent_windows: Vec<(Uuid, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     pub connect_auth_popup: Option<ConnectAuthPopup>,
     pub connect_auth_pw_input: Entity<InputState>,
     /// Pide recrear (vaciar) el campo de contraseña en el próximo render.
@@ -759,6 +766,7 @@ impl Client {
             config_path,
             main_hwnd: None,
             incoming_panel_tx: None,
+            consent_windows: Vec::new(),
             connect_auth_popup: None,
             connect_auth_reset: false,
             managed_grants: Default::default(),
@@ -1028,7 +1036,7 @@ impl Client {
             if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| v == "tabsdup") {
                 cx.defer_in(window, |this, _, cx| {
                     for d in this.devices.iter().take(2).cloned().collect::<Vec<_>>() {
-                        let t = ReconnectTarget::Managed { device_id: d.id, label: d.hostname.clone(), allow_control: true };
+                        let t = ReconnectTarget::Managed { device_id: d.id, label: d.hostname.clone(), allow_control: true, consent: false };
                         this.open_viewer_with_panel(Uuid::new_v4(), "ws://127.0.0.1:9771/demo".into(), true, d.hostname.clone(), Some(t), None, cx);
                     }
                     cx.spawn(async move |this, cx| {
@@ -1048,7 +1056,7 @@ impl Client {
                 cx.defer_in(window, |this, _, cx| {
                     let devs: Vec<_> = this.devices.iter().take(2).cloned().collect();
                     for d in [&devs[0], &devs[0], &devs[1]] {
-                        let t = ReconnectTarget::Managed { device_id: d.id, label: d.hostname.clone(), allow_control: true };
+                        let t = ReconnectTarget::Managed { device_id: d.id, label: d.hostname.clone(), allow_control: true, consent: false };
                         this.open_viewer_with_panel(Uuid::new_v4(), "ws://127.0.0.1:9/demo".into(), true, d.hostname.clone(), Some(t), None, cx);
                     }
                 });
@@ -1345,6 +1353,22 @@ impl Client {
                     }
                 }
                 HostEvent::MacPermissionsNeeded => self.show_mac_perms(),
+                HostEvent::ConsentRequested(req) => {
+                    if !self.consent_windows.iter().any(|(id, _)| *id == req.session_id) {
+                        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        self.consent_windows.push((req.session_id, closed.clone()));
+                        self.local_access_status = format!("{} pide conectarse: aceptá o rechazá", req.caller_name);
+                        consent_ui::ConsentWindow::open(req, self.dark, closed, cx);
+                    }
+                }
+                HostEvent::ConsentClosed(sid) => {
+                    self.consent_windows.retain(|(id, flag)| {
+                        if *id == sid {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        *id != sid
+                    });
+                }
                 HostEvent::IncomingEnded => {
                     self.incoming_control = None;
                     if let Some(ptx) = self.incoming_panel_tx.take() {
@@ -1472,6 +1496,7 @@ impl Client {
                 connection_id,
                 reconnect_token,
                 allow_control,
+                consent,
                 ..
             } => {
                 // Token de la última conexión (1 h) o, si venció, el más nuevo del historial;
@@ -1486,10 +1511,10 @@ impl Client {
                     .and_then(|h| h.reconnect_token.clone())
                     .or(reconnect_token);
                 match tok {
-                    Some(t) => self.connect_direct(connection_id, String::new(), Some(t), allow_control, cx),
+                    Some(t) => self.connect_direct(connection_id, String::new(), Some(t), allow_control, consent, cx),
                     None => {
                         self.auto_reconnect = None;
-                        self.initiate_connect_by_id(connection_id, allow_control, None, cx);
+                        self.initiate_connect_by_id_opts(connection_id, allow_control, consent, None, cx);
                     }
                 }
             }
@@ -1497,8 +1522,11 @@ impl Client {
                 device_id,
                 label,
                 allow_control,
+                consent,
             } => {
-                self.start_managed_session(device_id, None, allow_control, label, cx);
+                // Reconexión automática de una pestaña que se cortó: puede usar el token de
+                // un solo uso que dejó la conexión anterior (se ingresó la contraseña).
+                self.start_managed_session_opts(device_id, None, allow_control, label, None, consent, true, cx);
             }
         }
     }
@@ -1760,6 +1788,20 @@ impl Client {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.initiate_connect_by_id_opts(raw_id, allow_control, false, window, cx);
+    }
+
+    /// Conectar por ID: siempre con contraseña (la guardada en Propiedades o la que se
+    /// escribe en el popup). Los tokens de reconexión quedan solo para la reconexión
+    /// automática de una pestaña que se cortó.
+    pub fn initiate_connect_by_id_opts(
+        &mut self,
+        raw_id: String,
+        allow_control: bool,
+        consent: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let norm = normalize_conn_code(&raw_id);
         if norm.is_empty() {
             self.connect_status = "Ingresá un ID válido.".into();
@@ -1783,17 +1825,19 @@ impl Client {
             return;
         }
 
-        // Si tenemos un grant de reconexión (< 1h) guardado en historial, conectar directo sin popup.
-        let now = now_unix();
-        if let Some(h) = self
-            .cfg
-            .connection_history
-            .iter()
-            .find(|h| normalize_conn_code(&h.connection_id) == norm && h.is_trust_valid(now))
-            .cloned()
-        {
-            self.connect_direct(h.connection_id, String::new(), h.reconnect_token, allow_control, cx);
-            return;
+        // Equipo de la libreta con contraseña guardada en Propiedades: se usa esa (antes solo
+        // la usaba el botón Conectar de la libreta y por ID o desde Recientes se volvía a pedir).
+        if let (Some(did), true) = (dev_id, self.auth.is_some()) {
+            if self.cfg.device_password(did).is_some() {
+                let label = self
+                    .devices
+                    .iter()
+                    .find(|d| d.id == did)
+                    .map(|d| d.hostname.clone())
+                    .unwrap_or_else(|| raw_id.clone());
+                self.start_managed_session_opts(did, None, allow_control, label, None, consent, false, cx);
+                return;
+            }
         }
 
         if let Some(w) = window {
@@ -1848,6 +1892,7 @@ impl Client {
                             error: None,
                             busy: false,
                             managed: None,
+                            consent,
                         });
                     }
                     Err(e) => {
@@ -1882,7 +1927,7 @@ impl Client {
         if let Some(m) = pop.managed {
             self.create_managed_session(m, pop.allow_control, Some(pw), None, cx);
         } else {
-            self.connect_direct(pop.connection_id, pw, None, pop.allow_control, cx);
+            self.connect_direct(pop.connection_id, pw, None, pop.allow_control, pop.consent, cx);
         }
     }
 
@@ -1958,6 +2003,16 @@ impl Client {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.reconnect_from_history_opts(idx, false, window, cx);
+    }
+
+    pub fn reconnect_from_history_opts(
+        &mut self,
+        idx: usize,
+        consent: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(h) = self.cfg.connection_history.get(idx).cloned() else {
             return;
         };
@@ -1966,11 +2021,9 @@ impl Client {
         if self.focus_existing_connection(dev_id, &h.connection_id, &h.hostname, cx) {
             return;
         }
-        if h.is_trust_valid(now_unix()) {
-            self.connect_direct(h.connection_id, String::new(), h.reconnect_token, true, cx);
-        } else {
-            self.initiate_connect_by_id(h.connection_id, true, window, cx);
-        }
+        // Elegir un equipo de Recientes es una conexión nueva: pide la contraseña (o usa la
+        // guardada), nunca entra solo con el token de la conexión anterior.
+        self.initiate_connect_by_id_opts(h.connection_id, true, consent, window, cx);
     }
 
     pub fn connect_direct(
@@ -1979,6 +2032,7 @@ impl Client {
         password: String,
         reconnect_token: Option<String>,
         allow_control: bool,
+        consent: bool,
         cx: &mut Context<Self>,
     ) {
         let norm = normalize_conn_code(&connection_id);
@@ -2003,14 +2057,18 @@ impl Client {
         if self.connect_pending(flight_key.clone(), true) {
             return;
         }
-        self.connect_status = format!("Conectando a {connection_id}…");
+        self.connect_status = if consent {
+            format!("Esperando que la persona en {connection_id} acepte la conexión…")
+        } else {
+            format!("Conectando a {connection_id}…")
+        };
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
                     let r = reqwest::blocking::Client::builder()
-                        .timeout(Duration::from_secs(12))
+                        .timeout(connect_http_timeout(consent, 12))
                         .build()
                         .map_err(|e| e.to_string())?
                         .post(format!("{base}/api/v1/sessions/connect-by-id"))
@@ -2021,6 +2079,7 @@ impl Client {
                             caller_name: caller,
                             allow_control,
                             allow_clipboard: true,
+                            require_consent: consent,
                         })
                         .send()
                         .map_err(|e| e.to_string())?;
@@ -2039,6 +2098,7 @@ impl Client {
             this.update(cx, |this, cx| {
                 match res {
                     Ok(dr) => {
+                        this.connects_in_flight.remove(&flight_key);
                         this.connect_auth_popup = None;
                         this.cfg.record_history(
                             dr.target_connection_id.clone(),
@@ -2063,6 +2123,7 @@ impl Client {
                                 hostname: dr.target_hostname,
                                 reconnect_token: dr.reconnect_token,
                                 allow_control,
+                                consent,
                             }),
                             cx,
                         );
@@ -2104,6 +2165,24 @@ impl Client {
         initial_panel: Option<&'static str>,
         cx: &mut Context<Self>,
     ) {
+        self.start_managed_session_opts(device_id, ticket_id, allow_control, label, initial_panel, false, false, cx);
+    }
+
+    /// `consent`: además de la contraseña, la persona frente al equipo tiene que aceptar.
+    /// `allow_grant`: solo la reconexión automática de una pestaña cortada puede entrar con el
+    /// token de reconexión; cualquier conexión que pide el usuario lleva la contraseña.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_managed_session_opts(
+        &mut self,
+        device_id: Uuid,
+        ticket_id: Option<Uuid>,
+        allow_control: bool,
+        label: String,
+        initial_panel: Option<&'static str>,
+        consent: bool,
+        allow_grant: bool,
+        cx: &mut Context<Self>,
+    ) {
         // Los servidores Linux no tienen pantalla: "conectar" abre SSH.
         if self.devices.iter().any(|d| d.id == device_id && d.kind == "server") {
             self.ssh_status.clear();
@@ -2128,12 +2207,13 @@ impl Client {
             cx.notify();
             return;
         }
-        let m = ManagedConnect { device_id, ticket_id, label, panel: initial_panel };
-        // Con un token de reconexión vigente (se ingresó la contraseña hace < 1 h) no se
-        // vuelve a pedir; si no, la contraseña del equipo es obligatoria.
+        let m = ManagedConnect { device_id, ticket_id, label, panel: initial_panel, consent };
+        // La contraseña del equipo es obligatoria (guardada o escrita). El token de reconexión
+        // (de un solo uso) solo lo usa la reconexión automática de una pestaña que se cortó.
         let now = now_unix();
         self.managed_grants.retain(|_, (_, exp)| *exp > now + 30);
-        if let Some((tok, _)) = self.managed_grants.get(&device_id).cloned() {
+        let grant = if allow_grant { self.managed_grants.remove(&device_id) } else { None };
+        if let Some((tok, _)) = grant {
             self.create_managed_session(m, allow_control, None, Some(tok), cx);
         } else if let Some(pw) = self.cfg.device_password(device_id) {
             // Contraseña fija guardada en Propiedades.
@@ -2163,6 +2243,7 @@ impl Client {
             allow_control,
             error,
             busy: false,
+            consent: m.consent,
             managed: Some(m),
         });
         cx.notify();
@@ -2184,19 +2265,23 @@ impl Client {
         let base = self.base_url(cx);
         let token = auth.token.clone();
         let used_token = reconnect_token.is_some();
-        let ManagedConnect { device_id, ticket_id, label, panel: initial_panel } = m.clone();
+        let ManagedConnect { device_id, ticket_id, label, panel: initial_panel, consent } = m.clone();
         let flight_key = Self::connect_key(Some(device_id), "");
         if self.connect_pending(flight_key.clone(), true) {
             return;
         }
-        self.connect_status = format!("Iniciando sesión en {label}…");
+        self.connect_status = if consent {
+            format!("Esperando que la persona en {label} acepte la conexión…")
+        } else {
+            format!("Iniciando sesión en {label}…")
+        };
         cx.notify();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
                     let r = reqwest::blocking::Client::builder()
-                        .timeout(Duration::from_secs(15))
+                        .timeout(connect_http_timeout(consent, 15))
                         .build()
                         .map_err(|e| (0u16, e.to_string()))?
                         .post(format!("{base}/api/v1/sessions"))
@@ -2209,6 +2294,7 @@ impl Client {
                             allow_files: true,
                             device_password,
                             reconnect_token,
+                            require_consent: consent,
                         })
                         .send()
                         .map_err(|e| (0u16, e.to_string()))?;
@@ -2228,6 +2314,7 @@ impl Client {
             this.update(cx, |this, cx| {
                 match res {
                     Ok(sr) => {
+                        this.connects_in_flight.remove(&flight_key);
                         this.connect_auth_popup = None;
                         if let (Some(tok), Some(exp)) = (sr.reconnect_token.clone(), sr.reconnect_expires_at) {
                             this.managed_grants.insert(device_id, (tok, exp.timestamp()));
@@ -2246,6 +2333,7 @@ impl Client {
                                 device_id,
                                 label,
                                 allow_control,
+                                consent,
                             }),
                             initial_panel,
                             cx,
@@ -2433,7 +2521,8 @@ impl Client {
 
     /// ¿Hay un pedido de conexión en camino a este equipo? (y lo anota si `mark`).
     fn connect_pending(&mut self, key: String, mark: bool) -> bool {
-        self.connects_in_flight.retain(|_, t| t.elapsed() < Duration::from_secs(20));
+        // Más que el timeout HTTP más largo (una conexión con confirmación espera hasta 90 s).
+        self.connects_in_flight.retain(|_, t| t.elapsed() < Duration::from_secs(95));
         if self.connects_in_flight.contains_key(&key) {
             return true;
         }
@@ -5859,11 +5948,11 @@ impl Client {
                         cx.listener(move |this, _, window, cx| {
                             this.dev_ctx_menu = None;
                             if let Some(did) = did_opt {
-                                this.start_managed_session_with_panel(did, None, true, h1.clone(), None, cx);
+                                this.start_managed_session_opts(did, None, true, h1.clone(), None, true, false, cx);
                             } else if let Some(idx) = hidx_opt {
-                                this.reconnect_from_history(idx, Some(window), cx);
-                            } else {
-                                this.connect_status = format!("Solicitud pendiente en {c_conf}");
+                                this.reconnect_from_history_opts(idx, true, Some(window), cx);
+                            } else if !c_conf.trim().is_empty() {
+                                this.initiate_connect_by_id_opts(c_conf.clone(), true, true, Some(window), cx);
                             }
                             cx.notify();
                         }),
@@ -7896,7 +7985,8 @@ Running  Spooler            Cola de impresión".into(), exit: Some(0), ms: 412 }
                         allow_control: true,
                         error: None,
                         busy: false,
-                        managed: Some(ManagedConnect { device_id: d.id, ticket_id: None, label: d.hostname.clone(), panel: None }),
+                        managed: Some(ManagedConnect { device_id: d.id, ticket_id: None, label: d.hostname.clone(), panel: None, consent: false }),
+                        consent: false,
                     });
                 }
             }
@@ -7971,6 +8061,12 @@ Running  Spooler            Cola de impresión".into(), exit: Some(0), ms: 412 }
             }
         }
     }
+}
+
+/// Con confirmación, el servidor contesta recién cuando la persona del otro lado acepta
+/// (hasta ~70 s): el pedido HTTP tiene que esperar más que eso.
+fn connect_http_timeout(consent: bool, normal_secs: u64) -> Duration {
+    Duration::from_secs(if consent { 90 } else { normal_secs })
 }
 
 /// ¿La sesión `s` está conectada a este equipo? (por id gestionado o por ID de conexión;

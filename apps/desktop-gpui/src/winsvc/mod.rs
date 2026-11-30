@@ -138,6 +138,8 @@ pub enum PipeRequest {
     PersonalPassword { password: Option<String> },
     /// Buscar, verificar e instalar la versión nueva (la descarga y la firma las valida el servicio).
     Update,
+    /// La persona frente al equipo aceptó o rechazó el pedido de conexión `pending_consent`.
+    Consent { session_id: Uuid, accept: bool },
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -152,6 +154,10 @@ pub struct PipeStatus {
     pub error: Option<String>,
     #[serde(default)]
     pub message: Option<String>,
+    /// Conexión que espera que el usuario acepte (la UI muestra la ventana y contesta con
+    /// `PipeRequest::Consent`).
+    #[serde(default)]
+    pub pending_consent: Option<crate::host::ConsentRequest>,
 }
 
 /// Cliente del pipe (bloqueante). `None` si el servicio no está o no responde.
@@ -236,6 +242,17 @@ pub async fn run_session(
     crate::host::run_incoming_host_session(relay_url, allow_control, local_label, tx, stop_rx, chat_rx).await
 }
 
+/// La UI contesta un pedido de confirmación: al host de este mismo proceso si es suyo o, si
+/// no, al servicio instalado.
+pub fn answer_consent(session_id: Uuid, accept: bool) {
+    if crate::host::answer_consent(session_id, accept) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = pipe_call(&PipeRequest::Consent { session_id, accept });
+    });
+}
+
 /// UI con el servicio instalado: en lugar de abrir su propio host, le pregunta al servicio el
 /// ID, la contraseña y el estado cada 2 s y los publica como `HostEvent` (misma pantalla).
 pub fn start_service_poller(
@@ -262,6 +279,15 @@ pub fn start_service_poller(
                                     device_token: String::new(),
                                     password: st.password.clone(),
                                 });
+                            }
+                        }
+                        let prev_consent = last.as_ref().and_then(|l| l.pending_consent.clone());
+                        if st.pending_consent != prev_consent {
+                            if let Some(prev) = prev_consent {
+                                let _ = tx.send(HostEvent::ConsentClosed(prev.session_id));
+                            }
+                            if let Some(req) = st.pending_consent.clone() {
+                                let _ = tx.send(HostEvent::ConsentRequested(req));
                             }
                         }
                         let _ = tx.send(HostEvent::Status(format!("{} · servicio", st.status)));

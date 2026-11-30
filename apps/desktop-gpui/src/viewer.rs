@@ -41,11 +41,14 @@ pub enum ReconnectTarget {
         hostname: String,
         reconnect_token: Option<String>,
         allow_control: bool,
+        /// Se conectó pidiendo confirmación: al reconectar se vuelve a pedir.
+        consent: bool,
     },
     Managed {
         device_id: Uuid,
         label: String,
         allow_control: bool,
+        consent: bool,
     },
 }
 

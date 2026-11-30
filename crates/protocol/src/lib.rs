@@ -400,6 +400,11 @@ pub enum ServerToAgentMessage {
         allow_files: bool,
         relay_path: String,
         host_relay_token: String,
+        /// El técnico pidió que la persona frente al equipo acepte antes de entrar (además
+        /// de la contraseña). Un host que no sabe preguntar no lo anuncia en `Capabilities`
+        /// y el servidor no le manda estas sesiones.
+        #[serde(default)]
+        require_consent: bool,
     },
     TerminateSession {
         session_id: Uuid,
@@ -494,6 +499,13 @@ pub enum AgentToServerMessage {
         policy: String,
         #[serde(default)]
         signers: Vec<String>,
+    },
+    /// Lo que sabe hacer este host, al conectarse (0.2.12+). Hoy: "consent" = muestra al
+    /// usuario local el pedido de conexión y espera que acepte (`require_consent`).
+    /// Los servidores viejos ignoran mensajes desconocidos.
+    Capabilities {
+        #[serde(default)]
+        features: Vec<String>,
     },
     /// Connection-quality telemetry (host and viewer lines from this app), batched. Older
     /// servers ignore unknown messages.
@@ -627,6 +639,10 @@ pub struct QuickRegisterRequest {
     pub client_kind: Option<String>,
 }
 
+/// Capacidad que un host anuncia en `AgentToServerMessage::Capabilities` cuando puede
+/// pedirle al usuario local que acepte una conexión.
+pub const CAP_CONSENT: &str = "consent";
+
 /// Message a host signs to prove it owns `ed25519_pubkey` when it calls `/clients/register`.
 pub fn register_proof_message(ed25519_pubkey: &str, signed_at_ms: i64) -> String {
     format!("agentdesk-register-v1:{ed25519_pubkey}:{signed_at_ms}")
@@ -663,6 +679,9 @@ pub struct DirectConnectRequest {
     pub caller_name: Option<String>,
     pub allow_control: bool,
     pub allow_clipboard: bool,
+    /// Además de la contraseña, la persona frente al equipo tiene que aceptar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_consent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -844,6 +863,9 @@ pub struct CreateSessionRequest {
     /// Token de reconexión de 1 hora emitido tras ingresar la contraseña.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect_token: Option<String>,
+    /// Además de la contraseña, la persona frente al equipo tiene que aceptar.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_consent: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
