@@ -300,9 +300,37 @@ pub enum ControlMessage {
         ok: bool,
         message: String,
     },
+    // --- Explorador v2 (solo si los dos lados saludaron con `FsHello { version >= 2 }`). ---
+    /// Receptor → emisor, para archivos de `FS_RESUME_MIN_BYTES` o más: desde qué byte
+    /// mandar los datos. 0 = completo; un valor intermedio = reanudar una copia cortada;
+    /// `size` = el receptor ya lo tiene (no se manda nada más de ese archivo).
+    FsItemAck {
+        job: Uuid,
+        offset: u64,
+    },
+    /// Emisor → receptor: fin de un archivo con el SHA-256 (hex) del archivo completo. El
+    /// receptor recién lo da por bueno (y le saca el `.agentdesk-part`) si coincide.
+    FsItemEnd {
+        job: Uuid,
+        sha256: String,
+    },
+    /// Igual que `FsJobStart` pero anuncia un trabajo v2 (acks y SHA-256 por archivo). El
+    /// emisor lo usa solo si el otro lado saludó con versión >= 2, así el receptor sabe por
+    /// trabajo qué esperar sin depender del orden de los saludos.
+    FsJobStartV2 {
+        job: Uuid,
+        dest: FsDest,
+        conflict: FsConflict,
+        total_bytes: u64,
+        total_files: u32,
+    },
 }
 
-pub const FS_PROTOCOL_VERSION: u32 = 1;
+/// 1: explorador v2. 2: copias reanudables y SHA-256 por archivo (`FsItemAck`/`FsItemEnd`).
+pub const FS_PROTOCOL_VERSION: u32 = 2;
+/// Desde este tamaño el emisor espera `FsItemAck` antes de mandar datos (un viaje de ida y
+/// vuelta por archivo grande); los chicos van directo y solo se verifican.
+pub const FS_RESUME_MIN_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FsOp {
@@ -354,6 +382,10 @@ pub enum FsConflict {
     Overwrite,
     KeepBoth,
     Skip,
+    /// v2: reanudar. Sigue las copias a medias desde donde quedaron y saltea los archivos
+    /// que ya están completos (mismo tamaño y fecha); el resto se sobrescribe. Solo se manda
+    /// a un par con `FS_PROTOCOL_VERSION >= 2` (el motor lo baja a `Overwrite` si no).
+    Resume,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
