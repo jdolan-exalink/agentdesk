@@ -90,11 +90,133 @@ pub fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
     Some((a, b, c))
 }
 
-/// `candidate` es estrictamente más nueva que `current` (nunca downgrade).
+/// Sufijo de prerelease ("0.3.1-beta.2" -> Some("beta.2")); sin sufijo, None.
+pub fn prerelease(v: &str) -> Option<&str> {
+    let v = v.trim().trim_start_matches('v');
+    let v = v.split('+').next().unwrap_or(v);
+    v.split_once('-').map(|(_, p)| p).filter(|p| !p.is_empty())
+}
+
+/// ¿Es una versión beta (o cualquier prerelease)?
+pub fn is_prerelease(v: &str) -> bool {
+    prerelease(v).is_some()
+}
+
+/// Orden de semver entre dos sufijos de prerelease (identificadores separados por punto;
+/// los numéricos se comparan como números y van antes que los de texto).
+fn cmp_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let o = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if o != Ordering::Equal {
+                    return o;
+                }
+            }
+        }
+    }
+}
+
+/// Compara dos versiones con semver: 0.3.0-beta.1 < 0.3.0-beta.2 < 0.3.0 < 0.3.1-beta.1.
+pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let (ca, cb) = (parse_version(a)?, parse_version(b)?);
+    Some(match ca.cmp(&cb) {
+        Ordering::Equal => match (prerelease(a), prerelease(b)) {
+            (None, None) => Ordering::Equal,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(x), Some(y)) => cmp_prerelease(x, y),
+        },
+        o => o,
+    })
+}
+
+/// `candidate` es estrictamente más nueva que `current` (nunca downgrade), con semver.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
+    compare_versions(candidate, current) == Some(std::cmp::Ordering::Greater)
+}
+
+/// Solo la parte X.Y.Z de `candidate` es más nueva (ignora el sufijo beta).
+pub fn core_is_newer(candidate: &str, current: &str) -> bool {
     match (parse_version(candidate), parse_version(current)) {
         (Some(a), Some(b)) => a > b,
         _ => false,
+    }
+}
+
+/// ¿Hay que instalar `candidate` en un equipo con `current`? Siempre si es más nueva. Además,
+/// un equipo que pasa al canal beta instala la beta de su misma versión (0.3.0 -> 0.3.0-beta.1)
+/// para que se vea el cambio de canal; al volver a estable, la estable ya es «más nueva».
+pub fn should_install(candidate: &str, current: &str, beta_channel: bool) -> bool {
+    if is_newer(candidate, current) {
+        return true;
+    }
+    beta_channel
+        && is_prerelease(candidate)
+        && !is_prerelease(current)
+        && parse_version(candidate).is_some()
+        && parse_version(candidate) == parse_version(current)
+}
+
+/// Separador de dominio del índice firmado de descargas (`SHA256SUMS.json`).
+pub const SUMS_SIGNING_DOMAIN: &[u8] = b"agentdesk-downloads-v1\n";
+
+/// Un archivo del índice de descargas.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SumsFile {
+    pub filename: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub size_bytes: u64,
+}
+
+/// Contenido del índice de descargas.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SumsPayload {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub published_at: i64,
+    pub files: Vec<SumsFile>,
+}
+
+/// `SHA256SUMS.json`: índice de descargas firmado con la clave de releases.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedSums {
+    pub payload: String,
+    pub signature: String,
+    #[serde(default)]
+    pub key: String,
+}
+
+impl SignedSums {
+    pub fn sign(p: &SumsPayload, key: &DeviceIdentity) -> Result<Self, IdentityError> {
+        let payload = serde_json::to_string(p)?;
+        let mut msg = SUMS_SIGNING_DOMAIN.to_vec();
+        msg.extend_from_slice(payload.as_bytes());
+        Ok(Self { payload, signature: hex::encode(key.sign(&msg)), key: key.public_key_hex() })
+    }
+
+    pub fn verify(&self, trusted_pubkey_hex: &str) -> Result<SumsPayload, IdentityError> {
+        let sig = hex::decode(self.signature.trim()).map_err(|e| IdentityError::Crypto(format!("firma inválida: {e}")))?;
+        let mut msg = SUMS_SIGNING_DOMAIN.to_vec();
+        msg.extend_from_slice(self.payload.as_bytes());
+        if !DeviceIdentity::verify_hex(trusted_pubkey_hex, &msg, &sig)? {
+            return Err(IdentityError::Crypto("firma del índice no válida".into()));
+        }
+        Ok(serde_json::from_str(&self.payload)?)
     }
 }
 
@@ -138,6 +260,39 @@ mod tests {
         assert!(!is_newer("0.1.7", "0.1.7"));
         assert!(!is_newer("0.1.6", "0.1.7"));
         assert!(!is_newer("basura", "0.1.7"));
+    }
+
+    #[test]
+    fn beta_versions() {
+        assert!(is_newer("0.3.0-beta.2", "0.3.0-beta.1"));
+        assert!(is_newer("0.3.0-beta.10", "0.3.0-beta.9"));
+        assert!(is_newer("0.3.0", "0.3.0-beta.3"));
+        assert!(is_newer("0.3.1-beta.1", "0.3.0"));
+        assert!(!is_newer("0.3.0-beta.1", "0.3.0"));
+        assert!(!core_is_newer("0.3.0", "0.3.0-beta.1"));
+        assert!(core_is_newer("0.3.1", "0.3.0-beta.1"));
+        assert_eq!(prerelease("0.3.0-beta.1"), Some("beta.1"));
+        assert!(!is_prerelease("0.3.0"));
+        // Pasar a beta instala la beta de la misma versión; en estable, no.
+        assert!(should_install("0.3.0-beta.1", "0.3.0", true));
+        assert!(!should_install("0.3.0-beta.1", "0.3.0", false));
+        assert!(!should_install("0.3.0-beta.1", "0.3.0-beta.1", true));
+        assert!(should_install("0.3.0", "0.3.0-beta.1", false));
+        assert!(!should_install("0.2.9-beta.1", "0.3.0", true));
+    }
+
+    #[test]
+    fn sums_sign_and_verify() {
+        let key = DeviceIdentity::generate();
+        let p = SumsPayload {
+            version: "0.3.0".into(),
+            published_at: 1,
+            files: vec![SumsFile { filename: "a.exe".into(), sha256: "b".repeat(64), size_bytes: 3 }],
+        };
+        let s = SignedSums::sign(&p, &key).unwrap();
+        assert_eq!(s.verify(&key.public_key_hex()).unwrap().files.len(), 1);
+        let other = DeviceIdentity::generate();
+        assert!(s.verify(&other.public_key_hex()).is_err());
     }
 
     #[test]

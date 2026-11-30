@@ -158,7 +158,7 @@ EOF
     install -m 0755 /tmp/agentdesk "$app/usr/bin/agentdesk"
     # ffmpeg y todo lo que arrastra; lo de base (glibc, gráficos, sonido, X11/Wayland)
     # queda del sistema para no chocar con los drivers.
-    skip='^(libc|libm|libdl|librt|libpthread|libresolv|ld-linux-x86-64|libgcc_s|libstdc\+\+|libGL|libEGL|libGLX|libGLdispatch|libdrm|libgbm|libvulkan|libX11|libX11-xcb|libxcb|libXau|libXdmcp|libwayland-|libxkbcommon|libpulse|libpulse-simple|libpipewire-0\.3|libdbus-1|libsystemd|libasound|libfontconfig|libfreetype|libexpat|libz|libudev)\.so'
+    skip='^(libc|libm|libdl|librt|libpthread|libresolv|ld-linux-x86-64|libgcc_s|libstdc\+\+|libGL|libEGL|libGLX|libGLdispatch|libdrm|libgbm|libvulkan|libX11|libX11-xcb|libxcb(-[a-z0-9]+)*|libXau|libXdmcp|libwayland-|libxkbcommon(-x11)?|libpulse|libpulse-simple|libpipewire-0\.3|libdbus-1|libsystemd|libasound|libfontconfig|libfreetype|libexpat|libz|libudev)\.so'
     for lib in $(ldd /tmp/agentdesk | awk '/=> \//{print $3}'); do
       base=$(basename "$lib")
       echo "$base" | grep -qE "$skip" && continue

@@ -16,6 +16,7 @@ mod md;
 mod insights_ui;
 mod pages;
 mod session_panel;
+mod session_restore;
 mod session_tabs;
 mod scripts_ui;
 mod shell;
@@ -730,6 +731,8 @@ pub struct Client {
     pub update_notice: String,
     /// Última versión del cliente que publica el servidor (llega con cada informe).
     pub latest_client_version: String,
+    /// Ya se reabrieron las sesiones que quedaron abiertas al cerrar (una vez por arranque).
+    pub sessions_restored: bool,
     pub auth: Option<AuthResponse>,
     pub devices: Vec<DeviceDto>,
     pub agenda: Vec<AddressBookEntryDto>,
@@ -1043,6 +1046,7 @@ impl Client {
             report_status: String::new(),
             update_notice: String::new(),
             latest_client_version: String::new(),
+            sessions_restored: false,
             auth: None,
             devices: Vec::new(),
             agenda: Vec::new(),
@@ -2910,6 +2914,7 @@ impl Client {
             this.update(cx, |this, cx| {
                 if let Ok(d) = res {
                     this.apply_device_list(d, cx);
+                    this.restore_sessions(cx);
                     this.last_dev_refresh = Instant::now();
                     this.load_device_alerts(cx);
                     this.load_alert_feed(cx);
@@ -7787,6 +7792,7 @@ fn main() {
                 remember: false,
                 on_password_ok: None,
                 direct_addr: None,
+                persist_key: None,
             };
             session_tabs::open_session_window(true, None, "SSH demo".into(), cx, move |window, cx| {
                 vec![session_tabs::Tab::Ssh(cx.new(|cx| crate::ssh_term::SshTerm::new(launch, window, cx)))]

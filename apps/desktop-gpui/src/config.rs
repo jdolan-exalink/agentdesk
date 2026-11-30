@@ -593,6 +593,11 @@ impl DesktopConfig {
         self.secret(&device_id.to_string())
     }
 
+    /// Hay una contraseña guardada para el equipo (sin descifrarla: sirve para la lista).
+    pub fn has_device_password(&self, device_id: uuid::Uuid) -> bool {
+        self.device_passwords.contains_key(&device_id.to_string())
+    }
+
     /// Guarda (cifrada) o borra (`None`/vacía) la contraseña de un equipo.
     pub fn set_device_password(&mut self, device_id: uuid::Uuid, pw: Option<&str>) {
         self.set_secret(&device_id.to_string(), pw)

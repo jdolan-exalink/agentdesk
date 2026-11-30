@@ -3,13 +3,18 @@
 //!   agentdesk-release-sign pubkey
 //!   agentdesk-release-sign sign --exe <agentdesk-desktop-vX.Y.Z-x64.exe> --version X.Y.Z \
 //!        --changelog CHANGELOG.md --out <dir>\agentdesk-desktop-update.json
+//!   agentdesk-release-sign sums --dir <carpeta con las descargas> --version X.Y.Z \
+//!        --out <dir>\SHA256SUMS.json
+//!
+//! `sums` firma el índice de descargas (todos los archivos de la carpeta salvo .json,
+//! .sh, .ps1 y .txt): con él la página de descargas marca cada archivo como firmado.
 //!
 //! La clave privada vive en `%LOCALAPPDATA%\AgentDesk\release-signing.key`
 //! (DPAPI de este usuario; se puede cambiar con AGENTDESK_RELEASE_KEY). Si se
 //! pierde, los clientes instalados no aceptan más actualizaciones automáticas
 //! hasta instalar a mano un cliente con la clave nueva: hacé un respaldo.
 
-use agentdesk_identity::release::{parse_changelog_md, SignedUpdateManifest, UpdateInfo};
+use agentdesk_identity::release::{parse_changelog_md, SignedSums, SignedUpdateManifest, SumsFile, SumsPayload, UpdateInfo};
 use agentdesk_identity::{sha256_hex, DeviceIdentity};
 use std::path::PathBuf;
 
@@ -73,8 +78,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::write(&out, serde_json::to_vec_pretty(&manifest)?)?;
             println!("{} v{} sha256={} -> {}", info.filename, info.version, info.sha256, out.display());
         }
+        Some("sums") => {
+            let dir = PathBuf::from(arg(&args, "--dir").ok_or("falta --dir")?);
+            let version = arg(&args, "--version").unwrap_or_default();
+            let out = PathBuf::from(arg(&args, "--out").ok_or("falta --out")?);
+            if !key_file.exists() {
+                return Err(format!("no existe la clave {}; corré `pubkey` primero", key_file.display()).into());
+            }
+            let key = DeviceIdentity::load_or_create(&key_file)?;
+            let mut files = Vec::new();
+            for e in std::fs::read_dir(&dir)? {
+                let e = e?;
+                if !e.file_type()?.is_file() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().to_string();
+                let lower = name.to_ascii_lowercase();
+                if [".json", ".sh", ".ps1", ".txt", ".tmp", ".key"].iter().any(|x| lower.ends_with(x)) {
+                    continue;
+                }
+                let bytes = std::fs::read(e.path())?;
+                files.push(SumsFile { filename: name, sha256: sha256_hex(&bytes), size_bytes: bytes.len() as u64 });
+            }
+            files.sort_by(|a, b| a.filename.cmp(&b.filename));
+            if files.is_empty() {
+                return Err(format!("{} no tiene archivos para firmar", dir.display()).into());
+            }
+            let payload = SumsPayload {
+                version,
+                published_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64,
+                files,
+            };
+            let signed = SignedSums::sign(&payload, &key)?;
+            std::fs::write(&out, serde_json::to_vec_pretty(&signed)?)?;
+            for f in &payload.files {
+                println!("{}  {}", f.sha256, f.filename);
+            }
+            println!("{} archivos -> {}", payload.files.len(), out.display());
+        }
         _ => {
-            eprintln!("uso: agentdesk-release-sign pubkey | sign --exe <exe> --version X.Y.Z [--changelog CHANGELOG.md] --out <json>");
+            eprintln!("uso: agentdesk-release-sign pubkey | sums --dir <dir> --version X.Y.Z --out <json> | sign --exe <exe> --version X.Y.Z [--changelog CHANGELOG.md] --out <json>");
             std::process::exit(2);
         }
     }

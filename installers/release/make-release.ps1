@@ -10,7 +10,15 @@
 # sección en CHANGELOG.md):
 #   powershell -ExecutionPolicy Bypass -File installers\release\make-release.ps1
 #   powershell -ExecutionPolicy Bypass -File installers\release\make-release.ps1 -SkipLinux
-#   powershell -ExecutionPolicy Bypass -File installers\release\make-release.ps1 -Beta
+#   powershell -ExecutionPolicy Bypass -File installers\release\make-release.ps1 -Beta -BetaN 2
+#
+# Versiones beta: con -Beta se compila como X.Y.Z-beta.N (N = -BetaN, 1 por defecto)
+# cambiando la versión de Cargo.toml solo durante el build (después se restaura). El
+# CHANGELOG necesita la sección «## X.Y.Z-beta.N» (o, si no está, se usa la de X.Y.Z).
+# Para macOS y Linux, en sus máquinas, antes de compilar:
+#   sed -i.bak -E '0,/^version = /s/^version = "([0-9.]+)"/version = "\1-beta.N"/' Cargo.toml
+# y al terminar: git checkout Cargo.toml Cargo.lock
+# Una beta «-beta.N» pasa a estable publicando X.Y.Z (sin -Beta) desde el mismo commit.
 #
 # Con -Beta la versión se publica en el canal beta: solo la reciben los equipos (o
 # grupos) marcados en beta y los clientes con «Recibir versiones beta». La estable y la
@@ -23,6 +31,7 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipLinux,
     [switch]$Beta,
+    [int]$BetaN = 1,
     [string]$Server = 'root@192.168.99.8'
 )
 $ErrorActionPreference = 'Stop'
@@ -31,8 +40,26 @@ Set-Location $Root
 
 $V = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $V) { throw 'No encontré la versión en Cargo.toml' }
-if (-not (Select-String -Path CHANGELOG.md -Pattern "^## $([regex]::Escape($V))\b" -Quiet)) {
+$Core = $V.Split('-')[0]
+$CargoBackup = $null
+if ($Beta -and $V -notmatch '-') {
+    # La beta lleva su propio número (X.Y.Z-beta.N): se compila con esa versión y después
+    # Cargo.toml / Cargo.lock vuelven a quedar como estaban.
+    $V = "$Core-beta.$BetaN"
+    $CargoBackup = @{ toml = [IO.File]::ReadAllText("$Root\Cargo.toml"); lock = [IO.File]::ReadAllText("$Root\Cargo.lock") }
+    $patched = [regex]::Replace($CargoBackup.toml, '(?m)^version\s*=\s*"[^"]+"', "version = `"$V`"", 1)
+    [IO.File]::WriteAllText("$Root\Cargo.toml", $patched)
+}
+if (-not $Beta -and $V -match '-') { throw "La versión $V es una beta: publicala con -Beta (o sacale el sufijo para la estable)." }
+if (-not (Select-String -Path CHANGELOG.md -Pattern "^## ($([regex]::Escape($V))|$([regex]::Escape($Core)))\b" -Quiet)) {
     throw "CHANGELOG.md no tiene sección '## $V'. Escribila antes de publicar."
+}
+function Restore-Cargo {
+    if ($script:CargoBackup) {
+        [IO.File]::WriteAllText("$Root\Cargo.toml", $script:CargoBackup.toml)
+        [IO.File]::WriteAllText("$Root\Cargo.lock", $script:CargoBackup.lock)
+        $script:CargoBackup = $null
+    }
 }
 $Out = Join-Path $Root "target\release-$V"
 New-Item -ItemType Directory -Force $Out | Out-Null
@@ -40,8 +67,13 @@ $Chan = if ($Beta) { 'beta' } else { 'estable' }
 Write-Host "== AgentDesk cliente $V ($Chan) -> $Out"
 
 if (-not $SkipBuild) {
-    cargo build --release -p agentdesk-desktop-gpui -p agentdesk-host -p agentdesk-quicksupport -p agentdesk-identity --bin agentdesk-desktop-gpui --bin agentdesk-host --bin agentdesk-quicksupport --bin agentdesk-release-sign
-    if ($LASTEXITCODE -ne 0) { throw 'cargo build falló' }
+    try {
+        cargo build --release -p agentdesk-desktop-gpui -p agentdesk-host -p agentdesk-quicksupport -p agentdesk-identity --bin agentdesk-desktop-gpui --bin agentdesk-host --bin agentdesk-quicksupport --bin agentdesk-release-sign
+        if ($LASTEXITCODE -ne 0) { throw 'cargo build falló' }
+    } catch {
+        Restore-Cargo
+        throw
+    }
 }
 Copy-Item target\release\agentdesk-desktop-gpui.exe "$Out\agentdesk-desktop-v$V-x64.exe" -Force
 # Instalador: el mismo exe; con "setup" en el nombre abre el asistente de instalación.
@@ -53,8 +85,11 @@ if (-not $SkipLinux) {
     $env:MSYS_NO_PATHCONV = '1'
     # Agente para servidores Linux: binario estático (musl) para cualquier distro x86_64.
     docker run --rm -v "${Root}:/src" -v agentdesk-cargo-cache:/usr/local/cargo/registry -v agentdesk-linux-target:/target -e CARGO_TARGET_DIR=/target -w /src rust:1-bookworm sh -c "apt-get update -qq >/dev/null && apt-get install -y -qq musl-tools >/dev/null && rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 && cargo build --release --target x86_64-unknown-linux-musl -p agentdesk-agent && cp /target/x86_64-unknown-linux-musl/release/agentdesk-agent /src/target/release-$V/agentdesk-agent-v$V-linux-x64"
-    if ($LASTEXITCODE -ne 0) { throw 'build del agente Linux falló' }
+    $linuxExit = $LASTEXITCODE
+    Restore-Cargo
+    if ($linuxExit -ne 0) { throw 'build del agente Linux falló' }
 }
+Restore-Cargo
 
 # Manifiesto firmado del actualizador del cliente.
 & target\release\agentdesk-release-sign.exe sign --exe "$Out\agentdesk-desktop-v$V-x64.exe" --version $V --changelog CHANGELOG.md --out "$Out\agentdesk-desktop-update.json"
@@ -79,6 +114,15 @@ foreach ($u in $unixSigned) {
 }
 $qsMac = "AgentDesk-QuickSupport-v$V-arm64.dmg"
 if (Test-Path (Join-Path $Unix $qsMac)) { Copy-Item (Join-Path $Unix $qsMac) "$Out\$qsMac" -Force; $unixFiles += $qsMac }
+
+# Índice firmado de descargas (solo la estable: es lo que muestra la página de descargas).
+$sums = @()
+if (-not $Beta) {
+    & target\release\agentdesk-release-sign.exe sums --dir $Out --version $V --out "$Out\SHA256SUMS.json"
+    if ($LASTEXITCODE -ne 0) { throw 'firma del índice de descargas falló' }
+    $sums = @('SHA256SUMS.json')
+}
+$unixFiles += $sums
 
 $agent = if (Test-Path "$Out\agentdesk-agent-v$V-linux-x64") { "`"`$D\agentdesk-agent-v$V-linux-x64`" " } else { '' }
 $agent += ($unixFiles | ForEach-Object { "`"`$D\$_`" " }) -join ''
@@ -112,6 +156,11 @@ for f in agentdesk-desktop.exe agentdesk-host.exe agentdesk-quicksupport.exe age
 done
 ls -la "$BK"
 
+# Estable anterior: se conserva para poder volver atrás (retención: estable actual,
+# estable anterior y beta vigente).
+PREV=$(cat "$ART/client-version" 2>/dev/null || true)
+[ "$PREV" = "$V" ] && PREV=""
+
 echo "== Publicando cliente $V (canal ${SUF:-estable})"
 for c in desktop host quicksupport setup; do
   install -m 0644 "$STG/agentdesk-$c-v$V-x64.exe" "$ART/agentdesk-$c-v$V-x64.exe"
@@ -137,12 +186,25 @@ for m in "$STG"/agentdesk-desktop-*-update.json; do
   install -m 0644 "$m" "$ART/$dst"
 done
 if [ "$BETA" = 1 ]; then
-  echo "== Beta publicada: la estable sigue igual. Promovela o retirala desde Ajustes > Versiones."
+  echo "== Borrando betas anteriores"
+  find "$ART" -maxdepth 1 -name '*-beta.[0-9]*' ! -name "*$V*" -print -delete
+  find /root -maxdepth 1 -type d -name 'agentdesk-client-*-beta.*-staging' ! -name "agentdesk-client-$V-staging" -print -exec rm -rf {} +
+  echo "== Beta publicada: la estable sigue igual. Retirala desde Ajustes > Versiones; pasa a estable publicando la versión sin sufijo."
   echo "== Listo. Volver atras: rm $ART/agentdesk-desktop*-update-beta.json"
   exit 0
 fi
-# Una estable nueva reemplaza cualquier beta anterior.
-rm -f "$ART"/agentdesk-desktop*-update-beta.json
+# Índice firmado de descargas (marca cada archivo como firmado en /downloads).
+[ -f "$STG/SHA256SUMS.json" ] && install -m 0644 "$STG/SHA256SUMS.json" "$ART/SHA256SUMS.json"
+# Una estable nueva reemplaza a una beta de su misma versión o anterior; una beta más
+# nueva (por ejemplo 0.3.1-beta.1 sobre la 0.3.0) sigue publicada.
+for m in "$ART"/agentdesk-desktop*-update-beta.json; do
+  [ -f "$m" ] || continue
+  bv=$(grep -o '\\"version\\":\\"[^\\]*' "$m" | head -1 | sed 's/.*:\\"//')
+  bcore=${bv%%-*}
+  if [ -z "$bv" ] || [ "$(printf '%s\n%s\n' "$bcore" "$V" | sort -V | tail -1)" = "$V" ]; then
+    echo "retiro beta $bv ($m)"; rm -f "$m"
+  fi
+done
 
 echo "== Verificacion"
 for c in desktop host quicksupport; do
@@ -150,11 +212,14 @@ for c in desktop host quicksupport; do
 done
 echo "manifiesto $(sha256sum "$ART/agentdesk-desktop-update$SUF.json" | cut -c1-16)"
 
-echo "== Borrando versiones viejas del cliente"
-find "$ART" -maxdepth 1 -name 'agentdesk-*-v*-x64.exe' ! -name "*-v$V-x64.exe" -print -delete
-[ -f "$ART/agentdesk-agent-v$V-linux-x64" ] && find "$ART" -maxdepth 1 -name 'agentdesk-agent-v*' ! -name "agentdesk-agent-v$V-*" -print -delete
-[ -f "$ART/AgentDesk-v$V-arm64.dmg" ] && find "$ART" -maxdepth 1 -name '*.dmg' ! -name "*-v$V-arm64.dmg" -print -exec mv {} "$BK/" \;
-[ -f "$ART/agentdesk-$V-x86_64.AppImage" ] && find "$ART" -maxdepth 1 -name '*.AppImage' ! -name "agentdesk-$V-x86_64.AppImage" -print -exec mv {} "$BK/" \;
+echo "== Borrando versiones viejas del cliente (quedan $V, ${PREV:-sin anterior} y la beta vigente)"
+KEEP_BETA=$(ls "$ART"/agentdesk-desktop*-update-beta.json >/dev/null 2>&1 && grep -ho '\\"version\\":\\"[^\\]*' "$ART"/agentdesk-desktop-update-beta.json 2>/dev/null | head -1 | sed 's/.*:\\"//' || true)
+keep() { case "$1" in *"$V"*) return 0;; esac; [ -n "$PREV" ] && case "$1" in *"$PREV"*) return 0;; esac; [ -n "$KEEP_BETA" ] && case "$1" in *"$KEEP_BETA"*) return 0;; esac; return 1; }
+for f in "$ART"/agentdesk-*-v*-x64.exe "$ART"/agentdesk-agent-v* "$ART"/*.dmg "$ART"/*.AppImage; do
+  [ -f "$f" ] || continue
+  keep "$(basename "$f")" && continue
+  echo "borro $(basename "$f")"; rm -f "$f"
+done
 find /root -maxdepth 1 -type d -name 'agentdesk-client-*-staging' ! -name "agentdesk-client-$V-staging" -print -exec rm -rf {} +
 
 echo "== Listo. Volver atras: cp -a $BK/* $ART/"

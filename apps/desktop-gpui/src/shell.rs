@@ -2006,6 +2006,28 @@ impl Client {
             .children(groups_col)
             .child(content)
             .when_some(drawer, |d, dr| d.child(dr))
+            // Resultado de «Actualizar» desde la lista de equipos.
+            .when(self.page == Page::Devices && !self.update_notice.is_empty(), |d| {
+                d.child(
+                    div().absolute().bottom(px(16.)).left_0().right_0().flex().justify_center().child(
+                        card(p)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .max_w(px(640.))
+                            .child(Icon::new(IconName::ArrowDownToLine).size(px(16.)).text_color(rgb(p.accent)))
+                            .child(div().flex_1().min_w_0().text_xs().text_color(rgb(p.text)).child(self.update_notice.clone()))
+                            .child(icon_btn_sm("dev-upd-dismiss", IconName::X, "Cerrar", false, p).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.update_notice.clear();
+                                    cx.notify();
+                                },
+                            ))),
+                    ),
+                )
+            })
     }
 
     fn render_device_list(&mut self, cx: &mut Context<Self>) -> Div {
@@ -2172,7 +2194,7 @@ impl Client {
                     .child(head("Equipo", None))
                     .child(head("ID", Some(104.)))
                     .child(head("Estado", Some(104.)))
-                    .when(!compact, |d| d.child(head("Grupo", Some(110.))).child(head("CPU", Some(76.))))
+                    .when(!compact, |d| d.child(head("Grupo", Some(110.))).child(head("Versión", Some(92.))).child(head("CPU", Some(76.))))
                     .child(head("", Some(122.))),
             );
 
@@ -2265,6 +2287,7 @@ impl Client {
                                     .flex_none()
                                     .child(tag(if trust { "Reconexión < 1 h" } else { "Pedirá contraseña" }, p)),
                             )
+                            .child(div().w(px(92.)).flex_none().text_color(rgb(p.faint)).child("—"))
                             .child(div().w(px(76.)).flex_none().text_color(rgb(p.faint)).child("—"))
                         })
                         .child(
@@ -2369,6 +2392,7 @@ impl Client {
             let code1 = d.public_code.clone();
             let code2 = d.public_code.clone();
             let drag = DevDrag { device_id: did, label: label.clone(), online, p };
+            let version = self.render_device_version(&d, "dl", p, cx);
             table = table.child(
                 div()
                     .id(SharedString::from(format!("row-dev-{did}")))
@@ -2449,7 +2473,7 @@ impl Client {
                             .min_w_0()
                             .when_some(gname_tag, |x, g| x.child(tag(g, p)))
                             .when(d.group_id.is_none(), |x| x.child(div().text_color(rgb(p.faint)).child("—"))),
-                    ).child(
+                    ).child(div().w(px(92.)).flex_none().child(version)).child(
                         div()
                             .w(px(76.))
                             .flex_none()
@@ -3951,6 +3975,7 @@ impl Client {
                 let is_local = self.is_local_device(&d);
                 let (state_col, state_txt) = self.device_state(&d, p);
                 let drag = DevDrag { device_id: did, label: label.clone(), online, p };
+                let version = self.render_device_version(&d, "dt", p, cx);
                 tree = tree.child(
                     div()
                         .id(SharedString::from(format!("tree-d-{did}")))
@@ -3982,6 +4007,7 @@ impl Client {
                             d.child(div().text_xs().text_color(rgb(p.warning)).child(state_txt.clone()))
                         })
                         .child(div().flex_1())
+                        .child(version)
                         .child(
                             div()
                                 .font_family(MONO)
