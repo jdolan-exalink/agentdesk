@@ -55,7 +55,7 @@ fn spawn_tunnel(ws_url: String, on_end: impl FnOnce() + Send + 'static) -> anyho
             let (tcp, _) = tokio::time::timeout(Duration::from_secs(120), l.accept()).await??;
             drop(l);
             let _ = tcp.set_nodelay(true);
-            let (ws, _) = tokio_tungstenite::connect_async(ws_url.as_str()).await?;
+            let (ws, _) = agentdesk_transport::connect_ws(ws_url.as_str()).await?;
             let (mut wtx, mut wrx) = ws.split();
             let (mut tr, mut tw) = tcp.into_split();
             let up = async move {

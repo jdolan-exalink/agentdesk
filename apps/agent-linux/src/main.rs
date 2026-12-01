@@ -371,7 +371,7 @@ async fn run_tunnel(url: String, port: u16) -> anyhow::Result<()> {
         .await
         .with_context(|| format!("no hay nada escuchando en 127.0.0.1:{port}"))?;
     let _ = tcp.set_nodelay(true);
-    let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await.context("relay")?;
+    let (ws, _) = ws_connect(url.as_str()).await.context("relay")?;
     let (mut wtx, mut wrx) = ws.split();
     let (mut tr, mut tw) = tcp.into_split();
     let up = async move {
@@ -727,7 +727,7 @@ async fn run(dir: &Path) -> anyhow::Result<()> {
     }
     let mut backoff = 2u64;
     loop {
-        match tokio_tungstenite::connect_async(url.as_str()).await {
+        match ws_connect(url.as_str()).await {
             Ok((ws, _)) => {
                 backoff = 2;
                 let (mut ws_tx, mut ws_rx) = ws.split();
@@ -955,4 +955,43 @@ mod tests {
         let got = tokio::time::timeout(Duration::from_secs(5), got_rx.recv()).await.unwrap().unwrap();
         assert_eq!(got, b"hola");
     }
+}
+
+/// 0.3.3: conecta el WebSocket mandando el token en `Authorization: Bearer` en vez de la URL
+/// (no queda en logs de proxies). Los servidores desde la 0.3.3 lo leen de ahí.
+async fn ws_connect(
+    url: &str,
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ),
+    tokio_tungstenite::tungstenite::Error,
+> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (clean, token) = split_token(url);
+    let mut req = clean.as_str().into_client_request()?;
+    if let Some(t) = token {
+        if let Ok(v) = format!("Bearer {t}").parse() {
+            req.headers_mut().insert("authorization", v);
+        }
+    }
+    tokio_tungstenite::connect_async(req).await
+}
+
+fn split_token(url: &str) -> (String, Option<String>) {
+    let Some((base, query)) = url.split_once('?') else { return (url.to_string(), None) };
+    let mut token = None;
+    let rest: Vec<&str> = query
+        .split('&')
+        .filter(|kv| match kv.strip_prefix("token=") {
+            Some(t) if token.is_none() => {
+                token = Some(t.to_string());
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    let clean = if rest.is_empty() { base.to_string() } else { format!("{base}?{}", rest.join("&")) };
+    (clean, token.filter(|t| !t.is_empty()))
 }

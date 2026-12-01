@@ -763,7 +763,7 @@ async fn run_ssh(
         }
         let t: SshTunnelResponse = r.json().await?;
         let url = format!("{}{}?role=viewer&token={}", ws_base(&l.server_url), t.relay_path, t.viewer_relay_token);
-        let (ws, _) = tokio_tungstenite::connect_async(url.as_str()).await?;
+        let (ws, _) = agentdesk_transport::connect_ws(url.as_str()).await?;
         let (mut wtx, mut wrx) = ws.split();
         let (ours, theirs) = tokio::io::duplex(256 * 1024);
         let (mut tr, mut tw) = tokio::io::split(theirs);
