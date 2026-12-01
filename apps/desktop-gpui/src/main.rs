@@ -934,7 +934,7 @@ impl Client {
             live_gen: 0,
             new_user_email_in: mk(window, cx, "nuevo@empresa.com", "", false),
             new_user_name_in: mk(window, cx, "Nombre visible", "", false),
-            new_user_pw_in: mk(window, cx, "Contraseña inicial", "", true),
+            new_user_pw_in: mk(window, cx, "Contraseña inicial (vacía = invitación por correo)", "", true),
             new_user_role: "technician".into(),
             mfa_setup: None,
             mfa_verify_in: mk(window, cx, "Código TOTP 6 dígitos", "", false),
@@ -2735,6 +2735,9 @@ impl Client {
                         this.mfa_required = true;
                         this.login_error = "Ingresá el código TOTP de 6 dígitos.".into();
                     }
+                    Err(e) if e.starts_with("email_not_verified") => {
+                        this.login_error = "Confirmá tu correo: te mandamos un enlace al crear la cuenta (revisá spam). Si venció, pedile a un administrador que te reenvíe la invitación.".into();
+                    }
                     Err(e) => {
                         this.login_error = e;
                     }
@@ -2786,8 +2789,8 @@ impl Client {
         let cur = self.cur_pw_in.read(cx).value().to_string();
         let next = self.new_pw_in.read(cx).value().to_string();
         let conf = self.new_pw_confirm_in.read(cx).value().to_string();
-        if next.trim().len() < 6 {
-            self.change_pw_msg = "La nueva contraseña debe tener al menos 6 caracteres".into();
+        if next.trim().chars().count() < 10 {
+            self.change_pw_msg = "La nueva contraseña debe tener al menos 10 caracteres".into();
             cx.notify();
             return;
         }
@@ -4380,13 +4383,15 @@ impl Client {
         let email = self.new_user_email_in.read(cx).value().trim().to_string();
         let display_name = self.new_user_name_in.read(cx).value().trim().to_string();
         let password = self.new_user_pw_in.read(cx).value().to_string();
-        if email.is_empty() || password.len() < 6 {
+        // 0.3.3: sin contraseña se le manda una invitación por correo para que la elija;
+        // con contraseña, mínimo 10 caracteres y confirma su correo antes de entrar.
+        if email.is_empty() || (!password.trim().is_empty() && password.trim().chars().count() < 10) {
             return;
         }
         let role = self.new_user_role.clone();
         self.new_user_email_in = cx.new(|cx| InputState::new(window, cx).placeholder("nuevo@empresa.com"));
         self.new_user_name_in = cx.new(|cx| InputState::new(window, cx).placeholder("Nombre visible"));
-        self.new_user_pw_in = cx.new(|cx| InputState::new(window, cx).placeholder("Contraseña inicial").masked(true));
+        self.new_user_pw_in = cx.new(|cx| InputState::new(window, cx).placeholder("Contraseña inicial (vacía = invitación por correo)").masked(true));
         let base = self.base_url(cx);
         let tok = auth.token.clone();
         cx.spawn(async move |this, cx| {

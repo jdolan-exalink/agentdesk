@@ -3535,7 +3535,7 @@ impl Client {
                                 div()
                                     .flex()
                                     .gap_2()
-                                    .children(["technician", "auditor", "org_admin"].into_iter().map(|r| {
+                                    .children(["user", "technician", "auditor", "org_admin"].into_iter().map(|r| {
                                         let rs = r.to_string();
                                         subtle_button(r, format!("nr-{r}"), p)
                                             .id(SharedString::from(format!("nr-{r}")))
