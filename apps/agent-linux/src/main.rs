@@ -578,8 +578,16 @@ async fn verified_self_update(server: &str, version: &str) -> anyhow::Result<()>
     Ok(())
 }
 
+/// Reinicia el servicio unos segundos después, fuera de este proceso: si lo pidió el propio
+/// agente (actualización a pedido desde la consola), primero alcanza a responder.
 fn restart_service() {
-    let _ = std::process::Command::new("systemctl").args(["restart", "--no-block", "agentdesk-agent"]).status();
+    let delayed = std::process::Command::new("systemd-run")
+        .args(["--on-active=3", "--unit", "agentdesk-agent-restart", "--collect", "--quiet", "systemctl", "restart", "agentdesk-agent"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !delayed {
+        let _ = std::process::Command::new("systemctl").args(["restart", "--no-block", "agentdesk-agent"]).status();
+    }
 }
 
 /// Auto-actualización: al minuto de arrancar y cada 6 h compara con el servidor.
