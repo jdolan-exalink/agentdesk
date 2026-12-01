@@ -290,7 +290,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 async fn register_open(dir: &Path, server: &str, password: Option<String>) -> anyhow::Result<()> {
     let server = normalize_server_url(server);
     let password = match password {
-        Some(p) if p.chars().count() < 4 => bail!("la contraseña necesita al menos 4 caracteres"),
+        Some(p) if p.chars().count() < 8 => bail!("la contraseña necesita al menos 8 caracteres"),
         Some(p) => p,
         None => random_password(8)?,
     };
@@ -529,23 +529,57 @@ fn parse_script_version(script: &str) -> Option<String> {
         .filter(|v| !v.is_empty() && !v.contains("__"))
 }
 
-/// Corre el instalador del servidor sin token (solo actualiza el binario).
-/// `detached`: fuera del servicio (systemd-run), porque el instalador
-/// reinicia agentdesk-agent y mataría al proceso que lo lanzó.
-fn run_installer(server: &str, detached: bool) -> anyhow::Result<std::process::ExitStatus> {
-    let fetch = format!(
-        "if command -v curl >/dev/null 2>&1; then curl -fsSL '{server}/dist/install-agent.sh'; else wget -qO- '{server}/dist/install-agent.sh'; fi | sh"
-    );
-    let mut cmd = if detached && Path::new("/usr/bin/systemd-run").exists() || detached && Path::new("/bin/systemd-run").exists() {
-        let mut c = std::process::Command::new("systemd-run");
-        c.args(["--unit", "agentdesk-agent-update", "--collect", "--quiet", "sh", "-c", &fetch]);
-        c
-    } else {
-        let mut c = std::process::Command::new("sh");
-        c.args(["-c", &fetch]);
-        c
-    };
-    Ok(cmd.status()?)
+/// Clave pública de releases (la misma con la que se firman los manifiestos del cliente).
+const RELEASE_PUBKEY_HEX: &str = "64299d5e222291646ab16c088d14553d205086b046ac7695ac5a74ccf766c249";
+const MAX_AGENT_BYTES: usize = 128 * 1024 * 1024;
+
+/// 0.3.3: actualización verificada. Ya no se corre `curl | sh` como root: se baja el índice
+/// firmado (`SHA256SUMS.json`), se comprueba la firma con la clave de releases, se baja el
+/// binario y solo si el SHA-256 coincide reemplaza al actual. Después hay que reiniciar el
+/// servicio (systemd lo levanta solo si el proceso termina: `Restart=always`).
+async fn verified_self_update(server: &str, version: &str) -> anyhow::Result<()> {
+    use agentdesk_identity::release::SignedSums;
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(120)).build()?;
+    let file = format!("agentdesk-agent-v{version}-linux-x64");
+    let idx: SignedSums = http
+        .get(format!("{server}/downloads/SHA256SUMS.json"))
+        .send()
+        .await?
+        .error_for_status()
+        .map_err(|e| anyhow::anyhow!("el servidor no publica el índice firmado: {e}"))?
+        .json()
+        .await?;
+    let sums = idx.verify(RELEASE_PUBKEY_HEX).map_err(|e| anyhow::anyhow!("índice de descargas con firma inválida: {e}"))?;
+    let entry = sums
+        .files
+        .iter()
+        .find(|f| f.filename == file)
+        .ok_or_else(|| anyhow::anyhow!("{file} no está en el índice firmado"))?;
+    let bytes = http.get(format!("{server}/dist/agent/{file}")).send().await?.error_for_status()?.bytes().await?;
+    if bytes.is_empty() || bytes.len() > MAX_AGENT_BYTES {
+        bail!("tamaño del binario inválido");
+    }
+    if entry.size_bytes != 0 && entry.size_bytes != bytes.len() as u64 {
+        bail!("el tamaño no coincide con el índice firmado");
+    }
+    let got = agentdesk_identity::sha256_hex(&bytes);
+    if !got.eq_ignore_ascii_case(entry.sha256.trim()) {
+        bail!("el binario descargado no coincide con el firmado (sha256 {got})");
+    }
+    let exe = std::env::current_exe()?;
+    let tmp = exe.with_extension("new");
+    std::fs::write(&tmp, &bytes)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&tmp, &exe)?;
+    tracing::info!(version, "agente actualizado (firma y sha256 verificados)");
+    Ok(())
+}
+
+fn restart_service() {
+    let _ = std::process::Command::new("systemctl").args(["restart", "--no-block", "agentdesk-agent"]).status();
 }
 
 /// Auto-actualización: al minuto de arrancar y cada 6 h compara con el servidor.
@@ -556,8 +590,11 @@ fn spawn_auto_update(server: String) {
             if let Some(v) = server_agent_version(&server).await {
                 if v != env!("CARGO_PKG_VERSION") {
                     tracing::info!(nueva = %v, actual = env!("CARGO_PKG_VERSION"), "actualizando el agente");
-                    let srv = server.clone();
-                    let _ = tokio::task::spawn_blocking(move || run_installer(&srv, true)).await;
+                    match verified_self_update(&server, &v).await {
+                        // El servicio se reinicia solo al terminar el proceso (Restart=always).
+                        Ok(()) => std::process::exit(0),
+                        Err(e) => tracing::warn!(error = %e, "actualización rechazada"),
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
@@ -631,12 +668,9 @@ async fn update_now(dir: &Path) -> anyhow::Result<()> {
         Some(v) => {
             println!("Actualizando de {} a {v} en segundo plano…", env!("CARGO_PKG_VERSION"));
             println!("Si estás conectado por SSH desde AgentDesk, la conexión se corta unos segundos y se reconecta sola.");
-            let server = cfg.server_url.clone();
-            // Fuera de esta sesión (systemd-run): si el SSH se corta, la actualización sigue.
-            let st = tokio::task::spawn_blocking(move || run_installer(&server, true)).await??;
-            if !st.success() {
-                bail!("no se pudo lanzar la actualización");
-            }
+            verified_self_update(&cfg.server_url, &v).await?;
+            restart_service();
+            println!("Listo: firma verificada y servicio reiniciado.");
             Ok(())
         }
         None => bail!("no pude consultar la versión en {}", cfg.server_url),

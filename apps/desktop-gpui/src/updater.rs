@@ -381,7 +381,14 @@ pub fn install_and_relaunch(new_exe: &Path) -> Result<(), InstallError> {
     swap_in(&exe, new_exe)?;
     let old = old_exe_path(&exe);
 
+    // Linux (0.3.3): como en Mac, la versión vieja se cierra del todo y recién ahí se abre la
+    // nueva, en un proceso aparte y sin las variables del AppImage viejo (APPDIR,
+    // LD_LIBRARY_PATH…), que apuntan a un montaje que desaparece al cerrarse.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = linux_relaunch_command(&exe, std::process::id());
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
     let mut cmd = std::process::Command::new(&exe);
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
     cmd.arg("--after-update").arg(std::process::id().to_string());
     #[cfg(windows)]
     {
@@ -397,6 +404,59 @@ pub fn install_and_relaunch(new_exe: &Path) -> Result<(), InstallError> {
         return Err(InstallError::Other(format!("no pude iniciar la versión nueva: {e}")));
     }
     Ok(())
+}
+
+/// Linux: `setsid sh -c` espera a que este proceso termine y abre el AppImage nuevo con
+/// un entorno limpio de las rutas del AppImage anterior.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_relaunch_command(exe: &Path, pid: u32) -> std::process::Command {
+    let script = "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec \"$0\" --after-update \"$1\"";
+    let mut cmd = if Path::new("/usr/bin/setsid").exists() || Path::new("/bin/setsid").exists() {
+        let mut c = std::process::Command::new("setsid");
+        c.arg("sh");
+        c
+    } else {
+        std::process::Command::new("sh")
+    };
+    cmd.arg("-c").arg(script).arg(exe).arg(pid.to_string());
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    for (k, v) in clean_appimage_env(std::env::vars_os()) {
+        match v {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
+    cmd
+}
+
+/// Variables a tocar para que el proceso nuevo no herede el AppImage viejo: se borran las
+/// propias del runtime y, en las listas tipo PATH, se quitan las rutas dentro de `APPDIR`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn clean_appimage_env(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> {
+    let vars: Vec<_> = vars.collect();
+    let appdir = vars.iter().find(|(k, _)| k == "APPDIR").map(|(_, v)| v.to_string_lossy().to_string());
+    let mut out = Vec::new();
+    for (k, v) in &vars {
+        let key = k.to_string_lossy();
+        if matches!(key.as_ref(), "APPDIR" | "APPIMAGE" | "ARGV0" | "OWD" | "APPIMAGE_SILENT_INSTALL") {
+            out.push((k.clone(), None));
+            continue;
+        }
+        let Some(dir) = appdir.as_deref().filter(|d| !d.is_empty()) else { continue };
+        let val = v.to_string_lossy();
+        if !val.contains(dir) {
+            continue;
+        }
+        let kept: Vec<&str> = val.split(':').filter(|p| !p.is_empty() && !p.starts_with(dir)).collect();
+        if kept.is_empty() {
+            out.push((k.clone(), None));
+        } else {
+            out.push((k.clone(), Some(kept.join(":").into())));
+        }
+    }
+    out
 }
 
 /// Mac: monta el dmg (verificado), copia la app nueva al lado de la instalada, cambia una por
@@ -1695,6 +1755,32 @@ fn changelog_view(info: &UpdateInfo, p: Palette) -> Div {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[::core::prelude::v1::test]
+    fn linux_relaunch_drops_old_appimage_paths() {
+        use super::clean_appimage_env;
+        let vars = [
+            ("APPDIR", "/tmp/.mount_AgentDXYZ"),
+            ("APPIMAGE", "/home/u/AgentDesk.AppImage"),
+            ("LD_LIBRARY_PATH", "/tmp/.mount_AgentDXYZ/usr/lib:/opt/lib"),
+            ("PATH", "/tmp/.mount_AgentDXYZ/usr/bin:/usr/bin"),
+            ("XDG_DATA_DIRS", "/tmp/.mount_AgentDXYZ/usr/share"),
+            ("HOME", "/home/u"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+        let out: std::collections::HashMap<String, Option<String>> = clean_appimage_env(vars)
+            .into_iter()
+            .map(|(k, v)| (k.to_string_lossy().to_string(), v.map(|v| v.to_string_lossy().to_string())))
+            .collect();
+        assert_eq!(out["APPDIR"], None);
+        assert_eq!(out["APPIMAGE"], None);
+        assert_eq!(out["LD_LIBRARY_PATH"].as_deref(), Some("/opt/lib"));
+        assert_eq!(out["PATH"].as_deref(), Some("/usr/bin"));
+        assert_eq!(out["XDG_DATA_DIRS"], None);
+        assert!(!out.contains_key("HOME"));
+    }
+
     use super::*;
     use agentdesk_identity::{sha256_hex, DeviceIdentity};
     use std::net::TcpListener;
