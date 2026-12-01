@@ -214,7 +214,9 @@ echo "manifiesto $(sha256sum "$ART/agentdesk-desktop-update$SUF.json" | cut -c1-
 
 echo "== Borrando versiones viejas del cliente (quedan $V, ${PREV:-sin anterior} y la beta vigente)"
 KEEP_BETA=$(ls "$ART"/agentdesk-desktop*-update-beta.json >/dev/null 2>&1 && grep -ho '\\"version\\":\\"[^\\]*' "$ART"/agentdesk-desktop-update-beta.json 2>/dev/null | head -1 | sed 's/.*:\\"//' || true)
-keep() { case "$1" in *"$V"*) return 0;; esac; [ -n "$PREV" ] && case "$1" in *"$PREV"*) return 0;; esac; [ -n "$KEEP_BETA" ] && case "$1" in *"$KEEP_BETA"*) return 0;; esac; return 1; }
+# Coincidencia exacta de versión: 0.3.1 no debe conservar 0.3.1-beta.1 ni 0.3.10.
+has_ver() { [ -n "$2" ] || return 1; local re; re=$(printf '%s' "$2" | sed 's/\./\\./g'); printf '%s' "$1" | grep -Eq "(^|[^0-9.])${re}([^0-9.]|\.[a-zA-Z]|$)" && ! printf '%s' "$1" | grep -Eq "${re}-(beta|rc|alpha)"; }
+keep() { has_ver "$1" "$V" || has_ver "$1" "$PREV" || has_ver "$1" "$KEEP_BETA"; }
 for f in "$ART"/agentdesk-*-v*-x64.exe "$ART"/agentdesk-agent-v* "$ART"/*.dmg "$ART"/*.AppImage; do
   [ -f "$f" ] || continue
   keep "$(basename "$f")" && continue
