@@ -727,6 +727,9 @@ pub struct Client {
     pub server_status: String,
     pub connect_status: String,
     pub report_status: String,
+    /// 0.3.3: equipo no administrado cuyos datos piden la contraseña.
+    pub report_locked: Option<uuid::Uuid>,
+    pub report_unlock_pw: Entity<InputState>,
     /// Resultado de "Forzar actualización" en Informes (no es un error).
     pub update_notice: String,
     /// Última versión del cliente que publica el servidor (llega con cada informe).
@@ -859,7 +862,7 @@ impl Client {
             quick_menu_sel: None,
             quick_menu_skip_change: false,
             quick_password: mk(window, cx, "Contraseña aleatoria o fija", "", true),
-            personal_pw_input: mk(window, cx, "Nueva contraseña personal (mín. 4)", "", true),
+            personal_pw_input: mk(window, cx, "Nueva contraseña personal (mín. 8)", "", true),
             owner_email_input: mk(window, cx, "Email propietario (ej: tecnico@empresa.com)", &owner_val, false),
             server_url: mk(window, cx, "https://agentdesk.dolan.com.ar", &server_val, false),
             service_enroll_token_in: mk(window, cx, "Token enrolamiento para AgentDeskHost", "", false),
@@ -1044,6 +1047,8 @@ impl Client {
             server_status: "Verificando servidor…".into(),
             connect_status: String::new(),
             report_status: String::new(),
+            report_locked: None,
+            report_unlock_pw: mk(window, cx, "Contraseña del equipo", "", true),
             update_notice: String::new(),
             latest_client_version: String::new(),
             sessions_restored: false,
@@ -3975,6 +3980,7 @@ impl Client {
         let base = self.base_url(cx);
         let tok = auth.token.clone();
         let k = kind.to_string();
+        let saved_pw = self.cfg.device_password(did);
         self.rmm_diag_output = format!("Consultando {kind}…");
         self.rmm_diag_kind = kind.to_string();
         self.rmm_diag_device = Some(did);
@@ -3984,17 +3990,41 @@ impl Client {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    reqwest::blocking::Client::builder()
-                        .timeout(Duration::from_secs(20))
-                        .build()
-                        .map_err(|e| e.to_string())?
-                        .post(format!("{base}/api/v1/devices/{did}/diagnostics"))
-                        .bearer_auth(tok)
-                        .json(&RunDiagnosticRequest { kind: k })
-                        .send()
-                        .map_err(|e| e.to_string())?
-                        .json::<serde_json::Value>()
-                        .map_err(|e| e.to_string())
+                    let send = |access: Option<String>| -> Result<(u16, serde_json::Value), String> {
+                        let mut rq = reqwest::blocking::Client::builder()
+                            .timeout(Duration::from_secs(20))
+                            .build()
+                            .map_err(|e| e.to_string())?
+                            .post(format!("{base}/api/v1/devices/{did}/diagnostics"))
+                            .bearer_auth(&tok)
+                            .json(&RunDiagnosticRequest { kind: k.clone() });
+                        if let Some(a) = access {
+                            rq = rq.header("X-Device-Access", a);
+                        }
+                        let r = rq.send().map_err(|e| e.to_string())?;
+                        let st = r.status().as_u16();
+                        Ok((st, r.json::<serde_json::Value>().unwrap_or(serde_json::Value::Null)))
+                    };
+                    // 0.3.3: equipos no administrados piden su contraseña (permiso de 30 min).
+                    let (mut st, mut v) = send(crate::term_auth::token(did))?;
+                    let locked = |st: u16, v: &serde_json::Value| {
+                        st == 403 && v.get("error").and_then(|e| e.as_str()).is_some_and(|e| e.starts_with("device_locked"))
+                    };
+                    if locked(st, &v) {
+                        crate::term_auth::forget(did);
+                        if let Some(pw) = saved_pw.as_deref() {
+                            if let Ok(t) = crate::reports_ui::unlock_device(&base, &tok, did, pw) {
+                                (st, v) = send(Some(t))?;
+                            }
+                        }
+                    }
+                    if locked(st, &v) {
+                        return Err("equipo no administrado: abrí su informe y escribí la contraseña del equipo".to_string());
+                    }
+                    if !(200..300).contains(&st) {
+                        return Err(v.get("error").and_then(|e| e.as_str()).unwrap_or("error del servidor").to_string());
+                    }
+                    Ok(v)
                 })
                 .await;
             this.update(cx, |this, cx| {
