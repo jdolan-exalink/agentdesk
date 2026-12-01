@@ -519,6 +519,17 @@ pub fn start_embedded_host(
                                 let _ = tx.send(HostEvent::IncomingEnded);
                             }
                             ServerToAgentMessage::RunDiagnostic { request_id, kind } => {
+                                // 0.3.3: la captura de pantalla solo sale durante una sesión aceptada.
+                                if kind == "screenshot" && active_incoming.is_none() {
+                                    let _ = ctrl_tx.send(AgentToServerMessage::DiagnosticResult {
+                                        request_id,
+                                        ok: false,
+                                        data: serde_json::Value::Null,
+                                        screenshot_jpeg_b64: None,
+                                        error: Some("la captura de pantalla solo se permite durante una sesión aceptada".into()),
+                                    });
+                                    continue;
+                                }
                                 let tx_rep = ctrl_tx.clone();
                                 let upd_server = server.clone();
                                 tokio::task::spawn_blocking(move || {
