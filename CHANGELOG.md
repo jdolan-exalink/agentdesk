@@ -4,6 +4,14 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.3.3 — 2026-12-01
+- Equipos no administrados: para ver informes, la vista en vivo y los diagnósticos se pide la contraseña del equipo (vale 30 minutos; si está guardada, se usa sola). Nuevo botón «Administrar».
+- Cuentas de usuario normal con alta por invitación de correo; aviso si tu correo todavía no está confirmado. Las contraseñas de cuenta tienen al menos 10 caracteres y la contraseña fija de un equipo al menos 8.
+- La captura de pantalla solo sale con una sesión aceptada, y QuickSupport no ejecuta comandos fuera de una sesión.
+- Archivos recibidos: tope real de 64 MB y como mucho 8 a la vez; el visor avisa qué archivo dejó el equipo remoto y dónde.
+- El agente Linux se actualiza verificando el índice firmado, y Linux de escritorio se cierra y se vuelve a abrir solo al actualizar.
+- Los tokens de conexión viajan en un encabezado, no en la dirección (no quedan en los registros de los proxies).
+
 ## 0.3.2 — 2026-11-30
 - Las actualizaciones se instalan solas cuando nadie está conectado al equipo (Ajustes › «Instalar actualizaciones automáticamente», prendido por defecto). Si hay una sesión abierta, espera a que termine.
 - Si una descarga automática falla (por ejemplo, sin red), reintenta cada 10 minutos hasta 3 veces.
