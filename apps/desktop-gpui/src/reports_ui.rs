@@ -10,6 +10,7 @@ use chrono::{DateTime, Local, Utc};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -114,6 +115,71 @@ fn get_json(url: String, tok: String) -> Result<Value, String> {
     } else {
         Err(v.get("error").and_then(Value::as_str).unwrap_or("error del servidor").to_string())
     }
+}
+
+/// 0.3.3: el servidor responde esto cuando un equipo no administrado pide su contraseña.
+pub const DEVICE_LOCKED: &str = "device_locked";
+
+fn device_get(url: &str, tok: &str, access: Option<String>) -> Result<(u16, Value), String> {
+    let mut rq = http().get(url).bearer_auth(tok);
+    if let Some(a) = access {
+        rq = rq.header("X-Device-Access", a);
+    }
+    let r = rq.send().map_err(|e| e.to_string())?;
+    let st = r.status().as_u16();
+    Ok((st, r.json().unwrap_or(Value::Null)))
+}
+
+/// GET de datos de un equipo: manda el permiso vigente (el mismo token de la terminal) y, si
+/// el equipo no está administrado y hay contraseña guardada, lo desbloquea solo y reintenta.
+/// Sin contraseña devuelve `Err(DEVICE_LOCKED)`.
+pub(crate) fn get_device_json(base: &str, url: String, tok: String, did: Uuid, saved_pw: Option<String>) -> Result<Value, String> {
+    let (st, v) = device_get(&url, &tok, crate::term_auth::token(did))?;
+    if (200..300).contains(&st) {
+        return Ok(v);
+    }
+    let err = v.get("error").and_then(Value::as_str).unwrap_or("error del servidor").to_string();
+    if st != 403 || !err.starts_with(DEVICE_LOCKED) {
+        return Err(err);
+    }
+    crate::term_auth::forget(did);
+    let Some(pw) = saved_pw.filter(|p| !p.trim().is_empty()) else { return Err(DEVICE_LOCKED.into()) };
+    let t = unlock_device(base, &tok, did, &pw).map_err(|_| DEVICE_LOCKED.to_string())?;
+    let (st, v) = device_get(&url, &tok, Some(t))?;
+    if (200..300).contains(&st) {
+        Ok(v)
+    } else {
+        Err(v.get("error").and_then(Value::as_str).unwrap_or("error del servidor").to_string())
+    }
+}
+
+fn post_device_password(url: String, tok: &str, pw: &str) -> Result<Value, String> {
+    let r = http()
+        .post(url)
+        .bearer_auth(tok)
+        .json(&serde_json::json!({ "device_password": pw }))
+        .send()
+        .map_err(|e| e.to_string())?;
+    let ok = r.status().is_success();
+    let v: Value = r.json().unwrap_or(Value::Null);
+    if ok {
+        Ok(v)
+    } else {
+        Err(v.get("error").and_then(Value::as_str).unwrap_or("contraseña incorrecta").to_string())
+    }
+}
+
+/// Da la contraseña del equipo: permiso de 30 min para ver sus datos (y usar la terminal).
+pub(crate) fn unlock_device(base: &str, tok: &str, did: Uuid, pw: &str) -> Result<String, String> {
+    let v = post_device_password(format!("{base}/api/v1/devices/{did}/unlock"), tok, pw)?;
+    let t = v.get("token").and_then(Value::as_str).ok_or("respuesta sin token")?.to_string();
+    crate::term_auth::remember(did, Some(t.clone()));
+    Ok(t)
+}
+
+/// Admin: toma el equipo como administrado (desde ahí entrega datos sin pedir contraseña).
+pub(crate) fn manage_device(base: &str, tok: &str, did: Uuid, pw: &str) -> Result<(), String> {
+    post_device_password(format!("{base}/api/v1/devices/{did}/manage"), tok, pw).map(|_| ())
 }
 
 /// POST sin cuerpo con espera larga (la actualización de un servidor Linux tarda hasta 60 s).
@@ -308,11 +374,12 @@ impl Client {
         let Some(did) = self.report_device else { return };
         let base = self.base_url(cx);
         let tok = auth.token.clone();
+        let saved = self.cfg.device_password(did);
         self.report_loading = true;
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { get_json(format!("{base}/api/v1/devices/{did}/report"), tok) })
+                .spawn(async move { get_device_json(&base, format!("{base}/api/v1/devices/{did}/report"), tok, did, saved) })
                 .await;
             this.update(cx, |this, cx| {
                 this.report_loading = false;
@@ -323,6 +390,12 @@ impl Client {
                                 this.latest_client_version = lv.to_string();
                             }
                             this.report_data = Some(v);
+                            this.report_status.clear();
+                            this.report_locked = None;
+                        }
+                        Err(e) if e == DEVICE_LOCKED => {
+                            this.report_data = None;
+                            this.report_locked = Some(did);
                             this.report_status.clear();
                         }
                         Err(e) => this.report_status = format!("No se pudo cargar el informe: {e}"),
@@ -499,11 +572,12 @@ impl Client {
         let gen = self.live_gen;
         let base = self.base_url(cx);
         let tok = auth.token.clone();
+        let saved = self.cfg.device_password(did);
         cx.spawn(async move |this, cx| loop {
-            let (b, t) = (base.clone(), tok.clone());
+            let (b, t, sp) = (base.clone(), tok.clone(), saved.clone());
             let res = cx
                 .background_executor()
-                .spawn(async move { get_json(format!("{b}/api/v1/devices/{did}/live"), t) })
+                .spawn(async move { get_device_json(&b, format!("{b}/api/v1/devices/{did}/live"), t, did, sp) })
                 .await;
             let mut failed = false;
             let keep = this
@@ -522,6 +596,13 @@ impl Client {
                                 this.live.pop_front();
                             }
                         }
+                        Err(e) if e == DEVICE_LOCKED => {
+                            // Sin contraseña no hay datos en vivo: se corta hasta desbloquear.
+                            this.report_locked = Some(did);
+                            this.live_running = None;
+                            cx.notify();
+                            return false;
+                        }
                         Err(e) => {
                             failed = true;
                             this.live_error = e;
@@ -537,6 +618,90 @@ impl Client {
             cx.background_executor().timer(Duration::from_millis(if failed { 5000 } else { 1000 })).await;
         })
         .detach();
+    }
+
+    /// Botones del aviso «equipo no administrado»: ver datos 30 min o (admin) administrarlo.
+    pub fn unlock_report(&mut self, manage: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(auth) = &self.auth else { return };
+        let Some(did) = self.report_locked else { return };
+        let pw = self.report_unlock_pw.read(cx).value().trim().to_string();
+        if pw.is_empty() {
+            self.report_status = "Escribí la contraseña del equipo".into();
+            cx.notify();
+            return;
+        }
+        let base = self.base_url(cx);
+        let tok = auth.token.clone();
+        self.report_unlock_pw.update(cx, |st, cx| st.set_value("", window, cx));
+        self.report_status = if manage { "Administrando el equipo…".into() } else { "Verificando…".into() };
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if manage {
+                        manage_device(&base, &tok, did, &pw)?;
+                    }
+                    unlock_device(&base, &tok, did, &pw).map(|_| ())
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.report_locked = None;
+                        this.report_status.clear();
+                        this.load_device_report(cx);
+                        this.live_error.clear();
+                        this.start_live(cx);
+                    }
+                    Err(e) => this.report_status = e,
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn render_locked_panel(&mut self, did: Uuid, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let can_manage = self.is_admin()
+            || self.auth.as_ref().is_some_and(|a| matches!(a.user.role.as_str(), "supervisor" | "technician"));
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().w(px(260.)).child(Input::new(&self.report_unlock_pw).mask_toggle()))
+            .child(primary_btn(("rp-unlock", did.as_u128() as u64), Some(IconName::KeyRound), "Ver datos (30 min)", p).on_click(cx.listener(
+                |this, _, window, cx| this.unlock_report(false, window, cx),
+            )));
+        if can_manage {
+            row = row.child(
+                icon_btn(("rp-manage", did.as_u128() as u64), IconName::ShieldCheck, "Administrar este equipo: desde ahora entrega informes sin pedir contraseña", false, p)
+                    .on_click(cx.listener(|this, _, window, cx| this.unlock_report(true, window, cx))),
+            );
+        }
+        div()
+            .w_full()
+            .p_4()
+            .gap_3()
+            .flex()
+            .flex_col()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(p.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(IconName::Lock).text_color(rgb(p.accent)))
+                    .child(div().text_sm().font_semibold().child("Equipo no administrado")),
+            )
+            .child(div().text_xs().text_color(rgb(p.muted)).child(
+                "Sin su contraseña solo se ven el ID, el nombre y el estado. Con la contraseña ves sus datos por 30 minutos; un administrador puede tomarlo como administrado.",
+            ))
+            .child(row)
     }
 
     fn post_and_refresh(&mut self, path: String, body: Option<Value>, delete: bool, cx: &mut Context<Self>) {
@@ -1256,6 +1421,9 @@ impl Client {
         }
         if !self.report_status.is_empty() {
             root = root.child(div().text_xs().text_color(rgb(p.danger)).child(self.report_status.clone()));
+        }
+        if self.report_locked == Some(did) {
+            return root.child(self.render_locked_panel(did, cx));
         }
         root = root.child(self.render_live_panel(online, cx));
         root = root.child(self.render_24h_panel(&report));

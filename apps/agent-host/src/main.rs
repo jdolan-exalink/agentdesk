@@ -770,6 +770,17 @@ async fn run_agent(
                                             }
                                         }
                                         ServerToAgentMessage::RunDiagnostic { request_id, kind } => {
+                                            // 0.3.3: la captura de pantalla solo sale durante una sesión aceptada.
+                                            if kind == "screenshot" && active_session.is_none() {
+                                                let _ = ctrl_tx.send(AgentToServerMessage::DiagnosticResult {
+                                                    request_id,
+                                                    ok: false,
+                                                    data: serde_json::Value::Null,
+                                                    screenshot_jpeg_b64: None,
+                                                    error: Some("la captura de pantalla solo se permite durante una sesión aceptada".into()),
+                                                });
+                                                continue;
+                                            }
                                             let tx_rep = ctrl_tx.clone();
                                             tokio::task::spawn_blocking(move || {
                                                 let (ok, data, shot, err) = run_diagnostic_sync(&kind);
@@ -1309,28 +1320,28 @@ async fn run_host_session(
                         }
                     }
                     Ok(DataPacket::Control(ControlMessage::FileOffer { transfer_id, filename, size_bytes, sha256 })) => {
-                        if size_bytes <= 64 * 1024 * 1024 {
+                        if size_bytes <= 64 * 1024 * 1024 && uploads.len() < 8 {
                             uploads.insert(transfer_id, PendingUpload {
                                 filename,
                                 expected_sha256: sha256,
                                 target: FileDropTarget::Downloads,
-                                data: Vec::with_capacity(size_bytes as usize),
+                                data: Vec::with_capacity((size_bytes as usize).min(1 << 20)),
                             });
                         }
                     }
                     Ok(DataPacket::Control(ControlMessage::FileOfferEx { transfer_id, filename, size_bytes, sha256, target })) => {
-                        if size_bytes <= 64 * 1024 * 1024 {
+                        if size_bytes <= 64 * 1024 * 1024 && uploads.len() < 8 {
                             uploads.insert(transfer_id, PendingUpload {
                                 filename,
                                 expected_sha256: sha256,
                                 target,
-                                data: Vec::with_capacity(size_bytes as usize),
+                                data: Vec::with_capacity((size_bytes as usize).min(1 << 20)),
                             });
                         }
                     }
                     Ok(DataPacket::Control(ControlMessage::FileChunk { transfer_id, data, eof, .. })) => {
                         if let Some(up) = uploads.get_mut(&transfer_id) {
-                            up.data.extend_from_slice(&data);
+                            if up.data.len() + data.len() <= 64 * 1024 * 1024 { up.data.extend_from_slice(&data); }
                             if eof {
                                 let finished = uploads.remove(&transfer_id).unwrap();
                                 let (ok, msg) = if !verify_sha256_hex(&finished.expected_sha256, &finished.data) {

@@ -62,8 +62,54 @@ pub async fn connect_ws(
     (WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>, Response),
     tokio_tungstenite::tungstenite::Error,
 > {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     ensure_ws_tls_provider();
-    connect_async_with_config(url, None, true).await
+    // 0.3.3: el token no viaja en la URL (queda en logs de proxies): va en
+    // `Authorization: Bearer`. Los servidores desde la 0.3.3 lo leen de ahí.
+    let (clean, token) = split_token(url);
+    let mut req = clean.as_str().into_client_request()?;
+    if let Some(t) = token {
+        if let Ok(v) = format!("Bearer {t}").parse() {
+            req.headers_mut().insert("authorization", v);
+        }
+    }
+    connect_async_with_config(req, None, true).await
+}
+
+/// Saca `token=…` del query string y lo devuelve aparte (decodificado de `%XX`).
+pub fn split_token(url: &str) -> (String, Option<String>) {
+    let Some((base, query)) = url.split_once('?') else { return (url.to_string(), None) };
+    let mut token = None;
+    let rest: Vec<&str> = query
+        .split('&')
+        .filter(|kv| match kv.strip_prefix("token=") {
+            Some(t) if token.is_none() => {
+                token = Some(percent_decode(t));
+                false
+            }
+            _ => true,
+        })
+        .collect();
+    let clean = if rest.is_empty() { base.to_string() } else { format!("{base}?{}", rest.join("&")) };
+    (clean, token.filter(|t| !t.is_empty()))
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if b[i] == b'+' { b' ' } else { b[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[derive(Debug, Error)]
@@ -303,6 +349,17 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn token_moves_from_url_to_header() {
+        let (u, t) = super::split_token("wss://x/ws/agent?device_id=1&token=abc%2Bd&v=0.3.3");
+        assert_eq!(u, "wss://x/ws/agent?device_id=1&v=0.3.3");
+        assert_eq!(t.as_deref(), Some("abc+d"));
+        let (u, t) = super::split_token("wss://x/ws/relay/s?role=host&token=t");
+        assert_eq!((u.as_str(), t.as_deref()), ("wss://x/ws/relay/s?role=host", Some("t")));
+        let (u, t) = super::split_token("wss://x/ws/relay/s");
+        assert_eq!((u.as_str(), t), ("wss://x/ws/relay/s", None));
+    }
+
     use super::*;
 
     #[tokio::test]

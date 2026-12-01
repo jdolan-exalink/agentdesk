@@ -3372,8 +3372,8 @@ impl Client {
                                 })
                                 .child(primary_btn("local-pw-save", Some(IconName::Check), "Guardar", p).on_click(cx.listener(
                                     |this, _, window, cx| {
-                                        if this.personal_pw_input.read(cx).value().trim().len() < 4 {
-                                            this.connect_status = "La contraseña fija debe tener al menos 4 caracteres".into();
+                                        if this.personal_pw_input.read(cx).value().trim().chars().count() < 8 {
+                                            this.connect_status = "La contraseña fija debe tener al menos 8 caracteres".into();
                                             cx.notify();
                                             return;
                                         }
