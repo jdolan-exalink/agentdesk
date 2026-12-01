@@ -1163,28 +1163,28 @@ async fn run_incoming_host_session(
                         }
                     }
                     Ok(DataPacket::Control(ControlMessage::FileOffer { transfer_id, filename, size_bytes, sha256 })) => {
-                        if size_bytes <= 64 * 1024 * 1024 {
+                        if size_bytes <= 64 * 1024 * 1024 && uploads.len() < 8 {
                             uploads.insert(transfer_id, PendingHostUpload {
                                 filename,
                                 expected_sha256: sha256,
                                 target: FileDropTarget::Downloads,
-                                data: Vec::with_capacity(size_bytes as usize),
+                                data: Vec::with_capacity((size_bytes as usize).min(1 << 20)),
                             });
                         }
                     }
                     Ok(DataPacket::Control(ControlMessage::FileOfferEx { transfer_id, filename, size_bytes, sha256, target })) => {
-                        if size_bytes <= 64 * 1024 * 1024 {
+                        if size_bytes <= 64 * 1024 * 1024 && uploads.len() < 8 {
                             uploads.insert(transfer_id, PendingHostUpload {
                                 filename,
                                 expected_sha256: sha256,
                                 target,
-                                data: Vec::with_capacity(size_bytes as usize),
+                                data: Vec::with_capacity((size_bytes as usize).min(1 << 20)),
                             });
                         }
                     }
                     Ok(DataPacket::Control(ControlMessage::FileChunk { transfer_id, data, eof, .. })) => {
                         if let Some(up) = uploads.get_mut(&transfer_id) {
-                            up.data.extend_from_slice(&data);
+                            if up.data.len() + data.len() <= 64 * 1024 * 1024 { up.data.extend_from_slice(&data); }
                             if eof {
                                 let finished = uploads.remove(&transfer_id).unwrap();
                                 let (ok, msg) = if !verify_sha256_hex(&finished.expected_sha256, &finished.data) {

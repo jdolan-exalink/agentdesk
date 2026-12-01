@@ -794,13 +794,13 @@ impl RemoteSession {
                                 let _ = ev_tx.send(TunnelEvent::Clipboard(text));
                             }
                             Ok(DataPacket::Control(ControlMessage::FileOfferEx { transfer_id, filename, size_bytes, sha256, target })) => {
-                                if size_bytes <= 64 * 1024 * 1024 {
-                                    incoming_uploads.insert(transfer_id, (filename, sha256, target, Vec::with_capacity(size_bytes as usize)));
+                                if size_bytes <= 64 * 1024 * 1024 && incoming_uploads.len() < 8 {
+                                    incoming_uploads.insert(transfer_id, (filename, sha256, target, Vec::with_capacity((size_bytes as usize).min(1 << 20))));
                                 }
                             }
                             Ok(DataPacket::Control(ControlMessage::FileChunk { transfer_id, data, eof, .. })) => {
                                 if let Some(up) = incoming_uploads.get_mut(&transfer_id) {
-                                    up.3.extend_from_slice(&data);
+                                    if up.3.len() + data.len() <= 64 * 1024 * 1024 { up.3.extend_from_slice(&data); }
                                     if eof {
                                         let (fname, exp_sha, target, bytes) = incoming_uploads.remove(&transfer_id).unwrap();
                                         if verify_sha256_hex(&exp_sha, &bytes) {
@@ -819,6 +819,9 @@ impl RemoteSession {
                                                             let _ = ev_tx.send(TunnelEvent::PrintResult(false, e));
                                                         }
                                                     }
+                                                } else {
+                                                    // 0.3.3: siempre avisar qué dejó el equipo remoto y dónde.
+                                                    let _ = ev_tx.send(TunnelEvent::FileAck(format!("⬇ El equipo remoto envió {fname}: guardado en {}", dest.display())));
                                                 }
                                             }
                                         }
