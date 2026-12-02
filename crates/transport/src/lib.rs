@@ -1,5 +1,6 @@
 pub mod fs;
 pub mod p2p;
+pub mod proxy;
 pub mod trust;
 pub mod wol;
 

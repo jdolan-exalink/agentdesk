@@ -25,7 +25,7 @@ use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{mpsc::Sender, Mutex, OnceLock};
+use std::sync::{mpsc::Sender, Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
@@ -374,9 +374,13 @@ pub fn start_embedded_host(
             // Política de tareas automáticas (0.2.0+).
             let task_dir: Option<std::path::PathBuf> = crate::config::DesktopConfig::config_path().parent().map(|p| p.to_path_buf());
             let _ = ctrl_tx.send(agentdesk_rmm::tasks::policy_report(task_dir.as_deref()));
-            // Sabe pedir confirmación al usuario local (sesiones con `require_consent`).
+            // Sabe pedir confirmación al usuario local (sesiones con `require_consent`)
+            // y abrir túneles proxy E2EE hacia servicios locales/LAN.
             let _ = ctrl_tx.send(AgentToServerMessage::Capabilities {
-                features: vec![agentdesk_protocol::CAP_CONSENT.to_string()],
+                features: vec![
+                    agentdesk_protocol::CAP_CONSENT.to_string(),
+                    agentdesk_protocol::CAP_SERVICE_PROXY.to_string(),
+                ],
             });
 
             let writer = tokio::spawn(async move {
@@ -415,6 +419,8 @@ pub fn start_embedded_host(
             });
 
             let mut active_incoming: Option<(Uuid, watch::Sender<bool>)> = None;
+            let proxy_tunnels: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>> =
+                Arc::new(Mutex::new(HashMap::new()));
 
             loop {
                 tokio::select! {
@@ -511,12 +517,21 @@ pub fn start_embedded_host(
                                 });
                             }
                             ServerToAgentMessage::TerminateSession { session_id, .. } => {
+                                let mut was_incoming = false;
                                 if let Some((cur, stop)) = active_incoming.take() {
                                     if cur == session_id {
                                         let _ = stop.send(true);
+                                        was_incoming = true;
+                                    } else {
+                                        active_incoming = Some((cur, stop));
                                     }
                                 }
-                                let _ = tx.send(HostEvent::IncomingEnded);
+                                if let Some(stop) = proxy_tunnels.lock().ok().and_then(|mut m| m.remove(&session_id)) {
+                                    let _ = stop.send(true);
+                                }
+                                if was_incoming {
+                                    let _ = tx.send(HostEvent::IncomingEnded);
+                                }
                             }
                             ServerToAgentMessage::RunDiagnostic { request_id, kind } => {
                                 // 0.3.3: la captura de pantalla solo sale durante una sesión aceptada.
@@ -578,6 +593,35 @@ pub fn start_embedded_host(
                             }
                             // Túneles SSH: solo los usa el agente de servidores Linux.
                             ServerToAgentMessage::OpenTunnel { .. } => {}
+                            ServerToAgentMessage::OpenProxyTunnel {
+                                session_id,
+                                relay_path,
+                                host_relay_token,
+                                target_host,
+                                target_port,
+                            } => {
+                                let relay_url = format!("{ws_base}{relay_path}?role=host&token={host_relay_token}");
+                                let (p_stop_tx, p_stop_rx) = watch::channel(false);
+                                if let Ok(mut map) = proxy_tunnels.lock() {
+                                    map.insert(session_id, p_stop_tx);
+                                }
+                                let tunnels = proxy_tunnels.clone();
+                                tokio::spawn(async move {
+                                    if let Err(e) = agentdesk_transport::proxy::run_proxy_host(
+                                        &relay_url,
+                                        target_host,
+                                        target_port,
+                                        p_stop_rx,
+                                    )
+                                    .await
+                                    {
+                                        eprintln!("[proxy-host] {session_id} ended: {e}");
+                                    }
+                                    if let Ok(mut map) = tunnels.lock() {
+                                        map.remove(&session_id);
+                                    }
+                                });
+                            }
                             ServerToAgentMessage::SendWakeOnLan { request_id, mac_addresses, broadcast_ips } => {
                                 let tx_rep = ctrl_tx.clone();
                                 tokio::task::spawn_blocking(move || {
@@ -597,6 +641,11 @@ pub fn start_embedded_host(
 
             if let Some((_, stop)) = active_incoming.take() {
                 let _ = stop.send(true);
+            }
+            if let Ok(mut map) = proxy_tunnels.lock() {
+                for (_, stop) in map.drain() {
+                    let _ = stop.send(true);
+                }
             }
             hb_task.abort();
             writer.abort();

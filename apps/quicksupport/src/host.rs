@@ -499,8 +499,9 @@ pub fn start_embedded_host(
                                     ));
                                 });
                             }
-                            // Túneles SSH: solo los usa el agente de servidores Linux.
-                            ServerToAgentMessage::OpenTunnel { .. } => {}
+                            // Túneles SSH y proxy de servicios: deshabilitados en QuickSupport.
+                            ServerToAgentMessage::OpenTunnel { .. }
+                            | ServerToAgentMessage::OpenProxyTunnel { .. } => {}
                             ServerToAgentMessage::SendWakeOnLan { request_id, mac_addresses, broadcast_ips } => {
                                 let tx_rep = ctrl_tx.clone();
                                 tokio::task::spawn_blocking(move || {

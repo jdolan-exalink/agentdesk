@@ -699,12 +699,12 @@ impl<E: std::fmt::Display> From<E> for SshErr {
     }
 }
 
-struct Handler {
+pub struct DirectSshHandler {
     known: Option<String>,
     seen: Arc<Mutex<Option<String>>>,
 }
 
-impl russh::client::Handler for Handler {
+impl russh::client::Handler for DirectSshHandler {
     type Error = russh::Error;
     async fn check_server_key(&mut self, key: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         let fp = key.public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string();
@@ -712,6 +712,82 @@ impl russh::client::Handler for Handler {
         Ok(self.known.as_ref().is_none_or(|k| *k == fp))
     }
 }
+
+/// Abre y autentica una sesión `russh` directa contra `addr` (`host:puerto`),
+/// reutilizada por el proxy de servicios en conexiones `DirectSsh`.
+pub async fn connect_direct_ssh_handle(
+    addr: &str,
+    user: &str,
+    password: Option<&str>,
+    known_fingerprint: Option<String>,
+    on_fingerprint: impl FnOnce(String),
+) -> Result<russh::client::Handle<DirectSshHandler>, String> {
+    let tcp = tokio::time::timeout(Duration::from_secs(15), tokio::net::TcpStream::connect(addr))
+        .await
+        .map_err(|_| format!("{addr} no responde (¿host y puerto correctos?)"))?
+        .map_err(|e| format!("No se pudo conectar a {addr}: {e}"))?;
+    let _ = tcp.set_nodelay(true);
+    let seen = Arc::new(Mutex::new(None));
+    let config = Arc::new(russh::client::Config {
+        keepalive_interval: Some(Duration::from_secs(30)),
+        ..Default::default()
+    });
+    let mut session = russh::client::connect_stream(
+        config,
+        tcp,
+        DirectSshHandler {
+            known: known_fingerprint.clone(),
+            seen: seen.clone(),
+        },
+    )
+    .await
+    .map_err(|e| {
+        if known_fingerprint.is_some() && seen.lock().unwrap().as_ref() != known_fingerprint.as_ref() {
+            format!(
+                "¡La huella del servidor cambió! Esperada {}, recibida {}.",
+                known_fingerprint.clone().unwrap_or_default(),
+                seen.lock().unwrap().clone().unwrap_or_default()
+            )
+        } else {
+            format!("SSH: {e}")
+        }
+    })?;
+    if known_fingerprint.is_none() {
+        if let Some(fp) = seen.lock().unwrap().clone() {
+            on_fingerprint(fp);
+        }
+    }
+    let ok = match password {
+        Some(pw) if !pw.is_empty() => session
+            .authenticate_password(user.to_string(), pw.to_string())
+            .await
+            .map_err(|e| format!("SSH auth: {e}"))?
+            .success(),
+        _ => {
+            let mut ok = false;
+            if let Some(p) = default_key_path() {
+                if let Ok(k) = russh::keys::load_secret_key(&p, None) {
+                    let hash = session.best_supported_rsa_hash().await.ok().flatten().flatten();
+                    ok = session
+                        .authenticate_publickey(
+                            user.to_string(),
+                            russh::keys::PrivateKeyWithHashAlg::new(Arc::new(k), hash),
+                        )
+                        .await
+                        .map_err(|e| format!("SSH auth: {e}"))?
+                        .success();
+                }
+            }
+            ok
+        }
+    };
+    if !ok {
+        return Err("auth_failed".into());
+    }
+    Ok(session)
+}
+
+type Handler = DirectSshHandler;
 
 fn ws_base(server: &str) -> String {
     if let Some(rest) = server.strip_prefix("https://") {

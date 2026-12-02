@@ -31,6 +31,7 @@ mod peer_trust;
 mod quick_menu;
 mod reports_ui;
 mod rmm_views;
+mod service_proxy;
 mod ui;
 mod updater;
 mod viewer;
@@ -691,6 +692,24 @@ pub struct Client {
     pub dssh_user_in: Entity<InputState>,
     pub dssh_pw_in: Entity<InputState>,
     pub dssh_status: String,
+    pub dssh_services: Vec<crate::config::LocalServiceEntry>,
+    pub dssh_svc_scheme: String,
+    pub dssh_svc_name_in: Entity<InputState>,
+    pub dssh_svc_host_in: Entity<InputState>,
+    pub dssh_svc_port_in: Entity<InputState>,
+    pub dssh_svc_path_in: Entity<InputState>,
+    /// Proxy de servicios agendados por equipo y túneles activos.
+    pub active_tunnels: Vec<crate::service_proxy::ActiveServiceTunnel>,
+    pub service_popup: Option<crate::service_proxy::ServicePopupState>,
+    pub tunnel_ended_tx: tokio::sync::mpsc::UnboundedSender<Uuid>,
+    pub edit_services: Vec<agentdesk_protocol::DeviceServiceDto>,
+    pub edit_services_loading: bool,
+    pub edit_svc_scheme: String,
+    pub edit_svc_name_in: Entity<InputState>,
+    pub edit_svc_host_in: Entity<InputState>,
+    pub edit_svc_port_in: Entity<InputState>,
+    pub edit_svc_path_in: Entity<InputState>,
+    pub edit_svc_status: String,
     /// Propiedades de un servidor Linux: usuario/contraseña SSH y cómo abrir la terminal.
     pub edit_ssh_user_in: Entity<InputState>,
     pub edit_ssh_pw_in: Entity<InputState>,
@@ -810,6 +829,7 @@ impl Client {
         let (viewer_end_tx, viewer_end_rx) = mpsc::channel();
 
         let (dssh_tx, dssh_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tunnel_ended_tx, tunnel_ended_rx) = tokio::sync::mpsc::unbounded_channel();
         let mut client = Self {
             cfg,
             config_path,
@@ -1019,6 +1039,23 @@ impl Client {
             dssh_user_in: mk(window, cx, "Usuario (vacío: lo pide la terminal)", "", false),
             dssh_pw_in: mk(window, cx, "Contraseña (opcional, se guarda cifrada)", "", true),
             dssh_status: String::new(),
+            dssh_services: Vec::new(),
+            dssh_svc_scheme: "http".into(),
+            dssh_svc_name_in: mk(window, cx, "Nombre (ej. Frigate)", "", false),
+            dssh_svc_host_in: mk(window, cx, "127.0.0.1 o LAN", "127.0.0.1", false),
+            dssh_svc_port_in: mk(window, cx, "Puerto", "", false),
+            dssh_svc_path_in: mk(window, cx, "/", "/", false),
+            active_tunnels: Vec::new(),
+            service_popup: None,
+            tunnel_ended_tx,
+            edit_services: Vec::new(),
+            edit_services_loading: false,
+            edit_svc_scheme: "http".into(),
+            edit_svc_name_in: mk(window, cx, "Nombre (ej. Frigate)", "", false),
+            edit_svc_host_in: mk(window, cx, "127.0.0.1 o IP LAN", "127.0.0.1", false),
+            edit_svc_port_in: mk(window, cx, "Puerto", "", false),
+            edit_svc_path_in: mk(window, cx, "/", "/", false),
+            edit_svc_status: String::new(),
             edit_ssh_user_in: mk(window, cx, "Usuario SSH (ej. root)", "", false),
             edit_ssh_pw_in: mk(window, cx, "Contraseña SSH (opcional)", "", true),
             edit_ssh_mode: None,
@@ -1223,6 +1260,7 @@ impl Client {
             })
             .detach();
         client.drain_direct_ssh_saves(dssh_rx, cx);
+        client.drain_tunnel_ends(tunnel_ended_rx, cx);
 
         client
     }
@@ -2845,6 +2883,8 @@ impl Client {
     }
 
     pub fn logout(&mut self, cx: &mut Context<Self>) {
+        self.close_all_service_tunnels(cx);
+        self.service_popup = None;
         let base = self.base_url(cx);
         let tok = self.auth.as_ref().map(|a| a.token.clone());
         self.cfg.clear_saved_auth();
@@ -3393,7 +3433,19 @@ impl Client {
             })
             .detach();
         }
+        self.edit_svc_scheme = "http".into();
+        self.edit_svc_name_in = cx.new(|cx| InputState::new(window, cx).placeholder("Nombre (ej. Frigate)"));
+        self.edit_svc_host_in = cx.new(|cx| InputState::new(window, cx).placeholder("127.0.0.1 o IP LAN").default_value("127.0.0.1"));
+        self.edit_svc_port_in = cx.new(|cx| InputState::new(window, cx).placeholder("Puerto"));
+        self.edit_svc_path_in = cx.new(|cx| InputState::new(window, cx).placeholder("/").default_value("/"));
+        self.edit_svc_status.clear();
         self.editing_device = Some((device_id, existing.map(|a| a.id).or(agenda_id), label));
+        if let Some(did) = device_id {
+            self.load_edit_device_services(did, cx);
+        } else {
+            self.edit_services.clear();
+            self.edit_services_loading = false;
+        }
         cx.notify();
     }
 
@@ -5846,6 +5898,7 @@ impl Render for Client {
         let ssh_pop = self.render_ssh_popup(p, cx);
         let agent_pop = self.render_agent_install_popup(p, cx);
         let dssh_pop = self.render_direct_ssh_dialog(p, cx);
+        let svc_pop = self.render_service_popup(p, cx);
         let cal_editor_pop = self.render_cal_editor(p, cx);
         let csv_import_pop = self.render_agenda_import_dialog(p, cx);
         let reminders_pop = self.render_cal_reminders(p, cx);
@@ -5946,6 +5999,7 @@ impl Render for Client {
             .when_some(ssh_pop, |this, pop| this.child(pop))
             .when_some(agent_pop, |this, pop| this.child(pop))
             .when_some(dssh_pop, |this, pop| this.child(pop))
+            .when_some(svc_pop, |this, pop| this.child(pop))
             .when_some(cal_editor_pop, |this, pop| this.child(pop))
             .when_some(csv_import_pop, |this, pop| this.child(pop))
             .when_some(reminders_pop, |this, pop| this.child(pop))
@@ -5961,6 +6015,12 @@ impl Render for Client {
                     .child(format!("v{}", updater::CURRENT_VERSION)),
             )
             .when_some(update_pop, |this, pop| this.child(pop))
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.cleanup_tunnels_on_drop();
     }
 }
 
@@ -6148,7 +6208,11 @@ impl Client {
         let online = dev.as_ref().is_some_and(|d| d.status.to_lowercase().contains("online"));
         let cur_group = dev.as_ref().and_then(|d| d.group_id);
         let is_local = dev.as_ref().is_some_and(|d| self.is_local_device(d));
-        let n_items = 6 + usize::from(did_opt.is_some()) + usize::from(dev.is_some() && !online) + usize::from(is_local);
+        let n_items = 6
+            + usize::from(did_opt.is_some())
+            + usize::from(did_opt.is_some() && online)
+            + usize::from(dev.is_some() && !online)
+            + usize::from(is_local);
         let menu_h = HEAD + n_items as f32 * ROW + 28.;
         let left_px = x.min(vw - MENU_W - SUB_W - 12.).max(8.);
         let top_px = y.min(vh - menu_h - 8.).max(8.);
@@ -6434,6 +6498,14 @@ impl Client {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.dev_ctx_menu = None;
                                                 this.open_terminal_popup(did, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        item("ctx-services", IconName::Globe, "Servicios web / proxy", false, false)
+                                            .on_hover(cx.listener(move |this, h: &bool, _, cx| close_sub(this, h, cx)))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.dev_ctx_menu = None;
+                                                this.open_service_popup_for_device(did, window, cx);
                                             })),
                                     )
                                 })
@@ -7021,6 +7093,7 @@ impl Client {
                     })),
             );
         }
+        let services_section = did_opt.map(|did| self.render_edit_services_section(did, p, cx));
         let appearance = div()
             .flex()
             .flex_col()
@@ -7103,6 +7176,7 @@ impl Client {
                                 .child(data)
                                 .when_some(password, |d, pw| d.child(pw))
                                 .when_some(ssh_section, |d, x| d.child(x))
+                                .when_some(services_section, |d, x| d.child(x))
                                 .child(appearance)
                                 .child(folder),
                         )
@@ -8317,8 +8391,8 @@ impl Client {
         // Conexiones SSH directas de ejemplo (la demo usa su propio LOCALAPPDATA).
         if std::env::var("AGENTDESK_DEMO_PAGE").is_ok_and(|v| ["dssh", "dsshtree", "addhub", "drawer", "ai", "notifpop", "sshprops"].contains(&v.as_str())) {
             self.cfg.direct_ssh = vec![
-                crate::config::DirectSsh { id: Uuid::from_u128(901), name: "VPS producción".into(), host: "203.0.113.10".into(), port: 22, user: "root".into() },
-                crate::config::DirectSsh { id: Uuid::from_u128(902), name: "Router borde".into(), host: "10.1.1.1".into(), port: 2222, user: String::new() },
+                crate::config::DirectSsh { id: Uuid::from_u128(901), name: "VPS producción".into(), host: "203.0.113.10".into(), port: 22, user: "root".into(), services: Vec::new() },
+                crate::config::DirectSsh { id: Uuid::from_u128(902), name: "Router borde".into(), host: "10.1.1.1".into(), port: 2222, user: String::new(), services: Vec::new() },
             ];
         }
         match std::env::var("AGENTDESK_DEMO_PAGE").unwrap_or_default().as_str() {

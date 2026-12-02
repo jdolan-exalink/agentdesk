@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 agentdesk-identity.workspace = true
 agentdesk-protocol.workspace = true
+bincode.workspace = true
 chacha20poly1305.workspace = true
 futures-util.workspace = true
 rand.workspace = true

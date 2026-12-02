@@ -16,10 +16,12 @@ use anyhow::{bail, Context};
 use clap::{Parser, Subcommand};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
@@ -404,7 +406,13 @@ async fn run_tunnel(url: String, port: u16) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn handle(msg: ServerToAgentMessage, cfg: &AgentConfig, dir: &Path, tx: &mpsc::UnboundedSender<AgentToServerMessage>) {
+async fn handle(
+    msg: ServerToAgentMessage,
+    cfg: &AgentConfig,
+    dir: &Path,
+    tx: &mpsc::UnboundedSender<AgentToServerMessage>,
+    proxy_tunnels: &Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
+) {
     match msg {
         ServerToAgentMessage::RunTask { request_id, payload, signature, chain, params, timeout_secs } => {
             let (tx, dir) = (tx.clone(), dir.to_path_buf());
@@ -437,7 +445,11 @@ async fn handle(msg: ServerToAgentMessage, cfg: &AgentConfig, dir: &Path, tx: &m
                 reason: Some("Servidor Linux sin escritorio: usá el botón SSH".into()),
             });
         }
-        ServerToAgentMessage::TerminateSession { .. } => {}
+        ServerToAgentMessage::TerminateSession { session_id, .. } => {
+            if let Some(stop) = proxy_tunnels.lock().ok().and_then(|mut m| m.remove(&session_id)) {
+                let _ = stop.send(true);
+            }
+        }
         ServerToAgentMessage::RunDiagnostic { request_id, kind } => {
             let tx = tx.clone();
             tokio::spawn(async move {
@@ -499,6 +511,31 @@ async fn handle(msg: ServerToAgentMessage, cfg: &AgentConfig, dir: &Path, tx: &m
                 match run_tunnel(url, target_port).await {
                     Ok(()) => tracing::info!(%session_id, "túnel SSH cerrado"),
                     Err(e) => tracing::warn!(%session_id, error = %e, "túnel SSH con error"),
+                }
+            });
+        }
+        ServerToAgentMessage::OpenProxyTunnel {
+            session_id,
+            relay_path,
+            host_relay_token,
+            target_host,
+            target_port,
+        } => {
+            let url = format!("{}{}?role=host&token={}", ws_base(&cfg.server_url), relay_path, host_relay_token);
+            let (stop_tx, stop_rx) = watch::channel(false);
+            if let Ok(mut map) = proxy_tunnels.lock() {
+                map.insert(session_id, stop_tx);
+            }
+            let tunnels = proxy_tunnels.clone();
+            tokio::spawn(async move {
+                tracing::info!(%session_id, %target_host, target_port, "túnel proxy E2EE abierto");
+                if let Err(e) = agentdesk_transport::proxy::run_proxy_host(&url, target_host, target_port, stop_rx).await {
+                    tracing::warn!(%session_id, error = %e, "túnel proxy E2EE con error");
+                } else {
+                    tracing::info!(%session_id, "túnel proxy E2EE cerrado");
+                }
+                if let Ok(mut map) = tunnels.lock() {
+                    map.remove(&session_id);
                 }
             });
         }
@@ -733,6 +770,10 @@ async fn run(dir: &Path) -> anyhow::Result<()> {
                 let (mut ws_tx, mut ws_rx) = ws.split();
                 let (tx, mut rx) = mpsc::unbounded_channel::<AgentToServerMessage>();
                 let _ = tx.send(agentdesk_rmm::tasks::policy_report(Some(dir)));
+                let _ = tx.send(AgentToServerMessage::Capabilities {
+                    features: vec![agentdesk_protocol::CAP_SERVICE_PROXY.to_string()],
+                });
+                let proxy_tunnels: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>> = Arc::new(Mutex::new(HashMap::new()));
                 let writer = tokio::spawn(async move {
                     while let Some(m) = rx.recv().await {
                         let Ok(txt) = serde_json::to_string(&m) else { continue };
@@ -766,11 +807,16 @@ async fn run(dir: &Path) -> anyhow::Result<()> {
                     match msg {
                         Message::Text(txt) => {
                             if let Ok(m) = serde_json::from_str::<ServerToAgentMessage>(&txt) {
-                                handle(m, &cfg, dir, &tx).await;
+                                handle(m, &cfg, dir, &tx, &proxy_tunnels).await;
                             }
                         }
                         Message::Close(_) => break,
                         _ => {}
+                    }
+                }
+                if let Ok(mut map) = proxy_tunnels.lock() {
+                    for (_, stop) in map.drain() {
+                        let _ = stop.send(true);
                     }
                 }
                 heartbeat.abort();
