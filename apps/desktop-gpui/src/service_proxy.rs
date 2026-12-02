@@ -457,13 +457,52 @@ pub fn normalize_service_inputs(
     Ok((name, scheme, host, port, path))
 }
 
+#[derive(Clone)]
+struct TunnelSnapshot {
+    id: Uuid,
+    target_key: String,
+    remote_host: String,
+    remote_port: u16,
+    local_url: String,
+}
+
+static ACTIVE_TUNNEL_SNAPSHOT: std::sync::Mutex<Vec<TunnelSnapshot>> = std::sync::Mutex::new(Vec::new());
+
+/// Devuelve la lista actual de túneles activos para `target_key` desde una copia thread-safe
+/// (permite leerla desde ventanas hijas durante el render sin tomar préstamo de `Client`).
+pub fn active_tunnels_for_key(target_key: &str) -> Vec<(Uuid, String, u16, String)> {
+    ACTIVE_TUNNEL_SNAPSHOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|t| t.target_key == target_key)
+        .map(|t| (t.id, t.remote_host.clone(), t.remote_port, t.local_url.clone()))
+        .collect()
+}
+
 impl Client {
+    fn sync_tunnel_snapshot(&self) {
+        let snap: Vec<TunnelSnapshot> = self
+            .active_tunnels
+            .iter()
+            .map(|t| TunnelSnapshot {
+                id: t.id,
+                target_key: t.target_key.clone(),
+                remote_host: t.remote_host.clone(),
+                remote_port: t.remote_port,
+                local_url: t.local_url(),
+            })
+            .collect();
+        *ACTIVE_TUNNEL_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = snap;
+    }
+
     pub fn drain_tunnel_ends(&mut self, mut rx: mpsc::UnboundedReceiver<Uuid>, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             while let Some(tid) = rx.recv().await {
                 let ok = this
                     .update(cx, |this, cx| {
                         this.active_tunnels.retain(|t| t.id != tid);
+                        this.sync_tunnel_snapshot();
                         cx.notify();
                     })
                     .is_ok();
@@ -478,20 +517,13 @@ impl Client {
     pub fn close_service_tunnel(&mut self, id: Uuid, cx: &mut Context<Self>) {
         if let Some(pos) = self.active_tunnels.iter().position(|t| t.id == id) {
             let t = self.active_tunnels.remove(pos);
+            self.sync_tunnel_snapshot();
             let _ = t.stop_tx.send(true);
             if let Some(sid) = t.session_id {
                 terminate_remote_session(t.server_url, t.auth_token, sid);
             }
             cx.notify();
         }
-    }
-
-    pub fn active_tunnels_for_key(&self, target_key: &str) -> Vec<(Uuid, String, u16, String)> {
-        self.active_tunnels
-            .iter()
-            .filter(|t| t.target_key == target_key)
-            .map(|t| (t.id, t.remote_host.clone(), t.remote_port, t.local_url()))
-            .collect()
     }
 
     pub fn close_all_service_tunnels(&mut self, cx: &mut Context<Self>) {
@@ -501,6 +533,7 @@ impl Client {
                 terminate_remote_session(t.server_url, t.auth_token, sid);
             }
         }
+        self.sync_tunnel_snapshot();
         cx.notify();
     }
 
@@ -511,6 +544,7 @@ impl Client {
                 terminate_remote_session(t.server_url, t.auth_token, sid);
             }
         }
+        self.sync_tunnel_snapshot();
     }
 
     pub fn open_service_popup_for_device(
@@ -917,6 +951,7 @@ impl Client {
                         };
                         let url = tunnel.local_url();
                         this.active_tunnels.push(tunnel);
+                        this.sync_tunnel_snapshot();
                         let note = open_tunnel_target(&item.scheme, &url, cx);
                         let done_msg = note.unwrap_or_else(|| format!("Túnel activo en {url}"));
                         if let Some(pop) = &mut this.service_popup {
@@ -1129,6 +1164,7 @@ impl Client {
                         };
                         let url = tunnel.local_url();
                         this.active_tunnels.push(tunnel);
+                        this.sync_tunnel_snapshot();
                         let note = open_tunnel_target(&item.scheme, &url, cx);
                         let done_msg = note.unwrap_or_else(|| format!("Túnel activo en {url}"));
                         if let Some(pop) = &mut this.service_popup {
@@ -1922,5 +1958,41 @@ impl Client {
                         }),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn tunnel_snapshot_filters_by_target_key() {
+        let a = Uuid::from_u128(1);
+        let b = Uuid::from_u128(2);
+        {
+            let mut g = ACTIVE_TUNNEL_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner());
+            *g = vec![
+                TunnelSnapshot {
+                    id: a,
+                    target_key: "dev:alpha".into(),
+                    remote_host: "127.0.0.1".into(),
+                    remote_port: 5000,
+                    local_url: "http://127.0.0.1:41001/".into(),
+                },
+                TunnelSnapshot {
+                    id: b,
+                    target_key: "ssh:beta".into(),
+                    remote_host: "192.168.1.10".into(),
+                    remote_port: 8006,
+                    local_url: "https://127.0.0.1:41002/".into(),
+                },
+            ];
+        }
+        let dev = active_tunnels_for_key("dev:alpha");
+        assert_eq!(dev.len(), 1);
+        assert_eq!(dev[0].0, a);
+        assert_eq!(dev[0].2, 5000);
+        assert!(active_tunnels_for_key("dev:missing").is_empty());
+        ACTIVE_TUNNEL_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }

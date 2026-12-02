@@ -75,6 +75,7 @@ pub struct ViewerLaunch {
     pub label: String,
     /// Sistema operativo del equipo (de la lista de equipos), para el icono de la pestaña.
     pub os_name: String,
+    pub device_id: Option<Uuid>,
     pub target: Option<ReconnectTarget>,
     pub server_url: String,
     pub auth_token: Option<String>,
@@ -175,6 +176,7 @@ pub struct RemoteSession {
     allow_control: bool,
     server_url: String,
     auth_token: Option<String>,
+    device_id: Option<Uuid>,
     target: Option<ReconnectTarget>,
     client: Option<WeakEntity<crate::Client>>,
     dark: bool,
@@ -920,6 +922,7 @@ impl RemoteSession {
             allow_control: launch.allow_control,
             server_url: launch.server_url,
             auth_token: launch.auth_token,
+            device_id: launch.device_id,
             target: launch.target,
             client: launch.client,
             dark: launch.dark,
@@ -1008,30 +1011,24 @@ impl RemoteSession {
             rec_tap,
             ev_tx_ui,
         };
-        if s.resolved_device_id(cx).is_some() && s.auth_token.is_some() && s.client.is_some() {
+        if s.resolved_device_id().is_some() && s.auth_token.is_some() && s.client.is_some() {
             s.load_services(cx);
         }
         s
     }
 
-    fn resolved_device_id(&self, cx: &App) -> Option<(Uuid, String)> {
-        match self.target.as_ref()? {
-            ReconnectTarget::Managed { device_id, label, .. } => Some((*device_id, label.clone())),
-            ReconnectTarget::Direct { connection_id, hostname, .. } => {
-                let c = self.client.as_ref()?.upgrade()?;
-                let dev_id = c
-                    .read(cx)
-                    .devices
-                    .iter()
-                    .find(|d| d.public_code.eq_ignore_ascii_case(connection_id))
-                    .map(|d| d.id)?;
-                Some((dev_id, hostname.clone()))
-            }
-        }
+    fn resolved_device_id(&self) -> Option<(Uuid, String)> {
+        let did = self.device_id?;
+        let name = self
+            .target
+            .as_ref()
+            .map(|t| t.display_name().to_string())
+            .unwrap_or_else(|| self.label.to_string());
+        Some((did, name))
     }
 
     fn load_services(&mut self, cx: &mut Context<Self>) {
-        let Some((did, _)) = self.resolved_device_id(cx) else { return };
+        let Some((did, _)) = self.resolved_device_id() else { return };
         let Some(tok) = self.auth_token.clone().filter(|t| !t.is_empty()) else { return };
         if !self.server_url.starts_with("http") {
             return;
@@ -1061,8 +1058,8 @@ impl RemoteSession {
     }
 
     fn launch_proxy_service(&mut self, svc: crate::service_proxy::ServiceItem, cx: &mut Context<Self>) {
-        let Some((did, host)) = self.resolved_device_id(cx) else { return };
-        let Some(client) = self.client.as_ref().and_then(|w| w.upgrade()) else { return };
+        let Some((did, host)) = self.resolved_device_id() else { return };
+        let Some(client_weak) = self.client.clone() else { return };
         self.services_busy = true;
         self.services_needs_pw = false;
         self.services_status = format!("Abriendo {}…", svc.name);
@@ -1091,9 +1088,15 @@ impl RemoteSession {
                 cx.notify();
             });
         });
-        client.update(cx, |c, cx| {
-            c.quick_launch_device_service(did, host, item, None, on_done, cx);
-        });
+        cx.spawn(async move |_, cx| {
+            let _ = cx.update(|cx| {
+                let Some(client) = client_weak.upgrade() else { return };
+                client.update(cx, |c, cx| {
+                    c.quick_launch_device_service(did, host, item, None, on_done, cx);
+                });
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -3219,15 +3222,12 @@ impl RemoteSession {
                     );
             }
             "svc" => {
-                let resolved = self.resolved_device_id(cx);
+                let resolved = self.resolved_device_id();
                 let client_opt = self.client.clone();
-                let active_list = match (&resolved, &client_opt) {
-                    (Some((did, _)), Some(w)) => w
-                        .upgrade()
-                        .map(|c| c.read(cx).active_tunnels_for_key(&format!("dev:{did}")))
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
-                };
+                let active_list = resolved
+                    .as_ref()
+                    .map(|(did, _)| crate::service_proxy::active_tunnels_for_key(&format!("dev:{did}")))
+                    .unwrap_or_default();
                 let mut rows = div()
                     .id("tb-svc-list")
                     .max_h(px(260.))
@@ -3313,9 +3313,15 @@ impl RemoteSession {
                                         )
                                         .on_click(cx.listener(move |_, _, _, cx| {
                                             cx.stop_propagation();
-                                            if let Some(c) = client_stop.as_ref().and_then(|w| w.upgrade()) {
-                                                c.update(cx, |c, cx| c.close_service_tunnel(tid, cx));
-                                            }
+                                            let stop_w = client_stop.clone();
+                                            cx.spawn(async move |_, cx| {
+                                                let _ = cx.update(|cx| {
+                                                    if let Some(c) = stop_w.as_ref().and_then(|w| w.upgrade()) {
+                                                        c.update(cx, |c, cx| c.close_service_tunnel(tid, cx));
+                                                    }
+                                                });
+                                            })
+                                            .detach();
                                             cx.notify();
                                         })),
                                     )
@@ -3362,7 +3368,14 @@ impl RemoteSession {
                                 ghost_btn("tb-svc-pw", Some(IconName::KeyRound), "Ingresar contraseña en AgentDesk", p).on_click(
                                     cx.listener(move |this, _, _, cx| {
                                         this.ui.pop = None;
-                                        crate::service_proxy::focus_main_and_open_service_popup(&w, target.clone(), true, cx);
+                                        let cw = w.clone();
+                                        let tg = target.clone();
+                                        cx.spawn(async move |_, cx| {
+                                            let _ = cx.update(|cx| {
+                                                crate::service_proxy::focus_main_and_open_service_popup(&cw, tg, true, cx);
+                                            });
+                                        })
+                                        .detach();
                                         cx.notify();
                                     }),
                                 ),
@@ -3382,7 +3395,14 @@ impl RemoteSession {
                             ghost_btn("tb-svc-cfg", Some(IconName::Settings2), "Probar puerto / configurar…", p).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     this.ui.pop = None;
-                                    crate::service_proxy::focus_main_and_open_service_popup(&w, target.clone(), false, cx);
+                                    let cw = w.clone();
+                                    let tg = target.clone();
+                                    cx.spawn(async move |_, cx| {
+                                        let _ = cx.update(|cx| {
+                                            crate::service_proxy::focus_main_and_open_service_popup(&cw, tg, false, cx);
+                                        });
+                                    })
+                                    .detach();
                                     cx.notify();
                                 }),
                             ),
@@ -3761,11 +3781,10 @@ impl RemoteSession {
             )
             .child(vsep(p))
             .when_some(
-                self.resolved_device_id(cx)
-                    .zip(self.auth_token.as_ref().filter(|t| !t.is_empty()).cloned())
-                    .zip(self.client.as_ref().and_then(|w| w.upgrade())),
-                |bar, (((did, _), _tok), client)| {
-                    let active_cnt = client.read(cx).active_tunnels_for_key(&format!("dev:{did}")).len();
+                self.resolved_device_id()
+                    .filter(|_| self.client.is_some() && self.auth_token.as_ref().is_some_and(|t| !t.is_empty())),
+                |bar, (did, _)| {
+                    let active_cnt = crate::service_proxy::active_tunnels_for_key(&format!("dev:{did}")).len();
                     let svc_cnt = self.services.len();
                     let tip_txt = if active_cnt > 0 {
                         format!("Proxys configurados ({active_cnt} activos)")

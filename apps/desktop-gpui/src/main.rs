@@ -2550,12 +2550,22 @@ impl Client {
             None => None,
         }
         .unwrap_or_default();
+        let resolved_device_id = match &target {
+            Some(ReconnectTarget::Managed { device_id, .. }) => Some(*device_id),
+            Some(ReconnectTarget::Direct { connection_id, .. }) => self
+                .devices
+                .iter()
+                .find(|d| d.public_code.eq_ignore_ascii_case(connection_id))
+                .map(|d| d.id),
+            None => None,
+        };
         let launch = ViewerLaunch {
             session_id,
             ws_url,
             allow_control,
             label,
             os_name,
+            device_id: resolved_device_id,
             target,
             server_url: self.base_url(cx),
             auth_token: self.auth.as_ref().map(|a| a.token.clone()),
@@ -7914,6 +7924,7 @@ fn main() {
                 direct_addr: None,
                 persist_key: None,
                 client: None,
+                initial_services: Vec::new(),
             };
             session_tabs::open_session_window(true, None, "SSH demo".into(), cx, move |window, cx| {
                 vec![session_tabs::Tab::Ssh(cx.new(|cx| crate::ssh_term::SshTerm::new(launch, window, cx)))]
