@@ -180,6 +180,7 @@ impl Client {
             || self.ai_cfg_open
             || self.add_hub.is_some()
             || self.service_popup.is_some()
+            || self.force_update_popup.is_some()
         {
             self.add_hub = None;
             self.ai_cfg_open = false;
@@ -187,6 +188,7 @@ impl Client {
             self.plus_menu_open = false;
             self.account_menu_open = false;
             self.service_popup = None;
+            self.force_update_popup = None;
             cx.notify();
         } else {
             cx.propagate();

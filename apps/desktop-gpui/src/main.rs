@@ -749,6 +749,9 @@ pub struct Client {
     /// 0.3.3: equipo no administrado cuyos datos piden la contraseña.
     pub report_locked: Option<uuid::Uuid>,
     pub report_unlock_pw: Entity<InputState>,
+    /// Modal para pedir contraseña / comando manual al actualizar un equipo no administrado.
+    pub force_update_popup: Option<crate::reports_ui::ForceUpdatePopupState>,
+    pub force_update_pw_in: Entity<InputState>,
     /// Resultado de "Forzar actualización" en Informes (no es un error).
     pub update_notice: String,
     /// Última versión del cliente que publica el servidor (llega con cada informe).
@@ -1086,6 +1089,8 @@ impl Client {
             report_status: String::new(),
             report_locked: None,
             report_unlock_pw: mk(window, cx, "Contraseña del equipo", "", true),
+            force_update_popup: None,
+            force_update_pw_in: mk(window, cx, "Contraseña de acceso del equipo", "", true),
             update_notice: String::new(),
             latest_client_version: String::new(),
             sessions_restored: false,
@@ -2885,6 +2890,7 @@ impl Client {
     pub fn logout(&mut self, cx: &mut Context<Self>) {
         self.close_all_service_tunnels(cx);
         self.service_popup = None;
+        self.force_update_popup = None;
         let base = self.base_url(cx);
         let tok = self.auth.as_ref().map(|a| a.token.clone());
         self.cfg.clear_saved_auth();
@@ -5899,6 +5905,7 @@ impl Render for Client {
         let agent_pop = self.render_agent_install_popup(p, cx);
         let dssh_pop = self.render_direct_ssh_dialog(p, cx);
         let svc_pop = self.render_service_popup(p, cx);
+        let force_upd_pop = self.render_force_update_popup(p, cx);
         let cal_editor_pop = self.render_cal_editor(p, cx);
         let csv_import_pop = self.render_agenda_import_dialog(p, cx);
         let reminders_pop = self.render_cal_reminders(p, cx);
@@ -6000,6 +6007,7 @@ impl Render for Client {
             .when_some(agent_pop, |this, pop| this.child(pop))
             .when_some(dssh_pop, |this, pop| this.child(pop))
             .when_some(svc_pop, |this, pop| this.child(pop))
+            .when_some(force_upd_pop, |this, pop| this.child(pop))
             .when_some(cal_editor_pop, |this, pop| this.child(pop))
             .when_some(csv_import_pop, |this, pop| this.child(pop))
             .when_some(reminders_pop, |this, pop| this.child(pop))
