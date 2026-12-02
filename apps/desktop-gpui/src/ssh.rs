@@ -329,6 +329,7 @@ impl Client {
             on_password_ok: Some(on_ok),
             direct_addr: None,
             persist_key: None,
+            client: Some(cx.entity().downgrade()),
         };
         // El diálogo se cierra ya y la contraseña de la cuenta no queda en memoria del formulario.
         self.ssh_prompt = None;
@@ -431,6 +432,7 @@ impl Client {
             on_password_ok: Some(on_ok),
             direct_addr: None,
             persist_key,
+            client: Some(cx.entity().downgrade()),
         };
         if user.is_empty() {
             self.open_ssh_tab(launch, cx);
@@ -505,6 +507,7 @@ impl Client {
             on_password_ok: Some(on_ok),
             direct_addr: Some(addr),
             persist_key,
+            client: Some(cx.entity().downgrade()),
         };
         self.open_ssh_tab(launch, cx);
     }

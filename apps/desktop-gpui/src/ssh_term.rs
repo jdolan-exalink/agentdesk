@@ -59,6 +59,8 @@ pub struct SshLaunch {
     /// Sesión persistente (tmux en el servidor): con la misma clave se vuelve al mismo lugar
     /// después de un corte o de reiniciar el cliente. `None` = una nueva.
     pub persist_key: Option<String>,
+    /// Cliente principal (para leer proxys configurados y abrir/reutilizar túneles compartidos).
+    pub client: Option<WeakEntity<crate::Client>>,
 }
 
 /// Clave nueva para la sesión persistente de una pestaña.
@@ -201,6 +203,12 @@ pub struct SshTerm {
     login_buf: String,
     /// El usuario se escribió en la terminal (Esc vuelve a pedirlo).
     user_editable: bool,
+    services_open: bool,
+    services_loading: bool,
+    services: Vec<crate::service_proxy::ServiceItem>,
+    services_status: String,
+    services_needs_pw: bool,
+    services_busy: bool,
 }
 
 impl SshTerm {
@@ -239,6 +247,12 @@ impl SshTerm {
             login_step: LoginStep::Password,
             login_buf: String::new(),
             user_editable: false,
+            services_open: false,
+            services_loading: false,
+            services: Vec::new(),
+            services_status: String::new(),
+            services_needs_pw: false,
+            services_busy: false,
         };
         s.want_focus = true;
         if s.launch.user.trim().is_empty() {
@@ -259,7 +273,304 @@ impl SshTerm {
             // Si hay una llave SSH en el equipo, probar directo sin pedir contraseña.
             s.start(None, cx);
         }
+        if s.launch.client.is_some() {
+            s.load_services(cx);
+        }
         s
+    }
+
+    fn service_target_key(&self) -> String {
+        if self.launch.direct_addr.is_some() {
+            format!("ssh:{}", self.launch.device_id)
+        } else {
+            format!("dev:{}", self.launch.device_id)
+        }
+    }
+
+    fn service_popup_target(&self) -> crate::service_proxy::ServicePopupTarget {
+        if self.launch.direct_addr.is_some() {
+            crate::service_proxy::ServicePopupTarget::DirectSsh {
+                id: self.launch.device_id,
+                name: self.launch.hostname.clone(),
+            }
+        } else {
+            crate::service_proxy::ServicePopupTarget::Device {
+                device_id: self.launch.device_id,
+                hostname: self.launch.hostname.clone(),
+                online: true,
+            }
+        }
+    }
+
+    fn load_services(&mut self, cx: &mut Context<Self>) {
+        if self.launch.direct_addr.is_some() {
+            let list = self
+                .launch
+                .client
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .and_then(|c| {
+                    c.read(cx)
+                        .cfg
+                        .direct_ssh
+                        .iter()
+                        .find(|e| e.id == self.launch.device_id)
+                        .map(|e| e.services.iter().map(crate::service_proxy::ServiceItem::from).collect::<Vec<_>>())
+                })
+                .unwrap_or_default();
+            self.services = list;
+            self.services_loading = false;
+            cx.notify();
+            return;
+        }
+        if self.launch.auth_token.is_empty() || !self.launch.server_url.starts_with("http") {
+            return;
+        }
+        self.services_loading = true;
+        let base = self.launch.server_url.clone();
+        let tok = self.launch.auth_token.clone();
+        let did = self.launch.device_id;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::service_proxy::fetch_device_services_blocking(&base, &tok, did) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.services_loading = false;
+                match res {
+                    Ok(list) => {
+                        this.services = list;
+                    }
+                    Err(e) => {
+                        this.services_status = format!("No se pudieron cargar los servicios: {e}");
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn launch_proxy_service(&mut self, svc: crate::service_proxy::ServiceItem, cx: &mut Context<Self>) {
+        let Some(client) = self.launch.client.as_ref().and_then(|w| w.upgrade()) else { return };
+        self.services_busy = true;
+        self.services_needs_pw = false;
+        self.services_status = format!("Abriendo {}…", svc.name);
+        let item = crate::service_proxy::PendingLaunch {
+            service_id: svc.id,
+            name: svc.name.clone(),
+            scheme: svc.scheme.clone(),
+            remote_host: svc.remote_host.clone(),
+            remote_port: svc.remote_port,
+            path: svc.path.clone(),
+        };
+        let weak = cx.entity().downgrade();
+        let on_done: Box<dyn FnOnce(Result<String, (bool, String)>, &mut App)> = Box::new(move |res, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.services_busy = false;
+                match res {
+                    Ok(msg) => {
+                        this.services_needs_pw = false;
+                        this.services_status = msg;
+                    }
+                    Err((need_pw, msg)) => {
+                        this.services_needs_pw = need_pw;
+                        this.services_status = msg;
+                    }
+                }
+                cx.notify();
+            });
+        });
+        if self.launch.direct_addr.is_some() {
+            let ssh_id = self.launch.device_id;
+            let name = self.launch.hostname.clone();
+            let user = Some(self.launch.user.clone()).filter(|s| !s.trim().is_empty());
+            let pw = self.last_password.clone();
+            client.update(cx, |c, cx| {
+                c.quick_launch_direct_ssh_service(ssh_id, name, item, user, pw, on_done, cx);
+            });
+        } else {
+            let did = self.launch.device_id;
+            let host = self.launch.hostname.clone();
+            let dev_pw = self.launch.device_password.clone();
+            client.update(cx, |c, cx| {
+                c.quick_launch_device_service(did, host, item, dev_pw, on_done, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    fn render_services_dropdown(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.services_open {
+            return None;
+        }
+        let client_weak = self.launch.client.as_ref()?.clone();
+        let active_list = client_weak
+            .upgrade()
+            .map(|c| c.read(cx).active_tunnels_for_key(&self.service_target_key()))
+            .unwrap_or_default();
+        let target = self.service_popup_target();
+
+        let mut rows = div().id("ssh-proxies-list").max_h(px(260.)).overflow_y_scroll().flex().flex_col().gap(px(5.));
+        if self.services_loading && self.services.is_empty() {
+            rows = rows.child(div().text_xs().text_color(rgb(p.muted)).py(px(6.)).child("Cargando proxys…"));
+        } else if self.services.is_empty() {
+            rows = rows.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .py(px(6.))
+                    .child("Sin proxys configurados para este equipo."),
+            );
+        } else {
+            for (idx, svc) in self.services.clone().into_iter().enumerate() {
+                let active = active_list
+                    .iter()
+                    .find(|(_, rh, rp, _)| *rh == svc.remote_host && *rp == svc.remote_port)
+                    .cloned();
+                let addr = if svc.scheme == "tcp" {
+                    format!("tcp://{}:{}", svc.remote_host, svc.remote_port)
+                } else {
+                    format!("{}://{}:{}{}", svc.scheme, svc.remote_host, svc.remote_port, svc.path)
+                };
+                let sub = if let Some((_, _, _, ref url)) = active {
+                    format!("Activo · {url}")
+                } else {
+                    addr
+                };
+                let is_on = active.is_some();
+                let svc_click = svc.clone();
+                let client_stop = client_weak.clone();
+                rows = rows.child(
+                    div()
+                        .id(SharedString::from(format!("ssh-px-{idx}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(9.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(if is_on { p.success } else { p.border }))
+                        .bg(rgb(p.canvas))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(p.raised)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.launch_proxy_service(svc_click.clone(), cx);
+                        }))
+                        .child(if is_on {
+                            div().flex_none().size(px(8.)).rounded_full().bg(rgb(p.success)).into_any_element()
+                        } else {
+                            Icon::new(IconName::Globe).size(px(14.)).text_color(rgb(p.accent)).into_any_element()
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(div().text_xs().font_semibold().truncate().text_color(rgb(p.text)).child(svc.name))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .font_family(MONO)
+                                        .truncate()
+                                        .text_color(rgb(if is_on { p.success } else { p.muted }))
+                                        .child(sub),
+                                ),
+                        )
+                        .when_some(active, |d, (tid, _, _, _)| {
+                            d.child(
+                                icon_btn_sm(
+                                    SharedString::from(format!("ssh-px-stop-{idx}")),
+                                    IconName::X,
+                                    "Cortar túnel",
+                                    false,
+                                    p,
+                                )
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(c) = client_stop.upgrade() {
+                                        c.update(cx, |c, cx| c.close_service_tunnel(tid, cx));
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                        }),
+                );
+            }
+        }
+
+        let target_pw = target.clone();
+        let client_pw = client_weak.clone();
+        let client_cfg = client_weak;
+        let card = floating(p)
+            .id("ssh-proxies-pop")
+            .w(px(330.))
+            .p(px(10.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .text_color(rgb(p.text))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(Icon::new(IconName::Globe).size(px(14.)).text_color(rgb(p.accent)))
+                    .child(div().flex_1().text_xs().font_semibold().child("Proxys configurados"))
+                    .child(
+                        icon_btn_sm("ssh-proxies-ref", IconName::RefreshCw, "Actualizar lista", false, p).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.services_status.clear();
+                                this.load_services(cx);
+                            },
+                        )),
+                    )
+                    .child(
+                        icon_btn_sm("ssh-proxies-x", IconName::X, "Cerrar", false, p).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.services_open = false;
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .child(rows)
+            .when(!self.services_status.is_empty(), |d| {
+                d.child(div().text_xs().text_color(rgb(p.warning)).child(self.services_status.clone()))
+            })
+            .when(self.services_needs_pw, |d| {
+                d.child(
+                    ghost_btn("ssh-proxies-pw", Some(IconName::KeyRound), "Ingresar contraseña en AgentDesk", p).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.services_open = false;
+                            crate::service_proxy::focus_main_and_open_service_popup(&client_pw, target_pw.clone(), true, cx);
+                            cx.notify();
+                        }),
+                    ),
+                )
+            })
+            .child(div().h(px(1.)).bg(rgb(p.border)))
+            .child(
+                ghost_btn("ssh-proxies-cfg", Some(IconName::Settings2), "Probar puerto / configurar…", p).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        this.services_open = false;
+                        crate::service_proxy::focus_main_and_open_service_popup(&client_cfg, target.clone(), false, cx);
+                        cx.notify();
+                    }),
+                ),
+            );
+
+        Some(
+            div()
+                .absolute()
+                .top(px(42.))
+                .right(px(12.))
+                .child(card),
+        )
     }
 
     pub fn label(&self) -> String {
@@ -1063,6 +1374,16 @@ impl Render for SshTerm {
         }
         self.fit();
 
+        let active_proxy_count = self
+            .launch
+            .client
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .map(|c| c.read(cx).active_tunnels_for_key(&self.service_target_key()).len())
+            .unwrap_or(0);
+        let svc_total = self.services.len();
+        let has_client = self.launch.client.is_some();
+
         let header = div()
             .flex()
             .flex_none()
@@ -1083,6 +1404,67 @@ impl Render for SshTerm {
             .child(div().text_xs().text_color(rgb(0x8C95A8)).font_family(MONO).child(self.launch.public_code.clone()))
             .child(div().flex_1())
             .child(div().text_xs().text_color(rgb(0x8C95A8)).child("Seleccionar copia · clic derecho pega · Ctrl+Shift+C/V"))
+            .when(has_client, |d| {
+                let open = self.services_open;
+                let badge = if active_proxy_count > 0 && svc_total > 0 {
+                    Some(format!("{active_proxy_count}/{svc_total}"))
+                } else if active_proxy_count > 0 {
+                    Some(active_proxy_count.to_string())
+                } else if svc_total > 0 {
+                    Some(svc_total.to_string())
+                } else {
+                    None
+                };
+                d.child(
+                    div()
+                        .id("ssh-proxies")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .h(px(26.))
+                        .px(px(9.))
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(rgb(if open || active_proxy_count > 0 { p.accent } else { 0x1E2430 }))
+                        .bg(rgb(if open { 0x151A24 } else { 0x0F131B }))
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(rgb(0xE9ECF2))
+                        .hover(|s| s.bg(rgb(0x151A24)))
+                        .tooltip(tip("Proxys y servicios configurados para este equipo"))
+                        .child(
+                            Icon::new(IconName::Globe)
+                                .size(px(13.))
+                                .text_color(rgb(if active_proxy_count > 0 { p.success } else { p.accent })),
+                        )
+                        .child("Proxys")
+                        .when_some(badge, |d, b| {
+                            d.child(
+                                div()
+                                    .px(px(5.))
+                                    .rounded_full()
+                                    .bg(rgb(if active_proxy_count > 0 { p.success } else { 0x222838 }))
+                                    .text_color(rgb(if active_proxy_count > 0 { 0x0B0E14 } else { 0xDCDFE4 }))
+                                    .text_size(px(10.))
+                                    .font_family(MONO)
+                                    .child(b),
+                            )
+                        })
+                        .child(
+                            Icon::new(if open { IconName::ChevronUp } else { IconName::ChevronDown })
+                                .size(px(12.))
+                                .text_color(rgb(0x8C95A8)),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.services_open = !this.services_open;
+                            if this.services_open {
+                                this.services_status.clear();
+                                this.load_services(cx);
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
             .child(icon_btn_sm("ssh-copy", IconName::Copy, "Copiar selección", false, p).on_click(cx.listener(|this, _, _, cx| {
                 this.copy_selection(cx);
             })))
@@ -1358,6 +1740,7 @@ impl Render for SshTerm {
                 grid.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                        this.services_open = false;
                         window.focus(&this.focus, cx);
                         let (pt, side) = this.cell_at(ev.position);
                         let ty = if ev.click_count >= 3 {
@@ -1415,6 +1798,8 @@ impl Render for SshTerm {
             }
         };
 
+        let proxies_pop = self.render_services_dropdown(p, cx);
+
         div()
             .id("ssh-term")
             .track_focus(&self.focus)
@@ -1432,6 +1817,7 @@ impl Render for SshTerm {
             .bg(rgb(BG))
             .child(header)
             .child(body)
+            .when_some(proxies_pop, |d, pop| d.child(pop))
             .when_some(self.copilot.clone(), |d, c| d.child(c))
     }
 }
@@ -1463,6 +1849,7 @@ mod tests {
                 on_password_ok: None,
                 direct_addr: None,
                 persist_key: None,
+                client: None,
             };
             let (tx, rx) = mpsc::unbounded_channel();
             let (etx, mut erx) = mpsc::unbounded_channel();
@@ -1524,6 +1911,7 @@ mod tests {
             on_password_ok: None,
             direct_addr: None,
             persist_key: Some(key.into()),
+            client: None,
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let (etx, mut erx) = mpsc::unbounded_channel();
