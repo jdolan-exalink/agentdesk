@@ -182,22 +182,79 @@ pub(crate) fn manage_device(base: &str, tok: &str, did: Uuid, pw: &str) -> Resul
     post_device_password(format!("{base}/api/v1/devices/{did}/manage"), tok, pw).map(|_| ())
 }
 
-/// POST sin cuerpo con espera larga (la actualización de un servidor Linux tarda hasta 60 s).
-fn post_slow(url: String, tok: String) -> Result<Value, String> {
-    let r = reqwest::blocking::Client::builder()
+/// Estado del modal para pedir contraseña (o mostrar comando manual) al actualizar un equipo no administrado.
+#[derive(Debug, Clone)]
+pub struct ForceUpdatePopupState {
+    pub device_id: Uuid,
+    pub hostname: String,
+    pub kind: String,
+    pub os_name: String,
+    pub current_version: String,
+    pub target_version: String,
+    pub save_pw: bool,
+    pub also_manage: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub copied_cmd: bool,
+}
+
+enum ForceUpdateErr {
+    Locked,
+    InvalidPassword(String),
+    Other(String),
+}
+
+/// POST `/api/v1/devices/{did}/force-update` con espera larga y soporte opcional de
+/// `X-Device-Access` o `device_password`.
+fn post_force_update(
+    base: &str,
+    did: Uuid,
+    tok: &str,
+    access: Option<&str>,
+    pw: Option<&str>,
+) -> Result<(String, Option<String>), ForceUpdateErr> {
+    let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(90))
         .build()
-        .map_err(|e| e.to_string())?
-        .post(url)
-        .bearer_auth(tok)
-        .send()
-        .map_err(|e| e.to_string())?;
-    let ok = r.status().is_success();
-    let v: Value = r.json().map_err(|e| e.to_string())?;
-    if ok {
-        Ok(v)
+        .map_err(|e| ForceUpdateErr::Other(e.to_string()))?;
+    let mut rq = client
+        .post(format!("{base}/api/v1/devices/{did}/force-update"))
+        .bearer_auth(tok);
+    if let Some(a) = access {
+        rq = rq.header("X-Device-Access", a);
+    }
+    if let Some(p) = pw.map(str::trim).filter(|s| !s.is_empty()) {
+        rq = rq.json(&serde_json::json!({ "device_password": p }));
+    }
+    let r = rq.send().map_err(|e| ForceUpdateErr::Other(e.to_string()))?;
+    let st = r.status().as_u16();
+    let v: Value = r.json().unwrap_or(Value::Null);
+    if (200..300).contains(&st) {
+        let msg = v
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("actualizando")
+            .to_string();
+        let issued = v
+            .get("access_token")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        Ok((msg, issued))
     } else {
-        Err(v.get("error").and_then(Value::as_str).unwrap_or("error del servidor").to_string())
+        let err = v
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("error del servidor")
+            .to_string();
+        if st == 403 && err.starts_with(DEVICE_LOCKED) {
+            Err(ForceUpdateErr::Locked)
+        } else if st == 401 {
+            Err(ForceUpdateErr::InvalidPassword(err))
+        } else {
+            Err(ForceUpdateErr::Other(err))
+        }
     }
 }
 
@@ -436,14 +493,12 @@ impl Client {
         (v, old)
     }
 
-    /// Se puede actualizar a distancia desde la lista: en línea, atrasado y con la contraseña
-    /// guardada (la del equipo, o en un servidor Linux el usuario y la contraseña SSH de
-    /// Propiedades). Igual que conectarse, sin contraseña guardada no se ofrece.
+    /// Se puede actualizar a distancia desde la lista: cualquier equipo en línea con versión vieja.
+    /// Si no está administrado ni tiene contraseña guardada, al tocar Actualizar se pide o se muestra
+    /// el comando manual para correr en el cliente.
     pub fn can_remote_update(&self, d: &agentdesk_protocol::DeviceDto) -> bool {
         let online = d.status.to_lowercase().contains("online");
-        let saved = self.cfg.has_device_password(d.id)
-            || (d.kind == "server" && self.cfg.ssh_mode(d.id) == Some(crate::config::SshOpenMode::Direct));
-        online && saved && self.device_version(d).1
+        online && self.device_version(d).1
     }
 
     /// Versión del equipo con el botón de actualizar (lista y árbol de equipos).
@@ -473,9 +528,7 @@ impl Client {
                     .child(if v.is_empty() { "—".to_string() } else { v.clone() })
                     .when(old, |x| {
                         x.tooltip(tip(if can {
-                            format!("Tiene la {v}; hay {target}")
-                        } else if d.status.to_lowercase().contains("online") {
-                            format!("Tiene la {v}; hay {target}. Guardá la contraseña del equipo en Propiedades para actualizarlo desde acá.")
+                            format!("Tiene la {v}; hay {target}. Tocá el botón para actualizar ahora.")
                         } else {
                             format!("Tiene la {v}; hay {target}. Se puede actualizar cuando esté en línea.")
                         }))
@@ -499,6 +552,8 @@ impl Client {
     }
 
     /// Pide al servidor que actualice estos equipos ya, sin abrir sesión.
+    /// Si falta contraseña o el equipo no está administrado, abre el modal para pedirla o
+    /// mostrar el comando manual en el cliente.
     pub fn force_update_devices(&mut self, ids: Vec<Uuid>, cx: &mut Context<Self>) {
         let Some(auth) = &self.auth else { return };
         if ids.is_empty() {
@@ -508,27 +563,99 @@ impl Client {
         }
         let base = self.base_url(cx);
         let tok = auth.token.clone();
-        let n = ids.len();
-        self.update_notice = if n == 1 { "Pidiendo la actualización…".into() } else { format!("Pidiendo la actualización de {n} equipos…") };
+        let jobs: Vec<(Uuid, String, Option<String>, Option<String>)> = ids
+            .into_iter()
+            .map(|did| {
+                let host = self
+                    .devices
+                    .iter()
+                    .find(|d| d.id == did)
+                    .map(|d| d.hostname.clone())
+                    .unwrap_or_else(|| did.to_string());
+                (did, host, self.cfg.device_password(did), crate::term_auth::token(did))
+            })
+            .collect();
+        let n = jobs.len();
+        self.update_notice = if n == 1 {
+            "Pidiendo la actualización…".into()
+        } else {
+            format!("Pidiendo la actualización de {n} equipos…")
+        };
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let res = cx
+            let res: Vec<(Uuid, String, Result<String, ForceUpdateErr>)> = cx
                 .background_executor()
                 .spawn(async move {
-                    ids.into_iter()
-                        .map(|did| {
-                            post_slow(format!("{base}/api/v1/devices/{did}/force-update"), tok.clone())
-                                .map(|v| v.get("message").and_then(Value::as_str).unwrap_or("actualizando").to_string())
+                    jobs.into_iter()
+                        .map(|(did, host, saved_pw, access_tok)| {
+                            let r = match post_force_update(&base, did, &tok, access_tok.as_deref(), None) {
+                                Ok((msg, issued)) => {
+                                    if issued.is_some() {
+                                        crate::term_auth::remember(did, issued);
+                                    }
+                                    Ok(msg)
+                                }
+                                Err(ForceUpdateErr::Locked) => {
+                                    crate::term_auth::forget(did);
+                                    if let Some(pw) = saved_pw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                        match post_force_update(&base, did, &tok, None, Some(pw)) {
+                                            Ok((msg, issued)) => {
+                                                if issued.is_some() {
+                                                    crate::term_auth::remember(did, issued);
+                                                }
+                                                Ok(msg)
+                                            }
+                                            Err(ForceUpdateErr::InvalidPassword(_)) => Err(ForceUpdateErr::InvalidPassword(
+                                                "La contraseña guardada en Propiedades no funcionó. Ingresá la contraseña actual del equipo o ejecutá el comando manual.".into(),
+                                            )),
+                                            Err(e) => Err(e),
+                                        }
+                                    } else {
+                                        Err(ForceUpdateErr::Locked)
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            };
+                            (did, host, r)
                         })
-                        .collect::<Vec<_>>()
+                        .collect()
                 })
                 .await;
+            let mut should_refresh = false;
             this.update(cx, |this, cx| {
-                let lines: Vec<String> = res.into_iter().map(|r| r.unwrap_or_else(|e| e)).collect();
+                if res.len() == 1 {
+                    match &res[0].2 {
+                        Err(ForceUpdateErr::Locked) => {
+                            this.update_notice.clear();
+                            this.open_force_update_popup(res[0].0, None, cx);
+                            return;
+                        }
+                        Err(ForceUpdateErr::InvalidPassword(msg)) => {
+                            this.update_notice.clear();
+                            this.open_force_update_popup(res[0].0, Some(msg.clone()), cx);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                should_refresh = res.iter().any(|(_, _, r)| r.is_ok());
+                let lines: Vec<String> = res
+                    .into_iter()
+                    .map(|(_, host, r)| match r {
+                        Ok(m) => m,
+                        Err(ForceUpdateErr::Locked) => format!(
+                            "{host}: requiere contraseña (tocá Actualizar en ese equipo para ingresarla o actualizalo directo en el cliente)"
+                        ),
+                        Err(ForceUpdateErr::InvalidPassword(e)) | Err(ForceUpdateErr::Other(e)) => e,
+                    })
+                    .collect();
                 this.update_notice = lines.join("\n");
                 cx.notify();
             })
             .ok();
+            if !should_refresh {
+                return;
+            }
             // El equipo vuelve con la versión nueva en menos de un minuto: refrescar la lista.
             cx.background_executor().timer(Duration::from_secs(45)).await;
             this.update(cx, |this, cx| {
@@ -538,6 +665,308 @@ impl Client {
             .ok();
         })
         .detach();
+    }
+
+    pub fn open_force_update_popup(&mut self, did: Uuid, error: Option<String>, cx: &mut Context<Self>) {
+        let d = self.devices.iter().find(|x| x.id == did);
+        let hostname = d.map(|x| x.hostname.clone()).unwrap_or_else(|| did.to_string());
+        let kind = d.map(|x| x.kind.clone()).unwrap_or_default();
+        let os_name = d.map(|x| x.os_name.clone()).unwrap_or_default();
+        let current_version = d
+            .map(|x| x.agent_version.trim().trim_start_matches('v').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "—".into());
+        let target_version = self.target_client_version();
+        self.force_update_popup = Some(ForceUpdatePopupState {
+            device_id: did,
+            hostname,
+            kind,
+            os_name,
+            current_version,
+            target_version,
+            save_pw: true,
+            also_manage: false,
+            busy: false,
+            error,
+            copied_cmd: false,
+        });
+        cx.notify();
+    }
+
+    pub fn close_force_update_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.force_update_pw_in.update(cx, |st, cx| st.set_value("", window, cx));
+        self.force_update_popup = None;
+        cx.notify();
+    }
+
+    pub fn submit_force_update_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(auth) = &self.auth else { return };
+        let Some(pop) = &mut self.force_update_popup else { return };
+        if pop.busy {
+            return;
+        }
+        let pw = self.force_update_pw_in.read(cx).value().trim().to_string();
+        if pw.is_empty() {
+            pop.error = Some("Escribí la contraseña de acceso del equipo.".into());
+            cx.notify();
+            return;
+        }
+        let did = pop.device_id;
+        let save_pw = pop.save_pw;
+        let also_manage = pop.also_manage;
+        pop.busy = true;
+        pop.error = None;
+        let base = self.base_url(cx);
+        let tok = auth.token.clone();
+        self.force_update_pw_in.update(cx, |st, cx| st.set_value("", window, cx));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let pw_bg = pw.clone();
+            let res: Result<(String, Option<String>), String> = cx
+                .background_executor()
+                .spawn(async move {
+                    if also_manage {
+                        manage_device(&base, &tok, did, &pw_bg)?;
+                    }
+                    post_force_update(&base, did, &tok, None, Some(&pw_bg)).map_err(|e| match e {
+                        ForceUpdateErr::Locked => "El equipo sigue bloqueado; verificá la contraseña.".into(),
+                        ForceUpdateErr::InvalidPassword(m) | ForceUpdateErr::Other(m) => m,
+                    })
+                })
+                .await;
+            let mut ok_started = false;
+            this.update(cx, |this, cx| match res {
+                Ok((msg, issued)) => {
+                    ok_started = true;
+                    if issued.is_some() {
+                        crate::term_auth::remember(did, issued);
+                    }
+                    if save_pw {
+                        this.cfg.set_device_password(did, Some(&pw));
+                        let _ = this.cfg.save(&this.config_path);
+                    }
+                    this.force_update_popup = None;
+                    this.update_notice = msg;
+                    if also_manage {
+                        this.load_devices(cx);
+                    }
+                    cx.notify();
+                }
+                Err(e) => {
+                    if let Some(pop) = &mut this.force_update_popup {
+                        if pop.device_id == did {
+                            pop.busy = false;
+                            pop.error = Some(e);
+                        }
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+            if !ok_started {
+                return;
+            }
+            cx.background_executor().timer(Duration::from_secs(45)).await;
+            this.update(cx, |this, cx| {
+                this.load_devices(cx);
+                this.load_device_report(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn render_force_update_popup(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let pop = self.force_update_popup.as_ref()?.clone();
+        let can_manage = self.is_admin()
+            || self.auth.as_ref().is_some_and(|a| matches!(a.user.role.as_str(), "supervisor" | "technician"));
+        let busy = pop.busy;
+        let is_server = pop.kind == "server";
+        let manual_cmd = "sudo agentdesk-agent update";
+
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(34.))
+                    .rounded(px(9.))
+                    .bg(rgb(p.active))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(p.accent))
+                    .child(Icon::new(IconName::ArrowDownToLine).size(px(18.))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(div().text_base().font_semibold().truncate().child(format!("Actualizar · {}", pop.hostname)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(format!("v{} → v{} · {}", pop.current_version, pop.target_version, pop.os_name)),
+                    ),
+            )
+            .child(
+                icon_btn_sm("fupd-close", IconName::X, "Cerrar", false, p).on_click(cx.listener(|this, _, window, cx| {
+                    this.close_force_update_popup(window, cx);
+                })),
+            );
+
+        let manual_section = if is_server {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(div().text_xs().font_semibold().text_color(rgb(p.muted)).child("O actualizalo directo en el equipo"))
+                .child(div().text_xs().text_color(rgb(p.muted)).child("Si ya estás por SSH o consola en el servidor, ejecutá:"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.canvas))
+                        .child(div().flex_1().min_w_0().font_family(MONO).text_xs().text_color(rgb(p.text)).child(manual_cmd))
+                        .child(
+                            icon_btn_sm(
+                                "fupd-copy-cmd",
+                                if pop.copied_cmd { IconName::Check } else { IconName::Copy },
+                                if pop.copied_cmd { "Copiado" } else { "Copiar comando" },
+                                pop.copied_cmd,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(manual_cmd.to_string()));
+                                if let Some(pop) = &mut this.force_update_popup {
+                                    pop.copied_cmd = true;
+                                }
+                                cx.notify();
+                            })),
+                        ),
+                )
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(div().text_xs().font_semibold().text_color(rgb(p.muted)).child("O actualizalo directo en el equipo"))
+                .child(div().text_xs().text_color(rgb(p.muted)).child(format!(
+                    "Si no tenés la contraseña a mano, abrí AgentDesk en el equipo cliente y aceptá la actualización a la v{} desde la ventana principal.",
+                    pop.target_version
+                )))
+        };
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgba(0x0000_0088))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        this.close_force_update_popup(window, cx);
+                    }),
+                )
+                .child(
+                    floating(p)
+                        .id("force-update-popup-modal")
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .w(px(470.))
+                        .max_h(relative(0.88))
+                        .p(px(20.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                            if ev.keystroke.key == "enter" {
+                                this.submit_force_update_popup(window, cx);
+                            }
+                        }))
+                        .child(header)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .child("Este equipo no está administrado. Ingresá su contraseña de acceso para iniciar la actualización remota:"),
+                        )
+                        .child(Input::new(&self.force_update_pw_in).mask_toggle().prefix(Icon::new(IconName::Lock).size(px(15.))))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    check_row("fupd-save-pw", "Guardar contraseña cifrada en esta PC", pop.save_pw, p).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(pop) = &mut this.force_update_popup {
+                                                pop.save_pw = !pop.save_pw;
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .when(can_manage, |d| {
+                                    d.child(
+                                        check_row(
+                                            "fupd-manage",
+                                            "Marcar como administrado (próximas actualizaciones sin contraseña)",
+                                            pop.also_manage,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(pop) = &mut this.force_update_popup {
+                                                pop.also_manage = !pop.also_manage;
+                                            }
+                                            cx.notify();
+                                        })),
+                                    )
+                                }),
+                        )
+                        .when_some(pop.error, |d, err| {
+                            d.child(div().text_xs().text_color(rgb(p.danger)).child(err))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    ghost_btn("fupd-cancel", None, "Cancelar", p).on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_force_update_popup(window, cx);
+                                    })),
+                                )
+                                .child(
+                                    primary_btn(
+                                        "fupd-submit",
+                                        Some(IconName::ArrowDownToLine),
+                                        if busy { "Actualizando…" } else { "Actualizar ahora" },
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_force_update_popup(window, cx);
+                                    })),
+                                ),
+                        )
+                        .child(div().h(px(1.)).bg(rgb(p.border)))
+                        .child(manual_section),
+                ),
+        )
     }
 
     pub fn select_report_device(&mut self, did: Option<Uuid>, cx: &mut Context<Self>) {

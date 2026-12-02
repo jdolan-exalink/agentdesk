@@ -4,6 +4,10 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.3.5 — 2026-12-02
+- Actualización remota sin trabas en equipos no administrados: el botón Actualizar aparece siempre para equipos en línea desactualizados; si tenés la contraseña guardada en Propiedades la usa sola, y si no, abre un modal para pedirla al momento (con opción de guardarla o marcar el equipo como administrado).
+- En el mismo modal muestra el comando manual (`sudo agentdesk-agent update` con botón Copiar para servidores Linux, o la indicación para clientes de escritorio) por si preferís actualizarlo directo en el equipo.
+
 ## 0.3.4 — 2026-12-02
 - Proxy de servicios agendados por equipo (Windows, Linux, macOS y SSH directo): guardá puertos locales o de la LAN del cliente (Frigate :5000, Portainer :9443, Proxmox :8006, cámaras, paneles internos) en Propiedades y abrilos en 1 clic.
 - Popup web limpio en modo aplicación (Edge/Chrome/Brave) conectado por túnel TCP multiplexado y cifrado de punta a punta, o prueba rápida de un puerto sin agendar.
