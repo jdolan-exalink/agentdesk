@@ -4,6 +4,9 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.3.6 — 2026-12-02
+- Desplegable **Proxys** dentro de la ventana de conexión (tanto en la barra superior de la terminal SSH como en la barra flotante de Escritorio Remoto): consultá los servicios configurados para ese equipo y abrí o cortá cada túnel en 1 clic sin salir de la sesión.
+
 ## 0.3.5 — 2026-12-02
 - Actualización remota sin trabas en equipos no administrados: el botón Actualizar aparece siempre para equipos en línea desactualizados; si tenés la contraseña guardada en Propiedades la usa sola, y si no, abre un modal para pedirla al momento (con opción de guardarla o marcar el equipo como administrado).
 - En el mismo modal muestra el comando manual (`sudo agentdesk-agent update` con botón Copiar para servidores Linux, o la indicación para clientes de escritorio) por si preferís actualizarlo directo en el equipo.

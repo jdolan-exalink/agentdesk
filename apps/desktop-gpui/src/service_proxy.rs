@@ -318,6 +318,105 @@ fn open_tunnel_target(scheme: &str, url: &str, cx: &mut App) -> Option<String> {
     }
 }
 
+pub fn fetch_device_services_blocking(base: &str, tok: &str, device_id: Uuid) -> Result<Vec<ServiceItem>, String> {
+    let r = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?
+        .get(format!("{base}/api/v1/devices/{device_id}/services"))
+        .bearer_auth(tok)
+        .send()
+        .map_err(|e| e.to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("HTTP {}", r.status()));
+    }
+    let list = r.json::<Vec<DeviceServiceDto>>().map_err(|e| e.to_string())?;
+    Ok(list.into_iter().map(ServiceItem::from).collect())
+}
+
+/// Activa la ventana principal de AgentDesk y abre el popup de servicios en el destino indicado.
+/// Es una función libre (no `&mut Client`) para evitar doble préstamo en callbacks de GPUI.
+pub fn focus_main_and_open_service_popup(
+    weak: &WeakEntity<crate::Client>,
+    target: ServicePopupTarget,
+    force_pw_prompt: bool,
+    cx: &mut App,
+) {
+    let Some(client) = weak.upgrade() else { return };
+    let (main_win, main_hwnd) = {
+        let c = client.read(cx);
+        (c.main_window, c.main_hwnd)
+    };
+    #[cfg(windows)]
+    if let Some(hwnd) = main_hwnd {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
+        unsafe {
+            let _ = ShowWindow(HWND(hwnd as *mut _), SW_SHOW);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = main_hwnd;
+
+    cx.activate(true);
+    if let Some(win) = main_win {
+        let client_c = client.clone();
+        let target_c = target.clone();
+        let res = win.update(cx, |_, window, cx| {
+            window.activate_window();
+            let _ = client_c.update(cx, |this, cx| match &target_c {
+                ServicePopupTarget::Device { device_id, .. } => {
+                    this.open_service_popup_for_device(*device_id, window, cx);
+                    if force_pw_prompt {
+                        if let Some(pop) = &mut this.service_popup {
+                            pop.needs_device_pw = true;
+                        }
+                        cx.notify();
+                    }
+                }
+                ServicePopupTarget::DirectSsh { id, .. } => {
+                    this.open_service_popup_for_direct_ssh(*id, window, cx);
+                    if force_pw_prompt {
+                        if let Some(pop) = &mut this.service_popup {
+                            pop.needs_ssh_auth = true;
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        if res.is_ok() {
+            return;
+        }
+    }
+    // Fallback si aún no hay ventana principal disponible en ese instante.
+    if let Some(w) = cx.windows().into_iter().find_map(|w| w.downcast::<crate::Client>()) {
+        let _ = w.update(cx, |this, window, cx| {
+            window.activate_window();
+            match &target {
+                ServicePopupTarget::Device { device_id, .. } => {
+                    this.open_service_popup_for_device(*device_id, window, cx);
+                    if force_pw_prompt {
+                        if let Some(pop) = &mut this.service_popup {
+                            pop.needs_device_pw = true;
+                        }
+                        cx.notify();
+                    }
+                }
+                ServicePopupTarget::DirectSsh { id, .. } => {
+                    this.open_service_popup_for_direct_ssh(*id, window, cx);
+                    if force_pw_prompt {
+                        if let Some(pop) = &mut this.service_popup {
+                            pop.needs_ssh_auth = true;
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+        });
+    }
+}
+
 pub fn normalize_service_inputs(
     name: &str,
     scheme: &str,
@@ -385,6 +484,14 @@ impl Client {
             }
             cx.notify();
         }
+    }
+
+    pub fn active_tunnels_for_key(&self, target_key: &str) -> Vec<(Uuid, String, u16, String)> {
+        self.active_tunnels
+            .iter()
+            .filter(|t| t.target_key == target_key)
+            .map(|t| (t.id, t.remote_host.clone(), t.remote_port, t.local_url()))
+            .collect()
     }
 
     pub fn close_all_service_tunnels(&mut self, cx: &mut Context<Self>) {
@@ -471,20 +578,7 @@ impl Client {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move {
-                    let r = reqwest::blocking::Client::builder()
-                        .timeout(Duration::from_secs(12))
-                        .build()
-                        .map_err(|e| e.to_string())?
-                        .get(format!("{base}/api/v1/devices/{device_id}/services"))
-                        .bearer_auth(tok)
-                        .send()
-                        .map_err(|e| e.to_string())?;
-                    if !r.status().is_success() {
-                        return Err(format!("HTTP {}", r.status()));
-                    }
-                    r.json::<Vec<DeviceServiceDto>>().map_err(|e| e.to_string())
-                })
+                .spawn(async move { fetch_device_services_blocking(&base, &tok, device_id) })
                 .await;
             this.update(cx, |this, cx| {
                 if let Some(pop) = &mut this.service_popup {
@@ -492,7 +586,7 @@ impl Client {
                         pop.loading = false;
                         match res {
                             Ok(list) => {
-                                pop.services = list.into_iter().map(ServiceItem::from).collect();
+                                pop.services = list;
                                 if pop.services.is_empty() {
                                     pop.show_adhoc = true;
                                 }
@@ -558,25 +652,29 @@ impl Client {
         cx.notify();
     }
 
+    fn try_reopen_existing_tunnel(
+        &self,
+        target_key: &str,
+        remote_host: &str,
+        remote_port: u16,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let existing = self.active_tunnels.iter().find(|t| {
+            t.target_key == target_key && t.remote_host == remote_host && t.remote_port == remote_port
+        })?;
+        let url = existing.local_url();
+        let note = open_tunnel_target(&existing.scheme, &url, cx);
+        Some(note.unwrap_or_else(|| format!("Abierto en {url}")))
+    }
+
     fn launch_service_item(&mut self, item: PendingLaunch, cx: &mut Context<Self>) {
         let Some(target) = self.service_popup.as_ref().map(|p| p.target.clone()) else { return };
         let target_key = target.key();
 
         // Si ya hay un túnel vivo para este mismo destino, simplemente reabrimos su popup.
-        if let Some(existing) = self
-            .active_tunnels
-            .iter()
-            .find(|t| {
-                t.target_key == target_key
-                    && t.remote_host == item.remote_host
-                    && t.remote_port == item.remote_port
-            })
-            .cloned()
-        {
-            let url = existing.local_url();
-            let note = open_tunnel_target(&existing.scheme, &url, cx);
+        if let Some(msg) = self.try_reopen_existing_tunnel(&target_key, &item.remote_host, item.remote_port, cx) {
             if let Some(pop) = &mut self.service_popup {
-                pop.status = note.unwrap_or_else(|| format!("Abierto en {url}"));
+                pop.status = msg;
             }
             cx.notify();
             return;
@@ -591,29 +689,123 @@ impl Client {
                     cx.notify();
                     return;
                 }
-                self.launch_device_service_tunnel(device_id, hostname, item, cx);
+                let typed_pw = self
+                    .service_popup
+                    .as_ref()
+                    .map(|p| p.pw_in.read(cx).value().trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let save_pw = self.service_popup.as_ref().is_some_and(|p| p.save_pw);
+                let device_password = typed_pw.clone().or_else(|| self.cfg.device_password(device_id));
+                self.start_device_service_tunnel(
+                    device_id,
+                    hostname,
+                    item,
+                    device_password,
+                    save_pw,
+                    typed_pw,
+                    None,
+                    cx,
+                );
             }
             ServicePopupTarget::DirectSsh { id, name } => {
-                self.launch_direct_ssh_service_tunnel(id, name, item, cx);
+                let typed_user = self
+                    .service_popup
+                    .as_ref()
+                    .map(|p| p.ssh_user_in.read(cx).value().trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let typed_pw = self
+                    .service_popup
+                    .as_ref()
+                    .map(|p| p.ssh_pw_in.read(cx).value().to_string())
+                    .filter(|s| !s.is_empty());
+                let save_pw = self.service_popup.as_ref().is_some_and(|p| p.save_pw);
+                self.start_direct_ssh_service_tunnel(id, name, item, typed_user, typed_pw, save_pw, None, cx);
             }
         }
     }
 
-    fn launch_device_service_tunnel(
+    pub fn quick_launch_device_service(
         &mut self,
         device_id: Uuid,
         hostname: String,
         item: PendingLaunch,
+        override_device_pw: Option<String>,
+        on_done: Box<dyn FnOnce(Result<String, (bool, String)>, &mut App)>,
         cx: &mut Context<Self>,
     ) {
-        let Some(tok) = self.auth.as_ref().map(|a| a.token.clone()) else { return };
-        let typed_pw = self
-            .service_popup
-            .as_ref()
-            .map(|p| p.pw_in.read(cx).value().trim().to_string())
-            .filter(|s| !s.is_empty());
-        let save_pw = self.service_popup.as_ref().is_some_and(|p| p.save_pw);
-        let device_password = typed_pw.clone().or_else(|| self.cfg.device_password(device_id));
+        let key = format!("dev:{device_id}");
+        if let Some(msg) = self.try_reopen_existing_tunnel(&key, &item.remote_host, item.remote_port, cx) {
+            cx.spawn(async move |_, cx| {
+                let _ = cx.update(|cx| on_done(Ok(msg), cx));
+            })
+            .detach();
+            return;
+        }
+        let device_password = override_device_pw
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.cfg.device_password(device_id));
+        self.start_device_service_tunnel(
+            device_id,
+            hostname,
+            item,
+            device_password,
+            false,
+            None,
+            Some(on_done),
+            cx,
+        );
+    }
+
+    pub fn quick_launch_direct_ssh_service(
+        &mut self,
+        ssh_id: Uuid,
+        name: String,
+        item: PendingLaunch,
+        override_user: Option<String>,
+        override_pw: Option<String>,
+        on_done: Box<dyn FnOnce(Result<String, (bool, String)>, &mut App)>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!("ssh:{ssh_id}");
+        if let Some(msg) = self.try_reopen_existing_tunnel(&key, &item.remote_host, item.remote_port, cx) {
+            cx.spawn(async move |_, cx| {
+                let _ = cx.update(|cx| on_done(Ok(msg), cx));
+            })
+            .detach();
+            return;
+        }
+        self.start_direct_ssh_service_tunnel(
+            ssh_id,
+            name,
+            item,
+            override_user.filter(|s| !s.trim().is_empty()),
+            override_pw.filter(|s| !s.is_empty()),
+            false,
+            Some(on_done),
+            cx,
+        );
+    }
+
+    fn start_device_service_tunnel(
+        &mut self,
+        device_id: Uuid,
+        hostname: String,
+        item: PendingLaunch,
+        device_password: Option<String>,
+        save_pw: bool,
+        typed_pw: Option<String>,
+        on_done: Option<Box<dyn FnOnce(Result<String, (bool, String)>, &mut App)>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tok) = self.auth.as_ref().map(|a| a.token.clone()) else {
+            if let Some(cb) = on_done {
+                cx.spawn(async move |_, cx| {
+                    let _ = cx.update(|cx| cb(Err((false, "Iniciá sesión en AgentDesk para abrir túneles.".into())), cx));
+                })
+                .detach();
+            }
+            return;
+        };
 
         if let Some(pop) = &mut self.service_popup {
             pop.busy = true;
@@ -697,6 +889,7 @@ impl Client {
                 })
                 .await;
 
+            let mut cb_outcome: Option<Result<String, (bool, String)>> = None;
             this.update(cx, |this, cx| {
                 match res {
                     Ok((resp, local_port, tunnel_id, stop_tx)) => {
@@ -725,12 +918,14 @@ impl Client {
                         let url = tunnel.local_url();
                         this.active_tunnels.push(tunnel);
                         let note = open_tunnel_target(&item.scheme, &url, cx);
+                        let done_msg = note.unwrap_or_else(|| format!("Túnel activo en {url}"));
                         if let Some(pop) = &mut this.service_popup {
                             pop.busy = false;
                             pop.needs_device_pw = false;
                             pop.pending_launch = None;
-                            pop.status = note.unwrap_or_else(|| format!("Túnel activo en {url}"));
+                            pop.status = done_msg.clone();
                         }
+                        cb_outcome = Some(Ok(done_msg));
                         this.load_sessions(cx);
                     }
                     Err((need_pw, msg)) => {
@@ -739,46 +934,58 @@ impl Client {
                             if need_pw {
                                 pop.needs_device_pw = true;
                             }
-                            pop.status = msg;
+                            pop.status = msg.clone();
                         }
+                        cb_outcome = Some(Err((need_pw, msg)));
                     }
                 }
                 cx.notify();
             })
             .ok();
+            if let (Some(cb), Some(outcome)) = (on_done, cb_outcome) {
+                let _ = cx.update(|cx| cb(outcome, cx));
+            }
         })
         .detach();
     }
 
-    fn launch_direct_ssh_service_tunnel(
+    fn start_direct_ssh_service_tunnel(
         &mut self,
         ssh_id: Uuid,
         name: String,
         item: PendingLaunch,
+        override_user: Option<String>,
+        override_pw: Option<String>,
+        save_pw: bool,
+        on_done: Option<Box<dyn FnOnce(Result<String, (bool, String)>, &mut App)>>,
         cx: &mut Context<Self>,
     ) {
-        let Some(entry) = self.cfg.direct_ssh.iter().find(|e| e.id == ssh_id).cloned() else { return };
-        let typed_user = self
-            .service_popup
-            .as_ref()
-            .map(|p| p.ssh_user_in.read(cx).value().trim().to_string())
-            .filter(|s| !s.is_empty());
-        let user = typed_user.clone().unwrap_or_else(|| entry.user.clone());
+        let Some(entry) = self.cfg.direct_ssh.iter().find(|e| e.id == ssh_id).cloned() else {
+            if let Some(cb) = on_done {
+                cx.spawn(async move |_, cx| {
+                    let _ = cx.update(|cx| cb(Err((false, "Entrada SSH no encontrada.".into())), cx));
+                })
+                .detach();
+            }
+            return;
+        };
+        let user = override_user.unwrap_or_else(|| entry.user.clone());
         if !valid_ssh_user(&user) {
+            let msg = "Indicá el usuario SSH para abrir el túnel.".to_string();
             if let Some(pop) = &mut self.service_popup {
                 pop.needs_ssh_auth = true;
-                pop.status = "Indicá el usuario SSH para abrir el túnel.".into();
+                pop.status = msg.clone();
             }
             cx.notify();
+            if let Some(cb) = on_done {
+                cx.spawn(async move |_, cx| {
+                    let _ = cx.update(|cx| cb(Err((true, msg)), cx));
+                })
+                .detach();
+            }
             return;
         }
-        let typed_pw = self
-            .service_popup
-            .as_ref()
-            .map(|p| p.ssh_pw_in.read(cx).value().to_string())
-            .filter(|s| !s.is_empty());
-        let save_pw = self.service_popup.as_ref().is_some_and(|p| p.save_pw);
-        let password = typed_pw.clone().or_else(|| self.cfg.secret(&entry.secret_key()));
+        let password = override_pw.clone().or_else(|| self.cfg.secret(&entry.secret_key()));
 
         let addr = if entry.host.contains(':') && !entry.host.starts_with('[') {
             format!("[{}]:{}", entry.host, entry.port)
@@ -889,11 +1096,12 @@ impl Client {
                 })
                 .await;
 
+            let mut cb_outcome: Option<Result<String, (bool, String)>> = None;
             this.update(cx, |this, cx| {
                 match res {
                     Ok((local_port, tunnel_id, stop_tx)) => {
                         if save_pw {
-                            if let Some(pw) = typed_pw {
+                            if let Some(pw) = override_pw {
                                 if let Some(e) = this.cfg.direct_ssh.iter_mut().find(|e| e.id == ssh_id) {
                                     if e.user.is_empty() {
                                         e.user = user.clone();
@@ -922,12 +1130,14 @@ impl Client {
                         let url = tunnel.local_url();
                         this.active_tunnels.push(tunnel);
                         let note = open_tunnel_target(&item.scheme, &url, cx);
+                        let done_msg = note.unwrap_or_else(|| format!("Túnel activo en {url}"));
                         if let Some(pop) = &mut this.service_popup {
                             pop.busy = false;
                             pop.needs_ssh_auth = false;
                             pop.pending_launch = None;
-                            pop.status = note.unwrap_or_else(|| format!("Túnel activo en {url}"));
+                            pop.status = done_msg.clone();
                         }
+                        cb_outcome = Some(Ok(done_msg));
                     }
                     Err((need_auth, msg)) => {
                         if let Some(pop) = &mut this.service_popup {
@@ -935,13 +1145,17 @@ impl Client {
                             if need_auth {
                                 pop.needs_ssh_auth = true;
                             }
-                            pop.status = msg;
+                            pop.status = msg.clone();
                         }
+                        cb_outcome = Some(Err((need_auth, msg)));
                     }
                 }
                 cx.notify();
             })
             .ok();
+            if let (Some(cb), Some(outcome)) = (on_done, cb_outcome) {
+                let _ = cx.update(|cx| cb(outcome, cx));
+            }
         })
         .detach();
     }

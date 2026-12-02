@@ -81,6 +81,7 @@ pub struct ViewerLaunch {
     pub dark: bool,
     pub initial_panel: Option<String>,
     pub on_ended: Sender<ViewerEndedNotice>,
+    pub client: Option<WeakEntity<crate::Client>>,
 }
 
 enum TunnelEvent {
@@ -175,7 +176,13 @@ pub struct RemoteSession {
     server_url: String,
     auth_token: Option<String>,
     target: Option<ReconnectTarget>,
+    client: Option<WeakEntity<crate::Client>>,
     dark: bool,
+    services_loading: bool,
+    services: Vec<crate::service_proxy::ServiceItem>,
+    services_status: String,
+    services_needs_pw: bool,
+    services_busy: bool,
 
     out_tx: tokio_mpsc::UnboundedSender<DataPacket>,
     file_tx: tokio_mpsc::UnboundedSender<(Vec<PathBuf>, FileDropTarget)>,
@@ -905,7 +912,7 @@ impl RemoteSession {
         } else {
             VideoCodecPreference::HybridTiles
         };
-        Self {
+        let mut s = Self {
             session_id: launch.session_id,
             closed: false,
             label: launch.label.into(),
@@ -914,7 +921,13 @@ impl RemoteSession {
             server_url: launch.server_url,
             auth_token: launch.auth_token,
             target: launch.target,
+            client: launch.client,
             dark: launch.dark,
+            services_loading: false,
+            services: Vec::new(),
+            services_status: String::new(),
+            services_needs_pw: false,
+            services_busy: false,
             out_tx,
             file_tx,
             fs_cmd_tx,
@@ -994,7 +1007,94 @@ impl RemoteSession {
             rec: RecState::Off,
             rec_tap,
             ev_tx_ui,
+        };
+        if s.resolved_device_id(cx).is_some() && s.auth_token.is_some() && s.client.is_some() {
+            s.load_services(cx);
         }
+        s
+    }
+
+    fn resolved_device_id(&self, cx: &App) -> Option<(Uuid, String)> {
+        match self.target.as_ref()? {
+            ReconnectTarget::Managed { device_id, label, .. } => Some((*device_id, label.clone())),
+            ReconnectTarget::Direct { connection_id, hostname, .. } => {
+                let c = self.client.as_ref()?.upgrade()?;
+                let dev_id = c
+                    .read(cx)
+                    .devices
+                    .iter()
+                    .find(|d| d.public_code.eq_ignore_ascii_case(connection_id))
+                    .map(|d| d.id)?;
+                Some((dev_id, hostname.clone()))
+            }
+        }
+    }
+
+    fn load_services(&mut self, cx: &mut Context<Self>) {
+        let Some((did, _)) = self.resolved_device_id(cx) else { return };
+        let Some(tok) = self.auth_token.clone().filter(|t| !t.is_empty()) else { return };
+        if !self.server_url.starts_with("http") {
+            return;
+        }
+        self.services_loading = true;
+        let base = self.server_url.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::service_proxy::fetch_device_services_blocking(&base, &tok, did) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.services_loading = false;
+                match res {
+                    Ok(list) => {
+                        this.services = list;
+                    }
+                    Err(e) => {
+                        this.services_status = format!("No se pudieron cargar los servicios: {e}");
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn launch_proxy_service(&mut self, svc: crate::service_proxy::ServiceItem, cx: &mut Context<Self>) {
+        let Some((did, host)) = self.resolved_device_id(cx) else { return };
+        let Some(client) = self.client.as_ref().and_then(|w| w.upgrade()) else { return };
+        self.services_busy = true;
+        self.services_needs_pw = false;
+        self.services_status = format!("Abriendo {}…", svc.name);
+        let item = crate::service_proxy::PendingLaunch {
+            service_id: svc.id,
+            name: svc.name.clone(),
+            scheme: svc.scheme.clone(),
+            remote_host: svc.remote_host.clone(),
+            remote_port: svc.remote_port,
+            path: svc.path.clone(),
+        };
+        let weak = cx.entity().downgrade();
+        let on_done: Box<dyn FnOnce(Result<String, (bool, String)>, &mut App)> = Box::new(move |res, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.services_busy = false;
+                match res {
+                    Ok(msg) => {
+                        this.services_needs_pw = false;
+                        this.services_status = msg;
+                    }
+                    Err((need_pw, msg)) => {
+                        this.services_needs_pw = need_pw;
+                        this.services_status = msg;
+                    }
+                }
+                cx.notify();
+            });
+        });
+        client.update(cx, |c, cx| {
+            c.quick_launch_device_service(did, host, item, None, on_done, cx);
+        });
+        cx.notify();
     }
 
     // ---------------------------------------------------------------- grabación
@@ -2983,10 +3083,17 @@ impl RemoteSession {
     }
 
     fn render_toolbar_popover(&mut self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
-        use crate::ui::{floating, menu_head, menu_item};
+        use crate::ui::{floating, ghost_btn, icon_btn_sm, menu_head, menu_item, MONO};
         use gpui_kit::assets::IconName;
+        use gpui_kit::component::Icon;
         let pop = self.ui.pop?;
-        let mut card = floating(p).id("tb-pop").w(px(260.)).p(px(6.)).flex().flex_col();
+        let is_svc = pop == "svc";
+        let mut card = floating(p)
+            .id("tb-pop")
+            .w(px(if is_svc { 330. } else { 260. }))
+            .p(px(if is_svc { 10. } else { 6. }))
+            .flex()
+            .flex_col();
         match pop {
             "mon" => {
                 card = card.child(menu_head("Monitor", p));
@@ -3110,6 +3217,177 @@ impl RemoteSession {
                             }),
                         ),
                     );
+            }
+            "svc" => {
+                let resolved = self.resolved_device_id(cx);
+                let client_opt = self.client.clone();
+                let active_list = match (&resolved, &client_opt) {
+                    (Some((did, _)), Some(w)) => w
+                        .upgrade()
+                        .map(|c| c.read(cx).active_tunnels_for_key(&format!("dev:{did}")))
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let mut rows = div()
+                    .id("tb-svc-list")
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.));
+                if self.services_loading && self.services.is_empty() {
+                    rows = rows.child(div().text_xs().text_color(rgb(p.muted)).py(px(6.)).child("Cargando proxys…"));
+                } else if self.services.is_empty() {
+                    rows = rows.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .py(px(6.))
+                            .child("Sin proxys configurados para este equipo."),
+                    );
+                } else {
+                    for (idx, svc) in self.services.clone().into_iter().enumerate() {
+                        let active = active_list
+                            .iter()
+                            .find(|(_, rh, rp, _)| *rh == svc.remote_host && *rp == svc.remote_port)
+                            .cloned();
+                        let addr = if svc.scheme == "tcp" {
+                            format!("tcp://{}:{}", svc.remote_host, svc.remote_port)
+                        } else {
+                            format!("{}://{}:{}{}", svc.scheme, svc.remote_host, svc.remote_port, svc.path)
+                        };
+                        let sub = if let Some((_, _, _, ref url)) = active {
+                            format!("Activo · {url}")
+                        } else {
+                            addr
+                        };
+                        let is_on = active.is_some();
+                        let svc_click = svc.clone();
+                        let client_stop = client_opt.clone();
+                        rows = rows.child(
+                            div()
+                                .id(SharedString::from(format!("tb-px-{idx}")))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .px(px(9.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgb(if is_on { p.success } else { p.border }))
+                                .bg(rgb(p.canvas))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(p.raised)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.launch_proxy_service(svc_click.clone(), cx);
+                                }))
+                                .child(if is_on {
+                                    div().flex_none().size(px(8.)).rounded_full().bg(rgb(p.success)).into_any_element()
+                                } else {
+                                    Icon::new(IconName::Globe).size(px(14.)).text_color(rgb(p.accent)).into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(div().text_xs().font_semibold().truncate().text_color(rgb(p.text)).child(svc.name))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_family(MONO)
+                                                .truncate()
+                                                .text_color(rgb(if is_on { p.success } else { p.muted }))
+                                                .child(sub),
+                                        ),
+                                )
+                                .when_some(active, |d, (tid, _, _, _)| {
+                                    d.child(
+                                        icon_btn_sm(
+                                            SharedString::from(format!("tb-px-stop-{idx}")),
+                                            IconName::X,
+                                            "Cortar túnel",
+                                            false,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(c) = client_stop.as_ref().and_then(|w| w.upgrade()) {
+                                                c.update(cx, |c, cx| c.close_service_tunnel(tid, cx));
+                                            }
+                                            cx.notify();
+                                        })),
+                                    )
+                                }),
+                        );
+                    }
+                }
+                card = card
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(Icon::new(IconName::Globe).size(px(14.)).text_color(rgb(p.accent)))
+                            .child(div().flex_1().text_xs().font_semibold().child("Proxys configurados"))
+                            .child(
+                                icon_btn_sm("tb-svc-ref", IconName::RefreshCw, "Actualizar lista", false, p).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.services_status.clear();
+                                        this.load_services(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                icon_btn_sm("tb-svc-x", IconName::X, "Cerrar", false, p).on_click(cx.listener(|this, _, _, cx| {
+                                    this.ui.pop = None;
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(rows)
+                    .when(!self.services_status.is_empty(), |d| {
+                        d.child(div().text_xs().text_color(rgb(p.warning)).child(self.services_status.clone()))
+                    })
+                    .when(self.services_needs_pw, |d| {
+                        if let (Some((did, host)), Some(w)) = (resolved.clone(), client_opt.clone()) {
+                            let target = crate::service_proxy::ServicePopupTarget::Device {
+                                device_id: did,
+                                hostname: host,
+                                online: true,
+                            };
+                            d.child(
+                                ghost_btn("tb-svc-pw", Some(IconName::KeyRound), "Ingresar contraseña en AgentDesk", p).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.ui.pop = None;
+                                        crate::service_proxy::focus_main_and_open_service_popup(&w, target.clone(), true, cx);
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                        } else {
+                            d
+                        }
+                    })
+                    .child(div().h(px(1.)).bg(rgb(p.border)))
+                    .when_some(resolved.zip(client_opt), |d, ((did, host), w)| {
+                        let target = crate::service_proxy::ServicePopupTarget::Device {
+                            device_id: did,
+                            hostname: host,
+                            online: true,
+                        };
+                        d.child(
+                            ghost_btn("tb-svc-cfg", Some(IconName::Settings2), "Probar puerto / configurar…", p).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.ui.pop = None;
+                                    crate::service_proxy::focus_main_and_open_service_popup(&w, target.clone(), false, cx);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                    });
             }
             _ => {
                 let ctl = self.allow_control;
@@ -3482,6 +3760,70 @@ impl RemoteSession {
                 )),
             )
             .child(vsep(p))
+            .when_some(
+                self.resolved_device_id(cx)
+                    .zip(self.auth_token.as_ref().filter(|t| !t.is_empty()).cloned())
+                    .zip(self.client.as_ref().and_then(|w| w.upgrade())),
+                |bar, (((did, _), _tok), client)| {
+                    let active_cnt = client.read(cx).active_tunnels_for_key(&format!("dev:{did}")).len();
+                    let svc_cnt = self.services.len();
+                    let tip_txt = if active_cnt > 0 {
+                        format!("Proxys configurados ({active_cnt} activos)")
+                    } else if svc_cnt > 0 {
+                        format!("Proxys configurados ({svc_cnt})")
+                    } else {
+                        "Proxys / servicios configurados".to_string()
+                    };
+                    bar.child(
+                        div()
+                            .relative()
+                            .child(icon_btn("tb-svc", IconName::Globe, tip_txt, pop == Some("svc"), p).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    let opening = this.ui.pop != Some("svc");
+                                    this.ui.pop = if opening { Some("svc") } else { None };
+                                    if opening {
+                                        this.services_status.clear();
+                                        this.load_services(cx);
+                                    }
+                                    cx.notify();
+                                },
+                            )))
+                            .when(active_cnt > 0, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(2.))
+                                        .right(px(2.))
+                                        .size(px(8.))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(rgb(p.panel))
+                                        .bg(rgb(p.success)),
+                                )
+                            })
+                            .when(active_cnt == 0 && svc_cnt > 0, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(1.))
+                                        .right(px(1.))
+                                        .min_w(px(14.))
+                                        .h(px(14.))
+                                        .px(px(3.))
+                                        .rounded_full()
+                                        .bg(rgb(p.accent))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(9.))
+                                        .font_semibold()
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(svc_cnt.min(99).to_string()),
+                                )
+                            }),
+                    )
+                },
+            )
             .child(
                 icon_btn(
                     "tb-ai",

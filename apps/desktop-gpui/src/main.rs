@@ -449,6 +449,7 @@ pub struct Client {
     pub cfg: DesktopConfig,
     pub config_path: std::path::PathBuf,
     pub main_hwnd: Option<isize>,
+    pub main_window: Option<AnyWindowHandle>,
     pub incoming_panel_tx: Option<Sender<PanelEvent>>,
     /// Ventanas "¿Aceptás la conexión?" abiertas (sesión → bandera para cerrarla).
     pub consent_windows: Vec<(Uuid, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
@@ -837,6 +838,7 @@ impl Client {
             cfg,
             config_path,
             main_hwnd: None,
+            main_window: Some(window.window_handle()),
             incoming_panel_tx: None,
             consent_windows: Vec::new(),
             connect_auth_popup: None,
@@ -2560,6 +2562,7 @@ impl Client {
             dark: self.dark,
             initial_panel: initial_panel.map(str::to_string),
             on_ended: self.viewer_end_tx.clone(),
+            client: Some(cx.entity().downgrade()),
         };
         let _ = label_title;
         // Equipo de esta conexión: si quedó otra pestaña al mismo (dos pedidos cruzados, o
@@ -7910,6 +7913,7 @@ fn main() {
                 on_password_ok: None,
                 direct_addr: None,
                 persist_key: None,
+                client: None,
             };
             session_tabs::open_session_window(true, None, "SSH demo".into(), cx, move |window, cx| {
                 vec![session_tabs::Tab::Ssh(cx.new(|cx| crate::ssh_term::SshTerm::new(launch, window, cx)))]
