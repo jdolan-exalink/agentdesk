@@ -4,6 +4,9 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.3.7 — 2026-12-02
+- Corrige un cierre inesperado al abrir una ventana de conexión (SSH o Escritorio Remoto) provocado por leer el estado de la ventana principal mientras se estaba creando la pestaña.
+
 ## 0.3.6 — 2026-12-02
 - Desplegable **Proxys** dentro de la ventana de conexión (tanto en la barra superior de la terminal SSH como en la barra flotante de Escritorio Remoto): consultá los servicios configurados para ese equipo y abrí o cortá cada túnel en 1 clic sin salir de la sesión.
 

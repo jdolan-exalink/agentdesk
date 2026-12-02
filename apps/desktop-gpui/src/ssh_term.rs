@@ -61,6 +61,8 @@ pub struct SshLaunch {
     pub persist_key: Option<String>,
     /// Cliente principal (para leer proxys configurados y abrir/reutilizar túneles compartidos).
     pub client: Option<WeakEntity<crate::Client>>,
+    /// Servicios iniciales cargados antes de abrir la pestaña (para SSH directo sin leer `Client` en `new`).
+    pub initial_services: Vec<crate::service_proxy::ServiceItem>,
 }
 
 /// Clave nueva para la sesión persistente de una pestaña.
@@ -221,6 +223,7 @@ impl SshTerm {
         if launch.persist_key.as_deref().is_none_or(|k| k.is_empty()) {
             launch.persist_key = Some(new_persist_key());
         }
+        let initial_services = launch.initial_services.clone();
         let mut s = Self {
             launch,
             phase: Phase::Login,
@@ -249,7 +252,7 @@ impl SshTerm {
             user_editable: false,
             services_open: false,
             services_loading: false,
-            services: Vec::new(),
+            services: initial_services,
             services_status: String::new(),
             services_needs_pw: false,
             services_busy: false,
@@ -273,7 +276,7 @@ impl SshTerm {
             // Si hay una llave SSH en el equipo, probar directo sin pedir contraseña.
             s.start(None, cx);
         }
-        if s.launch.client.is_some() {
+        if s.launch.client.is_some() && s.launch.direct_addr.is_none() {
             s.load_services(cx);
         }
         s
@@ -304,23 +307,30 @@ impl SshTerm {
 
     fn load_services(&mut self, cx: &mut Context<Self>) {
         if self.launch.direct_addr.is_some() {
-            let list = self
-                .launch
-                .client
-                .as_ref()
-                .and_then(|w| w.upgrade())
-                .and_then(|c| {
-                    c.read(cx)
-                        .cfg
-                        .direct_ssh
-                        .iter()
-                        .find(|e| e.id == self.launch.device_id)
-                        .map(|e| e.services.iter().map(crate::service_proxy::ServiceItem::from).collect::<Vec<_>>())
-                })
-                .unwrap_or_default();
-            self.services = list;
-            self.services_loading = false;
-            cx.notify();
+            let Some(client) = self.launch.client.clone() else { return };
+            let id = self.launch.device_id;
+            self.services_loading = true;
+            cx.spawn(async move |this, cx| {
+                let list = cx.update(|cx| {
+                    client
+                        .upgrade()
+                        .and_then(|c| {
+                            c.read(cx)
+                                .cfg
+                                .direct_ssh
+                                .iter()
+                                .find(|e| e.id == id)
+                                .map(|e| e.services.iter().map(crate::service_proxy::ServiceItem::from).collect::<Vec<_>>())
+                        })
+                        .unwrap_or_default()
+                });
+                let _ = this.update(cx, |this, cx| {
+                    this.services = list;
+                    this.services_loading = false;
+                    cx.notify();
+                });
+            })
+            .detach();
             return;
         }
         if self.launch.auth_token.is_empty() || !self.launch.server_url.starts_with("http") {
@@ -353,7 +363,7 @@ impl SshTerm {
     }
 
     fn launch_proxy_service(&mut self, svc: crate::service_proxy::ServiceItem, cx: &mut Context<Self>) {
-        let Some(client) = self.launch.client.as_ref().and_then(|w| w.upgrade()) else { return };
+        let Some(client_weak) = self.launch.client.clone() else { return };
         self.services_busy = true;
         self.services_needs_pw = false;
         self.services_status = format!("Abriendo {}…", svc.name);
@@ -382,22 +392,25 @@ impl SshTerm {
                 cx.notify();
             });
         });
-        if self.launch.direct_addr.is_some() {
-            let ssh_id = self.launch.device_id;
-            let name = self.launch.hostname.clone();
-            let user = Some(self.launch.user.clone()).filter(|s| !s.trim().is_empty());
-            let pw = self.last_password.clone();
-            client.update(cx, |c, cx| {
-                c.quick_launch_direct_ssh_service(ssh_id, name, item, user, pw, on_done, cx);
+        let is_direct = self.launch.direct_addr.is_some();
+        let did = self.launch.device_id;
+        let host = self.launch.hostname.clone();
+        let user = Some(self.launch.user.clone()).filter(|s| !s.trim().is_empty());
+        let pw = self.last_password.clone();
+        let dev_pw = self.launch.device_password.clone();
+        cx.spawn(async move |_, cx| {
+            let _ = cx.update(|cx| {
+                let Some(client) = client_weak.upgrade() else { return };
+                client.update(cx, |c, cx| {
+                    if is_direct {
+                        c.quick_launch_direct_ssh_service(did, host, item, user, pw, on_done, cx);
+                    } else {
+                        c.quick_launch_device_service(did, host, item, dev_pw, on_done, cx);
+                    }
+                });
             });
-        } else {
-            let did = self.launch.device_id;
-            let host = self.launch.hostname.clone();
-            let dev_pw = self.launch.device_password.clone();
-            client.update(cx, |c, cx| {
-                c.quick_launch_device_service(did, host, item, dev_pw, on_done, cx);
-            });
-        }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -406,10 +419,7 @@ impl SshTerm {
             return None;
         }
         let client_weak = self.launch.client.as_ref()?.clone();
-        let active_list = client_weak
-            .upgrade()
-            .map(|c| c.read(cx).active_tunnels_for_key(&self.service_target_key()))
-            .unwrap_or_default();
+        let active_list = crate::service_proxy::active_tunnels_for_key(&self.service_target_key());
         let target = self.service_popup_target();
 
         let mut rows = div().id("ssh-proxies-list").max_h(px(260.)).overflow_y_scroll().flex().flex_col().gap(px(5.));
@@ -491,9 +501,15 @@ impl SshTerm {
                                 )
                                 .on_click(cx.listener(move |_, _, _, cx| {
                                     cx.stop_propagation();
-                                    if let Some(c) = client_stop.upgrade() {
-                                        c.update(cx, |c, cx| c.close_service_tunnel(tid, cx));
-                                    }
+                                    let stop_w = client_stop.clone();
+                                    cx.spawn(async move |_, cx| {
+                                        let _ = cx.update(|cx| {
+                                            if let Some(c) = stop_w.upgrade() {
+                                                c.update(cx, |c, cx| c.close_service_tunnel(tid, cx));
+                                            }
+                                        });
+                                    })
+                                    .detach();
                                     cx.notify();
                                 })),
                             )
@@ -547,7 +563,14 @@ impl SshTerm {
                     ghost_btn("ssh-proxies-pw", Some(IconName::KeyRound), "Ingresar contraseña en AgentDesk", p).on_click(
                         cx.listener(move |this, _, _, cx| {
                             this.services_open = false;
-                            crate::service_proxy::focus_main_and_open_service_popup(&client_pw, target_pw.clone(), true, cx);
+                            let cw = client_pw.clone();
+                            let tg = target_pw.clone();
+                            cx.spawn(async move |_, cx| {
+                                let _ = cx.update(|cx| {
+                                    crate::service_proxy::focus_main_and_open_service_popup(&cw, tg, true, cx);
+                                });
+                            })
+                            .detach();
                             cx.notify();
                         }),
                     ),
@@ -558,7 +581,14 @@ impl SshTerm {
                 ghost_btn("ssh-proxies-cfg", Some(IconName::Settings2), "Probar puerto / configurar…", p).on_click(
                     cx.listener(move |this, _, _, cx| {
                         this.services_open = false;
-                        crate::service_proxy::focus_main_and_open_service_popup(&client_cfg, target.clone(), false, cx);
+                        let cw = client_cfg.clone();
+                        let tg = target.clone();
+                        cx.spawn(async move |_, cx| {
+                            let _ = cx.update(|cx| {
+                                crate::service_proxy::focus_main_and_open_service_popup(&cw, tg, false, cx);
+                            });
+                        })
+                        .detach();
                         cx.notify();
                     }),
                 ),
@@ -1374,13 +1404,7 @@ impl Render for SshTerm {
         }
         self.fit();
 
-        let active_proxy_count = self
-            .launch
-            .client
-            .as_ref()
-            .and_then(|w| w.upgrade())
-            .map(|c| c.read(cx).active_tunnels_for_key(&self.service_target_key()).len())
-            .unwrap_or(0);
+        let active_proxy_count = crate::service_proxy::active_tunnels_for_key(&self.service_target_key()).len();
         let svc_total = self.services.len();
         let has_client = self.launch.client.is_some();
 
@@ -1850,6 +1874,7 @@ mod tests {
                 direct_addr: None,
                 persist_key: None,
                 client: None,
+                initial_services: Vec::new(),
             };
             let (tx, rx) = mpsc::unbounded_channel();
             let (etx, mut erx) = mpsc::unbounded_channel();
@@ -1912,6 +1937,7 @@ mod tests {
             direct_addr: None,
             persist_key: Some(key.into()),
             client: None,
+            initial_services: Vec::new(),
         };
         let (tx, rx) = mpsc::unbounded_channel();
         let (etx, mut erx) = mpsc::unbounded_channel();

@@ -330,6 +330,7 @@ impl Client {
             direct_addr: None,
             persist_key: None,
             client: Some(cx.entity().downgrade()),
+            initial_services: Vec::new(),
         };
         // El diálogo se cierra ya y la contraseña de la cuenta no queda en memoria del formulario.
         self.ssh_prompt = None;
@@ -433,6 +434,7 @@ impl Client {
             direct_addr: None,
             persist_key,
             client: Some(cx.entity().downgrade()),
+            initial_services: Vec::new(),
         };
         if user.is_empty() {
             self.open_ssh_tab(launch, cx);
@@ -508,6 +510,7 @@ impl Client {
             direct_addr: Some(addr),
             persist_key,
             client: Some(cx.entity().downgrade()),
+            initial_services: e.services.iter().map(crate::service_proxy::ServiceItem::from).collect(),
         };
         self.open_ssh_tab(launch, cx);
     }
