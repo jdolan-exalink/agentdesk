@@ -114,6 +114,30 @@ pub enum SshOpenMode {
     Login,
 }
 
+/// Servicio agendado localmente para una conexión `DirectSsh`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LocalServiceEntry {
+    pub id: uuid::Uuid,
+    pub name: String,
+    #[serde(default = "default_http_scheme")]
+    pub scheme: String,
+    #[serde(default = "default_local_host")]
+    pub remote_host: String,
+    pub remote_port: u16,
+    #[serde(default = "default_root_path")]
+    pub path: String,
+}
+
+fn default_http_scheme() -> String {
+    "http".into()
+}
+fn default_local_host() -> String {
+    "127.0.0.1".into()
+}
+fn default_root_path() -> String {
+    "/".into()
+}
+
 /// Conexión SSH directa guardada. La contraseña va aparte, cifrada (`device_passwords`
 /// con la clave `ssh:<id>`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -125,6 +149,8 @@ pub struct DirectSsh {
     pub port: u16,
     #[serde(default)]
     pub user: String,
+    #[serde(default)]
+    pub services: Vec<LocalServiceEntry>,
 }
 
 fn default_ssh_port() -> u16 {

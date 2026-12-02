@@ -4,6 +4,11 @@ Cada sección `## X.Y.Z — fecha` con viñetas `- ...` es lo que el cliente mue
 al ofrecer una actualización (lo firma `agentdesk-release-sign`). Escribí las
 viñetas pensando en el técnico que las va a leer, no en el código.
 
+## 0.3.4 — 2026-12-02
+- Proxy de servicios agendados por equipo (Windows, Linux, macOS y SSH directo): guardá puertos locales o de la LAN del cliente (Frigate :5000, Portainer :9443, Proxmox :8006, cámaras, paneles internos) en Propiedades y abrilos en 1 clic.
+- Popup web limpio en modo aplicación (Edge/Chrome/Brave) conectado por túnel TCP multiplexado y cifrado de punta a punta, o prueba rápida de un puerto sin agendar.
+- Barra y listado de túneles activos para reabrir el popup, copiar la dirección local o cortar el acceso al instante.
+
 ## 0.3.3 — 2026-12-01
 - Equipos no administrados: para ver informes, la vista en vivo y los diagnósticos se pide la contraseña del equipo (vale 30 minutos; si está guardada, se usa sola). Nuevo botón «Administrar».
 - Cuentas de usuario normal con alta por invitación de correo; aviso si tu correo todavía no está confirmado. Las contraseñas de cuenta tienen al menos 10 caracteres y la contraseña fija de un equipo al menos 8.

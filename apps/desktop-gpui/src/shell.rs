@@ -174,12 +174,19 @@ impl Client {
     }
 
     pub fn on_close_overlays(&mut self, _: &CloseOverlays, _: &mut Window, cx: &mut Context<Self>) {
-        if self.palette_open || self.plus_menu_open || self.account_menu_open || self.ai_cfg_open || self.add_hub.is_some() {
+        if self.palette_open
+            || self.plus_menu_open
+            || self.account_menu_open
+            || self.ai_cfg_open
+            || self.add_hub.is_some()
+            || self.service_popup.is_some()
+        {
             self.add_hub = None;
             self.ai_cfg_open = false;
             self.palette_open = false;
             self.plus_menu_open = false;
             self.account_menu_open = false;
+            self.service_popup = None;
             cx.notify();
         } else {
             cx.propagate();
@@ -1525,7 +1532,7 @@ impl Client {
             .take(4)
             .cloned()
             .collect();
-        let live_count = live_server.len() + usize::from(self.active_viewer_count > 0);
+        let live_count = live_server.len() + usize::from(self.active_viewer_count > 0) + self.active_tunnels.len();
         let mut sess_col = div()
             .w(px(if narrow { 230. } else { 360. }))
             .flex_none()
@@ -1577,6 +1584,64 @@ impl Client {
                         if self.active_viewer_count == 1 { "visor abierto" } else { "visores abiertos" },
                     )))
                     .child(Icon::new(IconName::AppWindow).size(px(15.)).text_color(rgb(p.muted))),
+            );
+        }
+        for t in self.active_tunnels.clone() {
+            let tid = t.id;
+            let url = t.local_url();
+            let url_cp = url.clone();
+            let scheme = t.scheme.clone();
+            sess_list = sess_list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(44.))
+                    .px(px(10.))
+                    .child(Icon::new(IconName::Globe).size(px(15.)).text_color(rgb(p.accent)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child(format!("{} · {}", t.device_name, t.service_name)),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(MONO)
+                                    .text_xs()
+                                    .text_color(rgb(p.muted))
+                                    .child(format!("127.0.0.1:{}", t.local_port)),
+                            ),
+                    )
+                    .when(scheme != "tcp", |d| {
+                        let u = url.clone();
+                        d.child(
+                            icon_btn_sm(SharedString::from(format!("hs-tun-open-{tid}")), IconName::ExternalLink, "Abrir popup", false, p)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    crate::service_proxy::open_web_popup(&u, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        icon_btn_sm(SharedString::from(format!("hs-tun-copy-{tid}")), IconName::Copy, "Copiar URL", false, p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url_cp.clone()));
+                                this.connect_status = format!("URL copiada: {url_cp}");
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        icon_btn_sm(SharedString::from(format!("hs-tun-stop-{tid}")), IconName::Square, "Cerrar túnel", false, p)
+                            .on_click(cx.listener(move |this, _, _, cx| this.close_service_tunnel(tid, cx))),
+                    ),
             );
         }
         for s in live_server {
@@ -2091,6 +2156,10 @@ impl Client {
                 }),
         );
 
+        if !self.active_tunnels.is_empty() {
+            list = list.child(self.render_active_tunnels_bar(p, cx));
+        }
+
         if !self.enroll_cmd_out.is_empty() {
             list = list.child(
                 div().px(px(20.)).pb_3().child(
@@ -2482,7 +2551,7 @@ impl Client {
                     ))
                     .child(
                         div()
-                            .w(px(122.))
+                            .w(px(150.))
                             .flex_none()
                             .flex()
                             .justify_end()
@@ -2508,6 +2577,13 @@ impl Client {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.start_managed_session_with_panel(did, None, true, h4.clone(), Some("files"), cx);
+                                        })),
+                                )
+                                .child(
+                                    icon_btn_sm(SharedString::from(format!("dev-svc-{did}")), IconName::Globe, "Servicios web / proxy", false, p)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_service_popup_for_device(did, window, cx);
                                         })),
                                 )
                             })
@@ -2938,6 +3014,15 @@ impl Client {
                             icon_btn_sm("drawer-script", IconName::FileCode, "Ejecutar un script", false, p)
                                 .on_click(cx.listener(move |this, _, _, cx| this.open_scripts_for_device(did, cx))),
                         )
+                        .when(online, |row| {
+                            row.child(
+                                icon_btn_sm("drawer-services", IconName::Globe, "Servicios web / proxy", false, p).on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.open_service_popup_for_device(did, window, cx);
+                                    }),
+                                ),
+                            )
+                        })
                         .when(d.kind == "server", |row| {
                             row.child(
                                 icon_btn_sm("drawer-ssh", IconName::SquareTerminal, "Abrir SSH", false, p).on_click(
@@ -3630,6 +3715,13 @@ impl Client {
                         },
                     )),
                 )
+                .when(online, |d| {
+                    d.child(
+                        icon_btn_sm("sel-services", IconName::Globe, "Servicios web / proxy", false, p).on_click(cx.listener(
+                            move |this, _, window, cx| this.open_service_popup_for_device(did, window, cx),
+                        )),
+                    )
+                })
                 .child(
                     icon_btn_sm("sel-details", IconName::Info, "Mostrar detalles", false, p).on_click(cx.listener(
                         move |this, _, _, cx| {
@@ -4019,11 +4111,18 @@ impl Client {
                             div()
                                 .flex()
                                 .gap(px(2.))
-                                .w(px(60.))
+                                .w(px(68.))
                                 .justify_end()
                                 .when(!is_sel, |x| x.opacity(0.).group_hover(rowg, |s| s.opacity(1.)))
                                 .when(online, |x| {
                                     x.child(
+                                        icon_btn_sm(SharedString::from(format!("tree-svc-{did}")), IconName::Globe, "Servicios web / proxy", false, p)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_service_popup_for_device(did, window, cx);
+                                            })),
+                                    )
+                                    .child(
                                         icon_btn_sm(SharedString::from(format!("tree-ctrl-{did}")), IconName::MousePointer2, "Controlar", false, p)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -4126,15 +4225,87 @@ impl Client {
             }
         }
 
-        div()
+        let mut out = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(toolbar)
+            .child(toolbar);
+        if !self.active_tunnels.is_empty() {
+            out = out.child(self.render_active_tunnels_bar(p, cx));
+        }
+        out
             .child(div().px(px(20.)).pb_2().child(Input::new(&self.tree_filter_in)))
             .child(tree)
+    }
+
+    fn render_active_tunnels_bar(&mut self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .px(px(20.))
+            .pb(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(rgb(p.muted))
+                    .child(dot(p.success))
+                    .child("Túneles activos:"),
+            );
+        for t in self.active_tunnels.clone() {
+            let tid = t.id;
+            let url = t.local_url();
+            let url_cp = url.clone();
+            let scheme = t.scheme.clone();
+            row = row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pl(px(9.))
+                    .pr(px(4.))
+                    .h(px(28.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(p.accent))
+                    .bg(rgb(p.active))
+                    .text_xs()
+                    .child(Icon::new(IconName::Globe).size(px(13.)).text_color(rgb(p.accent)))
+                    .child(div().font_semibold().child(format!("{} · {}", t.device_name, t.service_name)))
+                    .child(div().font_family(MONO).text_color(rgb(p.muted)).child(format!(":{}", t.local_port)))
+                    .when(scheme != "tcp", |d| {
+                        let u = url.clone();
+                        d.child(
+                            icon_btn_sm(SharedString::from(format!("bar-tun-open-{tid}")), IconName::ExternalLink, "Abrir popup", false, p)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    crate::service_proxy::open_web_popup(&u, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        icon_btn_sm(SharedString::from(format!("bar-tun-cp-{tid}")), IconName::Copy, "Copiar URL", false, p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(url_cp.clone()));
+                                this.connect_status = format!("URL copiada: {url_cp}");
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        icon_btn_sm(SharedString::from(format!("bar-tun-stop-{tid}")), IconName::X, "Cerrar túnel", false, p)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_service_tunnel(tid, cx);
+                            })),
+                    ),
+            );
+        }
+        row
     }
 }
 

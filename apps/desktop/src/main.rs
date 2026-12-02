@@ -1025,8 +1025,9 @@ impl AgentDeskApp {
                                                         ));
                                                     });
                                                 }
-                                                // Túneles SSH: solo los usa el agente de servidores Linux.
-                                                ServerToAgentMessage::OpenTunnel { .. } => {}
+                                                // Túneles SSH y proxy de servicios: no usados en este binario legado.
+                                                ServerToAgentMessage::OpenTunnel { .. }
+                                                | ServerToAgentMessage::OpenProxyTunnel { .. } => {}
                                                 ServerToAgentMessage::SendWakeOnLan {
                                                     request_id,
                                                     mac_addresses,

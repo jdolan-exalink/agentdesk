@@ -26,8 +26,9 @@ use config::{normalize_server_url, HostConfig};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -654,6 +655,11 @@ async fn run_agent(
                 let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<AgentToServerMessage>();
                 // Política de tareas automáticas de este equipo (0.2.0+).
                 let _ = ctrl_tx.send(agentdesk_rmm::tasks::policy_report(Some(&task_dir)));
+                if cli.mode != AgentMode::Quicksupport {
+                    let _ = ctrl_tx.send(AgentToServerMessage::Capabilities {
+                        features: vec![agentdesk_protocol::CAP_SERVICE_PROXY.to_string()],
+                    });
+                }
 
                 let tx_task = tokio::spawn(async move {
                     while let Some(msg) = ctrl_rx.recv().await {
@@ -687,6 +693,8 @@ async fn run_agent(
                 });
 
                 let mut active_session: Option<(Uuid, tokio::sync::watch::Sender<bool>)> = None;
+                let proxy_tunnels: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>> =
+                    Arc::new(Mutex::new(HashMap::new()));
 
                 loop {
                     tokio::select! {
@@ -766,7 +774,12 @@ async fn run_agent(
                                             if let Some((cur, stop)) = active_session.take() {
                                                 if cur == session_id {
                                                     let _ = stop.send(true);
+                                                } else {
+                                                    active_session = Some((cur, stop));
                                                 }
+                                            }
+                                            if let Some(stop) = proxy_tunnels.lock().ok().and_then(|mut m| m.remove(&session_id)) {
+                                                let _ = stop.send(true);
                                             }
                                         }
                                         ServerToAgentMessage::RunDiagnostic { request_id, kind } => {
@@ -841,6 +854,39 @@ async fn run_agent(
                                         }
                                         // Túneles SSH: solo los usa el agente de servidores Linux.
                                         ServerToAgentMessage::OpenTunnel { .. } => {}
+                                        ServerToAgentMessage::OpenProxyTunnel {
+                                            session_id,
+                                            relay_path,
+                                            host_relay_token,
+                                            target_host,
+                                            target_port,
+                                        } => {
+                                            if cli.mode == AgentMode::Quicksupport {
+                                                continue;
+                                            }
+                                            let relay_url = format!("{ws_base}{relay_path}?role=host&token={host_relay_token}");
+                                            let (p_stop_tx, p_stop_rx) = watch::channel(false);
+                                            if let Ok(mut map) = proxy_tunnels.lock() {
+                                                map.insert(session_id, p_stop_tx);
+                                            }
+                                            let tunnels = proxy_tunnels.clone();
+                                            tokio::spawn(async move {
+                                                tracing::info!(%session_id, %target_host, target_port, "E2EE proxy tunnel started");
+                                                if let Err(e) = agentdesk_transport::proxy::run_proxy_host(
+                                                    &relay_url,
+                                                    target_host,
+                                                    target_port,
+                                                    p_stop_rx,
+                                                )
+                                                .await
+                                                {
+                                                    tracing::warn!(%session_id, error = %e, "E2EE proxy tunnel ended with error");
+                                                }
+                                                if let Ok(mut map) = tunnels.lock() {
+                                                    map.remove(&session_id);
+                                                }
+                                            });
+                                        }
                                         ServerToAgentMessage::SendWakeOnLan {
                                             request_id,
                                             mac_addresses,
@@ -866,6 +912,11 @@ async fn run_agent(
 
                 if let Some((_, stop)) = active_session.take() {
                     let _ = stop.send(true);
+                }
+                if let Ok(mut map) = proxy_tunnels.lock() {
+                    for (_, stop) in map.drain() {
+                        let _ = stop.send(true);
+                    }
                 }
                 hb_task.abort();
                 tx_task.abort();

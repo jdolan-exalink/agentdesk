@@ -501,6 +501,14 @@ pub enum ServerToAgentMessage {
         host_relay_token: String,
         target_port: u16,
     },
+    /// Túnel TCP multiplexado y cifrado E2EE (Noise_XX) hacia un servicio local o LAN del equipo.
+    OpenProxyTunnel {
+        session_id: Uuid,
+        relay_path: String,
+        host_relay_token: String,
+        target_host: String,
+        target_port: u16,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -694,6 +702,10 @@ pub struct QuickRegisterRequest {
 /// Capacidad que un host anuncia en `AgentToServerMessage::Capabilities` cuando puede
 /// pedirle al usuario local que acepte una conexión.
 pub const CAP_CONSENT: &str = "consent";
+
+/// Capacidad que un agente anuncia en `AgentToServerMessage::Capabilities` cuando soporta
+/// túneles TCP multiplexados y cifrados E2EE hacia servicios locales o de su LAN.
+pub const CAP_SERVICE_PROXY: &str = "service_proxy";
 
 /// Message a host signs to prove it owns `ed25519_pubkey` when it calls `/clients/register`.
 pub fn register_proof_message(ed25519_pubkey: &str, signed_at_ms: i64) -> String {
@@ -1393,6 +1405,54 @@ pub struct SshTunnelResponse {
     pub public_code: String,
 }
 
+/// Servicio web o TCP configurado en la agenda de un equipo para abrirlo por proxy E2EE.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceServiceDto {
+    pub id: Uuid,
+    pub device_id: Uuid,
+    pub name: String,
+    pub scheme: String,
+    pub remote_host: String,
+    pub remote_port: u16,
+    pub path: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Alta o edición de un servicio en `POST/PATCH /api/v1/devices/{id}/services`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertDeviceServiceRequest {
+    pub name: String,
+    pub scheme: String,
+    pub remote_host: String,
+    pub remote_port: u16,
+    pub path: String,
+}
+
+/// Apertura de túnel proxy en `POST /api/v1/devices/{id}/service-tunnel`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OpenServiceTunnelRequest {
+    #[serde(default)]
+    pub device_password: Option<String>,
+    #[serde(default)]
+    pub service_id: Option<Uuid>,
+    #[serde(default)]
+    pub remote_host: Option<String>,
+    #[serde(default)]
+    pub remote_port: Option<u16>,
+}
+
+/// Respuesta de `POST /api/v1/devices/{id}/service-tunnel`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceTunnelResponse {
+    pub session_id: Uuid,
+    pub relay_path: String,
+    pub viewer_relay_token: String,
+    pub public_code: String,
+    pub target_host: String,
+    pub target_port: u16,
+}
+
 /// `POST /api/v1/agent-install`: comando de instalación del agente Linux.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AgentInstallRequest {
@@ -1913,5 +1973,75 @@ mod consent_tests {
             AgentToServerMessage::Capabilities { features } => assert_eq!(features, vec!["consent".to_string()]),
             _ => panic!("tipo equivocado"),
         }
+    }
+
+    #[test]
+    fn service_proxy_protocol_roundtrip() {
+        let sid = Uuid::new_v4();
+        let msg = ServerToAgentMessage::OpenProxyTunnel {
+            session_id: sid,
+            relay_path: format!("/ws/relay/{sid}"),
+            host_relay_token: "host-tok".into(),
+            target_host: "127.0.0.1".into(),
+            target_port: 5000,
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        match serde_json::from_str::<ServerToAgentMessage>(&json).unwrap() {
+            ServerToAgentMessage::OpenProxyTunnel {
+                session_id,
+                relay_path,
+                host_relay_token,
+                target_host,
+                target_port,
+            } => {
+                assert_eq!(session_id, sid);
+                assert_eq!(relay_path, format!("/ws/relay/{sid}"));
+                assert_eq!(host_relay_token, "host-tok");
+                assert_eq!(target_host, "127.0.0.1");
+                assert_eq!(target_port, 5000);
+            }
+            _ => panic!("unexpected variant"),
+        }
+
+        let caps = serde_json::to_string(&AgentToServerMessage::Capabilities {
+            features: vec![CAP_CONSENT.into(), CAP_SERVICE_PROXY.into()],
+        })
+        .unwrap();
+        match serde_json::from_str::<AgentToServerMessage>(&caps).unwrap() {
+            AgentToServerMessage::Capabilities { features } => {
+                assert_eq!(features, vec!["consent".to_string(), "service_proxy".to_string()]);
+            }
+            _ => panic!("unexpected variant"),
+        }
+
+        let dto = DeviceServiceDto {
+            id: Uuid::new_v4(),
+            device_id: sid,
+            name: "Frigate".into(),
+            scheme: "http".into(),
+            remote_host: "127.0.0.1".into(),
+            remote_port: 5000,
+            path: "/".into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let dto_back: DeviceServiceDto = serde_json::from_str(&serde_json::to_string(&dto).unwrap()).unwrap();
+        assert_eq!(dto_back, dto);
+
+        let open_req: OpenServiceTunnelRequest = serde_json::from_str("{}").unwrap();
+        assert!(open_req.device_password.is_none());
+        assert!(open_req.service_id.is_none());
+
+        let resp = ServiceTunnelResponse {
+            session_id: sid,
+            relay_path: format!("/ws/relay/{sid}"),
+            viewer_relay_token: "viewer-tok".into(),
+            public_code: "123456789".into(),
+            target_host: "192.168.1.50".into(),
+            target_port: 80,
+        };
+        let resp_back: ServiceTunnelResponse = serde_json::from_str(&serde_json::to_string(&resp).unwrap()).unwrap();
+        assert_eq!(resp_back.target_host, "192.168.1.50");
+        assert_eq!(resp_back.target_port, 80);
     }
 }
